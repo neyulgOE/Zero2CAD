@@ -1,0 +1,51 @@
+# Build artifacts
+build
+build/
+build_*
+cmake-build-*
+*.o
+*.a
+*.so
+*.so.*
+
+# Python environments & caches
+.venv
+.venv_*
+venv
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Heavy local datasets, models & external SDKs (directories or symlinks)
+libs
+libs/
+models
+models/
+CAD_DATA
+CAD_DATA/
+data
+data/
+records
+records/
+logs
+logs/
+debug
+debug/
+screenshots
+screenshots/
+*.bag
+*.pth
+*.ckpt
+*.rknn
+*.cadasset
+*.npz
+
+# Temporary & IDE files
+.vscode/
+.idea/
+*.swp
+*~
+.~lock.*
+dump_*.png
+dump_*.txt
+MUJOCO_LOG.TXT

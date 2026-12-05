@@ -1,0 +1,496 @@
+#include "z2c/hal/ISensorSource.h"
+
+#include <librealsense2/rs.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <regex>
+
+namespace fs = std::filesystem;
+
+namespace z2c {
+
+// ─── RealSenseLiveSource ────────────────────────────────────────────────────
+
+struct RealSenseLiveSource::Impl {
+    int req_w = 640;
+    int req_h = 480;
+    int req_fps = 30;
+    bool req_imu = true;
+    rs2::pipeline pipe;
+    rs2::config cfg;
+    std::unique_ptr<rs2::align> align;
+    bool opened = false;
+    CameraIntrinsics intr;
+    std::string dev_name = "RealSense D400 (Live)";
+};
+
+RealSenseLiveSource::RealSenseLiveSource(int width, int height, int fps, bool enable_imu)
+    : _impl(std::make_unique<Impl>()) {
+    _impl->req_w = width;
+    _impl->req_h = height;
+    _impl->req_fps = fps;
+    _impl->req_imu = enable_imu;
+}
+
+RealSenseLiveSource::~RealSenseLiveSource() { close(); }
+
+bool RealSenseLiveSource::open() {
+    if (_impl->opened) return true;
+    try {
+        _impl->cfg = rs2::config();
+        _impl->cfg.enable_stream(RS2_STREAM_COLOR, _impl->req_w, _impl->req_h, RS2_FORMAT_BGR8, _impl->req_fps);
+        _impl->cfg.enable_stream(RS2_STREAM_DEPTH, _impl->req_w, _impl->req_h, RS2_FORMAT_Z16, _impl->req_fps);
+
+        rs2::pipeline_profile profile;
+        if (_impl->req_imu) {
+            try {
+                rs2::config imu_cfg = _impl->cfg;
+                imu_cfg.enable_stream(RS2_STREAM_ACCEL, RS2_FORMAT_MOTION_XYZ32F);
+                imu_cfg.enable_stream(RS2_STREAM_GYRO, RS2_FORMAT_MOTION_XYZ32F);
+                profile = _impl->pipe.start(imu_cfg);
+            } catch (...) {
+                profile = _impl->pipe.start(_impl->cfg);
+            }
+        } else {
+            profile = _impl->pipe.start(_impl->cfg);
+        }
+
+        _impl->align = std::make_unique<rs2::align>(RS2_STREAM_COLOR);
+        auto dev = profile.get_device();
+        if (dev.supports(RS2_CAMERA_INFO_NAME)) {
+            _impl->dev_name = dev.get_info(RS2_CAMERA_INFO_NAME);
+        }
+        auto depth_sensor = dev.first<rs2::depth_sensor>();
+        const double d_scale = depth_sensor.get_depth_scale();
+
+        auto vsp = profile.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>();
+        const rs2_intrinsics rs_intr = vsp.get_intrinsics();
+        _impl->intr = CameraIntrinsics(rs_intr.width, rs_intr.height,
+                                       rs_intr.fx, rs_intr.fy,
+                                       rs_intr.ppx, rs_intr.ppy, d_scale);
+
+        for (int i = 0; i < 8; ++i) {
+            _impl->pipe.wait_for_frames(1000);
+        }
+        _impl->opened = true;
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "[RealSenseLiveSource] open failed: " << e.what() << "\n";
+        return false;
+    }
+}
+
+void RealSenseLiveSource::close() {
+    if (_impl->opened) {
+        try { _impl->pipe.stop(); } catch (...) {}
+        _impl->opened = false;
+    }
+}
+
+bool RealSenseLiveSource::isOpen() const { return _impl->opened; }
+CameraIntrinsics RealSenseLiveSource::intrinsics() const { return _impl->intr; }
+std::string RealSenseLiveSource::deviceName() const { return _impl->dev_name; }
+
+bool RealSenseLiveSource::grabFrame(RgbdFrame& out_frame) {
+    if (!_impl->opened) return false;
+    try {
+        rs2::frameset fs_raw = _impl->pipe.wait_for_frames(3000);
+        std::vector<ImuSample> imu_vec;
+        for (const rs2::frame& f : fs_raw) {
+            if (auto mf = f.as<rs2::motion_frame>()) {
+                const rs2_vector mv = mf.get_motion_data();
+                ImuSample s;
+                s.timestamp_ns = static_cast<uint64_t>(mf.get_timestamp() * 1e6);
+                s.is_accel = (mf.get_profile().stream_type() == RS2_STREAM_ACCEL);
+                s.data = cv::Vec3d(mv.x, mv.y, mv.z);
+                imu_vec.push_back(s);
+            }
+        }
+
+        rs2::frameset aligned = _impl->align ? _impl->align->process(fs_raw) : fs_raw;
+        rs2::video_frame cf = aligned.get_color_frame();
+        rs2::depth_frame df = aligned.get_depth_frame();
+        if (!cf || !df) return false;
+
+        const int w = cf.get_width();
+        const int h = cf.get_height();
+        cv::Mat bgr(h, w, CV_8UC3, const_cast<void*>(cf.get_data()), cf.get_stride_in_bytes());
+        if (cf.get_profile().format() == RS2_FORMAT_RGB8) {
+            cv::cvtColor(bgr, out_frame.rgb, cv::COLOR_RGB2BGR);
+        } else {
+            out_frame.rgb = bgr.clone();
+        }
+
+        cv::Mat d16(df.get_height(), df.get_width(), CV_16UC1,
+                    const_cast<void*>(df.get_data()), df.get_stride_in_bytes());
+        if (d16.cols != w || d16.rows != h) {
+            cv::resize(d16, out_frame.depth_z16, cv::Size(w, h), 0.0, 0.0, cv::INTER_NEAREST);
+        } else {
+            out_frame.depth_z16 = d16.clone();
+        }
+
+        out_frame.intrinsics = _impl->intr;
+        out_frame.width = static_cast<uint32_t>(w);
+        out_frame.height = static_cast<uint32_t>(h);
+        out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
+        out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
+        out_frame.depth_scale = _impl->intr.depth_scale;
+        out_frame.rgb_timestamp_ms = cf.get_timestamp();
+        out_frame.depth_timestamp_ms = df.get_timestamp();
+        out_frame.imu_samples = std::move(imu_vec);
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "[RealSenseLiveSource] grabFrame failed: " << e.what() << "\n";
+        return false;
+    }
+}
+
+// ─── RealSenseBagSource ─────────────────────────────────────────────────────
+
+struct RealSenseBagSource::Impl {
+    std::string bag_path;
+    bool realtime = false;
+    rs2::pipeline pipe;
+    rs2::config cfg;
+    std::unique_ptr<rs2::align> align;
+    bool opened = false;
+    CameraIntrinsics intr;
+    int est_frames = -1;
+};
+
+RealSenseBagSource::RealSenseBagSource(std::string bag_path, bool realtime_pacing)
+    : _impl(std::make_unique<Impl>()) {
+    _impl->bag_path = std::move(bag_path);
+    _impl->realtime = realtime_pacing;
+}
+
+RealSenseBagSource::~RealSenseBagSource() { close(); }
+
+bool RealSenseBagSource::open() {
+    if (_impl->opened) return true;
+    try {
+        _impl->cfg = rs2::config();
+        _impl->cfg.enable_device_from_file(_impl->bag_path, false);
+        auto profile = _impl->pipe.start(_impl->cfg);
+        _impl->align = std::make_unique<rs2::align>(RS2_STREAM_COLOR);
+
+        auto dev = profile.get_device();
+        if (auto pb = dev.as<rs2::playback>()) {
+            pb.set_real_time(_impl->realtime);
+            const auto dur_ms = std::chrono::duration_cast<std::chrono::milliseconds>(pb.get_duration()).count();
+            if (dur_ms > 0) {
+                _impl->est_frames = std::max(1, static_cast<int>(std::round(dur_ms * 30.0 / 1000.0)));
+            }
+        }
+
+        double d_scale = 0.001;
+        try {
+            d_scale = dev.first<rs2::depth_sensor>().get_depth_scale();
+        } catch (...) {}
+
+        auto vsp = profile.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>();
+        const rs2_intrinsics rs_intr = vsp.get_intrinsics();
+        _impl->intr = CameraIntrinsics(rs_intr.width, rs_intr.height,
+                                       rs_intr.fx, rs_intr.fy,
+                                       rs_intr.ppx, rs_intr.ppy, d_scale);
+        _impl->opened = true;
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "[RealSenseBagSource] open failed: " << e.what() << "\n";
+        return false;
+    }
+}
+
+void RealSenseBagSource::close() {
+    if (_impl->opened) {
+        try { _impl->pipe.stop(); } catch (...) {}
+        _impl->opened = false;
+    }
+}
+
+bool RealSenseBagSource::isOpen() const { return _impl->opened; }
+CameraIntrinsics RealSenseBagSource::intrinsics() const { return _impl->intr; }
+std::string RealSenseBagSource::deviceName() const { return "Bag(" + _impl->bag_path + ")"; }
+int RealSenseBagSource::estimatedTotalFrames() const { return _impl->est_frames; }
+
+bool RealSenseBagSource::grabFrame(RgbdFrame& out_frame) {
+    if (!_impl->opened) return false;
+    try {
+        rs2::frameset fs_raw = _impl->pipe.wait_for_frames(3000);
+        rs2::frameset aligned = _impl->align ? _impl->align->process(fs_raw) : fs_raw;
+        rs2::video_frame cf = aligned.get_color_frame();
+        rs2::depth_frame df = aligned.get_depth_frame();
+        if (!cf || !df) return false;
+
+        const int w = cf.get_width();
+        const int h = cf.get_height();
+        cv::Mat raw_c(h, w, CV_8UC3, const_cast<void*>(cf.get_data()), cf.get_stride_in_bytes());
+        if (cf.get_profile().format() == RS2_FORMAT_RGB8) {
+            cv::cvtColor(raw_c, out_frame.rgb, cv::COLOR_RGB2BGR);
+        } else {
+            out_frame.rgb = raw_c.clone();
+        }
+
+        cv::Mat raw_d(df.get_height(), df.get_width(), CV_16UC1,
+                      const_cast<void*>(df.get_data()), df.get_stride_in_bytes());
+        if (raw_d.cols != w || raw_d.rows != h) {
+            cv::resize(raw_d, out_frame.depth_z16, cv::Size(w, h), 0.0, 0.0, cv::INTER_NEAREST);
+        } else {
+            out_frame.depth_z16 = raw_d.clone();
+        }
+
+        out_frame.intrinsics = _impl->intr;
+        out_frame.intrinsics.width = w;
+        out_frame.intrinsics.height = h;
+        out_frame.width = static_cast<uint32_t>(w);
+        out_frame.height = static_cast<uint32_t>(h);
+        out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
+        out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
+        out_frame.depth_scale = _impl->intr.depth_scale;
+        out_frame.rgb_timestamp_ms = cf.get_timestamp();
+        out_frame.depth_timestamp_ms = df.get_timestamp();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// ─── FolderDatasetSource ────────────────────────────────────────────────────
+
+FolderDatasetSource::FolderDatasetSource(std::string session_dir, bool loop)
+    : _session_dir(std::move(session_dir)), _loop(loop) {}
+
+bool FolderDatasetSource::open() {
+    _rgb_files.clear();
+    _depth_files.clear();
+    _cursor = 0;
+
+    const fs::path base(_session_dir);
+    const fs::path rgb_dir = base / "rgb";
+    const fs::path depth_dir = base / "depth_raw";
+    if (!fs::is_directory(rgb_dir) || !fs::is_directory(depth_dir)) return false;
+
+    std::vector<fs::path> rgbs;
+    for (const auto& entry : fs::directory_iterator(rgb_dir)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string ext = entry.path().extension().string();
+        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") {
+            rgbs.push_back(entry.path());
+        }
+    }
+    std::sort(rgbs.begin(), rgbs.end());
+    for (const auto& rp : rgbs) {
+        const fs::path dp = depth_dir / (rp.stem().string() + ".png");
+        if (fs::exists(dp)) {
+            _rgb_files.push_back(rp.string());
+            _depth_files.push_back(dp.string());
+        }
+    }
+    if (_rgb_files.empty()) return false;
+
+    // Parse intrinsics.json if available
+    _intrinsics = CameraIntrinsics(640, 480, 615.0, 615.0, 320.0, 240.0, 0.001);
+    const fs::path intr_path = base / "intrinsics.json";
+    if (fs::exists(intr_path)) {
+        std::ifstream in(intr_path);
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto parseNum = [&](const std::string& key, double def_val) -> double {
+            std::regex re("\"" + key + "\"\\s*:\\s*([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)");
+            std::smatch m;
+            if (std::regex_search(content, m, re)) return std::stod(m[1].str());
+            return def_val;
+        };
+        const int w = static_cast<int>(parseNum("width", 640));
+        const int h = static_cast<int>(parseNum("height", 480));
+        const double fx = parseNum("fx", 615.0);
+        const double fy = parseNum("fy", 615.0);
+        const double cx = parseNum("cx", parseNum("ppx", w * 0.5));
+        const double cy = parseNum("cy", parseNum("ppy", h * 0.5));
+        double ds = parseNum("depth_scale", 1000.0);
+        if (ds > 1.0) ds = 1.0 / ds; // convert 1000.0 units/m -> 0.001 m/unit
+        _intrinsics = CameraIntrinsics(w, h, fx, fy, cx, cy, ds);
+    }
+
+    _opened = true;
+    return true;
+}
+
+void FolderDatasetSource::close() { _opened = false; }
+
+bool FolderDatasetSource::grabFrame(RgbdFrame& out_frame) {
+    if (!_opened || _rgb_files.empty()) return false;
+    if (_cursor >= _rgb_files.size()) {
+        if (_loop) _cursor = 0;
+        else return false;
+    }
+
+    cv::Mat bgr = cv::imread(_rgb_files[_cursor], cv::IMREAD_COLOR);
+    cv::Mat d16 = cv::imread(_depth_files[_cursor], cv::IMREAD_UNCHANGED);
+    ++_cursor;
+    if (bgr.empty() || d16.empty() || d16.type() != CV_16UC1) return false;
+
+    if (d16.cols != bgr.cols || d16.rows != bgr.rows) {
+        cv::resize(d16, d16, bgr.size(), 0.0, 0.0, cv::INTER_NEAREST);
+    }
+
+    out_frame.rgb = std::move(bgr);
+    out_frame.depth_z16 = std::move(d16);
+    out_frame.width = static_cast<uint32_t>(out_frame.rgb.cols);
+    out_frame.height = static_cast<uint32_t>(out_frame.rgb.rows);
+    out_frame.intrinsics = _intrinsics;
+    out_frame.intrinsics.width = out_frame.rgb.cols;
+    out_frame.intrinsics.height = out_frame.rgb.rows;
+    out_frame.depth_scale = _intrinsics.depth_scale;
+    out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
+    out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
+    out_frame.rgb_timestamp_ms = static_cast<double>(_cursor) * 33.333;
+    out_frame.depth_timestamp_ms = out_frame.rgb_timestamp_ms;
+    return true;
+}
+
+// ─── AsyncRingRecorder ──────────────────────────────────────────────────────
+
+AsyncRingRecorder::~AsyncRingRecorder() {
+    if (isRecording()) stop();
+}
+
+bool AsyncRingRecorder::start(const std::string& session_dir,
+                              const CameraIntrinsics& intr,
+                              int min_interval_ms,
+                              size_t max_queue_size) {
+    if (isRecording()) return false;
+    try {
+        fs::create_directories(fs::path(session_dir) / "rgb");
+        fs::create_directories(fs::path(session_dir) / "depth_raw");
+    } catch (...) {
+        return false;
+    }
+
+    _session_dir = session_dir;
+    _intrinsics = intr;
+    _min_interval_ms = std::max(0, min_interval_ms);
+    _max_queue_size = std::max<size_t>(8, max_queue_size);
+    _saved_count.store(0);
+    _dropped_count.store(0);
+    _next_index = 0;
+    _poses.clear();
+    _queue.clear();
+    _stop_req.store(false);
+
+    // Write intrinsics.json compatible with both Zero2CAD and Python tools
+    std::ofstream intr_out(fs::path(session_dir) / "intrinsics.json");
+    if (intr_out.is_open()) {
+        const double inv_scale = (intr.depth_scale > 1e-9) ? (1.0 / intr.depth_scale) : 1000.0;
+        intr_out << std::fixed << std::setprecision(6)
+                 << "{\n"
+                 << "  \"width\": " << intr.width << ",\n"
+                 << "  \"height\": " << intr.height << ",\n"
+                 << "  \"fx\": " << intr.fx << ",\n"
+                 << "  \"fy\": " << intr.fy << ",\n"
+                 << "  \"cx\": " << intr.principalX() << ",\n"
+                 << "  \"cy\": " << intr.principalY() << ",\n"
+                 << "  \"depth_scale\": " << inv_scale << "\n"
+                 << "}\n";
+    }
+
+    _last_enqueue = std::chrono::steady_clock::now() - std::chrono::hours(1);
+    _recording.store(true, std::memory_order_release);
+    _worker = std::thread(&AsyncRingRecorder::writerLoop, this);
+    return true;
+}
+
+void AsyncRingRecorder::enqueue(const RgbdFrame& frame, const cv::Matx44d& pose_c2w) {
+    if (!isRecording() || !frame.valid() || frame.rgb.empty()) return;
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - _last_enqueue).count();
+    if (dt < _min_interval_ms) return;
+    _last_enqueue = now;
+
+    std::lock_guard<std::mutex> lk(_mtx);
+    if (_queue.size() >= _max_queue_size) {
+        _queue.pop_front(); // Ring-buffer drop oldest to bound RAM strictly
+        _dropped_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    Packet pkt;
+    pkt.index = _next_index++;
+    pkt.bgr = frame.rgb.clone();
+    pkt.depth_u16 = frame.depth_z16.clone();
+    pkt.pose = pose_c2w;
+    pkt.imu = frame.imu_samples;
+    _queue.push_back(std::move(pkt));
+    _cv.notify_one();
+}
+
+int AsyncRingRecorder::stop() {
+    if (!isRecording()) return _saved_count.load();
+    _stop_req.store(true, std::memory_order_release);
+    _cv.notify_all();
+    if (_worker.joinable()) _worker.join();
+    _recording.store(false, std::memory_order_release);
+
+    std::ofstream pout(fs::path(_session_dir) / "poses.json");
+    if (pout.is_open()) {
+        pout << "{\n";
+        for (size_t i = 0; i < _poses.size(); ++i) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "cam_%03d", _poses[i].first);
+            const auto& M = _poses[i].second;
+            pout << "  \"" << key << "\": [";
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    pout << M(r, c) << ((r == 3 && c == 3) ? "" : ", ");
+                }
+            }
+            pout << "]" << (i + 1 < _poses.size() ? "," : "") << "\n";
+        }
+        pout << "}\n";
+    }
+    return _saved_count.load();
+}
+
+void AsyncRingRecorder::writerLoop() {
+    std::ofstream imu_out(fs::path(_session_dir) / "imu.csv");
+    if (imu_out.is_open()) {
+        imu_out << "timestamp_ns,type,x,y,z\n";
+    }
+
+    const std::vector<int> png_fast = {cv::IMWRITE_PNG_COMPRESSION, 1};
+    while (true) {
+        Packet pkt;
+        {
+            std::unique_lock<std::mutex> lk(_mtx);
+            _cv.wait(lk, [&] { return !_queue.empty() || _stop_req.load(std::memory_order_acquire); });
+            if (_queue.empty() && _stop_req.load(std::memory_order_acquire)) break;
+            pkt = std::move(_queue.front());
+            _queue.pop_front();
+        }
+
+        char stem[32];
+        std::snprintf(stem, sizeof(stem), "%06d.png", pkt.index);
+        const std::string rgb_path = (fs::path(_session_dir) / "rgb" / stem).string();
+        const std::string dep_path = (fs::path(_session_dir) / "depth_raw" / stem).string();
+
+        if (cv::imwrite(rgb_path, pkt.bgr, png_fast) && cv::imwrite(dep_path, pkt.depth_u16, png_fast)) {
+            _poses.emplace_back(pkt.index, pkt.pose);
+            _saved_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (imu_out.is_open()) {
+            for (const auto& s : pkt.imu) {
+                imu_out << s.timestamp_ns << "," << (s.is_accel ? "accel" : "gyro") << ","
+                        << s.data[0] << "," << s.data[1] << "," << s.data[2] << "\n";
+            }
+        }
+    }
+}
+
+} // namespace z2c

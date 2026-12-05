@@ -44,7 +44,7 @@ private:
 
 class RealSenseBagSource final : public ISensorSource {
 public:
-    explicit RealSenseBagSource(std::string bag_path, bool realtime_pacing = false);
+    explicit RealSenseBagSource(std::string bag_path, bool realtime_pacing = false, bool loop = false);
     ~RealSenseBagSource() override;
 
     bool open() override;

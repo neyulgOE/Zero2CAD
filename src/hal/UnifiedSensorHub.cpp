@@ -158,18 +158,21 @@ bool RealSenseLiveSource::grabFrame(RgbdFrame& out_frame) {
 struct RealSenseBagSource::Impl {
     std::string bag_path;
     bool realtime = false;
+    bool loop = false;
     rs2::pipeline pipe;
     rs2::config cfg;
     std::unique_ptr<rs2::align> align;
     bool opened = false;
     CameraIntrinsics intr;
     int est_frames = -1;
+    uint64_t last_frame_num = 0;
 };
 
-RealSenseBagSource::RealSenseBagSource(std::string bag_path, bool realtime_pacing)
+RealSenseBagSource::RealSenseBagSource(std::string bag_path, bool realtime_pacing, bool loop)
     : _impl(std::make_unique<Impl>()) {
     _impl->bag_path = std::move(bag_path);
     _impl->realtime = realtime_pacing;
+    _impl->loop = loop;
 }
 
 RealSenseBagSource::~RealSenseBagSource() { close(); }
@@ -190,6 +193,7 @@ bool RealSenseBagSource::open() {
                 _impl->est_frames = std::max(1, static_cast<int>(std::round(dur_ms * 30.0 / 1000.0)));
             }
         }
+        _impl->last_frame_num = 0;
 
         double d_scale = 0.001;
         try {
@@ -224,7 +228,18 @@ int RealSenseBagSource::estimatedTotalFrames() const { return _impl->est_frames;
 bool RealSenseBagSource::grabFrame(RgbdFrame& out_frame) {
     if (!_impl->opened) return false;
     try {
-        rs2::frameset fs_raw = _impl->pipe.wait_for_frames(3000);
+        rs2::frameset fs_raw;
+        if (!_impl->pipe.poll_for_frames(&fs_raw)) {
+            fs_raw = _impl->pipe.wait_for_frames(600);
+        }
+        rs2::video_frame raw_cf = fs_raw.get_color_frame();
+        if (!_impl->loop && raw_cf) {
+            const uint64_t fnum = raw_cf.get_frame_number();
+            if (_impl->last_frame_num > 0 && fnum < _impl->last_frame_num) {
+                return false; // Single-pass EOF reached
+            }
+            _impl->last_frame_num = fnum;
+        }
         rs2::frameset aligned = _impl->align ? _impl->align->process(fs_raw) : fs_raw;
         rs2::video_frame cf = aligned.get_color_frame();
         rs2::depth_frame df = aligned.get_depth_frame();
@@ -259,6 +274,12 @@ bool RealSenseBagSource::grabFrame(RgbdFrame& out_frame) {
         out_frame.depth_timestamp_ms = df.get_timestamp();
         return true;
     } catch (...) {
+        if (_impl->loop) {
+            close();
+            if (open()) {
+                return grabFrame(out_frame);
+            }
+        }
         return false;
     }
 }

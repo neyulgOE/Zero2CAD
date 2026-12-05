@@ -27,6 +27,11 @@ data
 data/
 records
 records/
+checkpoints
+checkpoints/
+deploy_orange_pi_5b
+deploy_orange_pi_5b/
+python/reconstruction/third_party
 logs
 logs/
 debug

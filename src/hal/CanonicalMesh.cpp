@@ -665,4 +665,71 @@ bool CanonicalMesh::saveObj(const std::string& path) const {
     return out.good();
 }
 
+bool CanonicalMesh::saveBinaryStl(const std::string& path, size_t max_triangles) const {
+    if (vertices.empty() || triangles.empty()) return false;
+    const fs::path p(path);
+    if (!p.parent_path().empty()) {
+        fs::create_directories(p.parent_path());
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (!out.is_open()) return false;
+
+    size_t step = 1;
+    if (max_triangles > 0 && triangles.size() > max_triangles) {
+        step = (triangles.size() + max_triangles - 1) / max_triangles;
+    }
+    std::vector<size_t> sel;
+    sel.reserve((triangles.size() + step - 1) / step);
+    for (size_t i = 0; i < triangles.size(); i += step) sel.push_back(i);
+
+    char header[80] = {};
+    std::snprintf(header, sizeof(header), "Zero2CAD Binary STL (%s)", name.c_str());
+    out.write(header, 80);
+    const uint32_t n_tris = static_cast<uint32_t>(sel.size());
+    out.write(reinterpret_cast<const char*>(&n_tris), 4);
+
+    const uint16_t attr = 0;
+    for (size_t ti : sel) {
+        const auto& t = triangles[ti];
+        const cv::Vec3d& v0 = vertices[t[0]];
+        const cv::Vec3d& v1 = vertices[t[1]];
+        const cv::Vec3d& v2 = vertices[t[2]];
+        cv::Vec3d fn = (ti < triangle_normals.size()) ? triangle_normals[ti] : (v1 - v0).cross(v2 - v0);
+        const double nl = cv::norm(fn);
+        if (nl > 1e-12) fn *= (1.0 / nl);
+        const float buf[12] = {
+            static_cast<float>(fn[0]), static_cast<float>(fn[1]), static_cast<float>(fn[2]),
+            static_cast<float>(v0[0]), static_cast<float>(v0[1]), static_cast<float>(v0[2]),
+            static_cast<float>(v1[0]), static_cast<float>(v1[1]), static_cast<float>(v1[2]),
+            static_cast<float>(v2[0]), static_cast<float>(v2[1]), static_cast<float>(v2[2])
+        };
+        out.write(reinterpret_cast<const char*>(buf), 48);
+        out.write(reinterpret_cast<const char*>(&attr), 2);
+    }
+    return out.good();
+}
+
+void CanonicalMesh::applyEulerRotationDeg(double roll_deg, double pitch_deg, double yaw_deg, bool recenter) {
+    if (vertices.empty()) return;
+    constexpr double kDeg2Rad = 3.14159265358979323846 / 180.0;
+    const double rx = roll_deg * kDeg2Rad;
+    const double ry = pitch_deg * kDeg2Rad;
+    const double rz = yaw_deg * kDeg2Rad;
+
+    const cv::Matx33d Rx(1, 0, 0, 0, std::cos(rx), -std::sin(rx), 0, std::sin(rx), std::cos(rx));
+    const cv::Matx33d Ry(std::cos(ry), 0, std::sin(ry), 0, 1, 0, -std::sin(ry), 0, std::cos(ry));
+    const cv::Matx33d Rz(std::cos(rz), -std::sin(rz), 0, std::sin(rz), std::cos(rz), 0, 0, 0, 1);
+    const cv::Matx33d R = Rz * Ry * Rx;
+
+    for (auto& v : vertices) {
+        v = R * v;
+    }
+    if (recenter) {
+        const cv::Vec3d c = computeAreaWeightedCentroid();
+        for (auto& v : vertices) v -= c;
+    }
+    updateBounds();
+    computeNormals();
+}
+
 } // namespace z2c

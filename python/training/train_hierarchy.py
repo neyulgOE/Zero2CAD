@@ -4,17 +4,19 @@ import argparse
 import time
 import json
 
-# Ensure project root is in sys.path
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+# Ensure Zero2CAD root and python/ dir are in sys.path
+py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+project_root = os.path.abspath(os.path.join(py_root, ".."))
+for _p in (project_root, py_root):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import torch
 from torch.utils.data import DataLoader
 
-from deep_learning.dataset_hierarchy import CADHierarchyDataset, OnTheFlyTriangleDataset
-from deep_learning.model_hierarchy import CADHierarchyCorrespondenceModel
-from deep_learning.loss_hierarchy import SymmetryAwareInfoNCELoss, TriangleAwareTopologyLoss, compute_matching_recall
+from training.dataset_hierarchy import CADHierarchyDataset, OnTheFlyTriangleDataset
+from training.model_hierarchy import CADHierarchyCorrespondenceModel
+from training.loss_hierarchy import SymmetryAwareInfoNCELoss, TriangleAwareTopologyLoss, compute_matching_recall
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Train CAD-Aware Hierarchical Correspondence Model")
@@ -39,7 +41,8 @@ def parse_args():
 
 def main():
     args = parse_args()
-    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    project_root = os.path.abspath(os.path.join(py_root, ".."))
 
     if not args.dataset_dir:
         args.dataset_dir = os.path.join(project_root, "dataset", args.cad_name)
@@ -48,7 +51,7 @@ def main():
     if os.path.isdir(os.path.join(args.cad_dir, args.cad_name)):
         args.cad_dir = os.path.join(args.cad_dir, args.cad_name)
     if not args.checkpoint_dir:
-        args.checkpoint_dir = os.path.join(project_root, "deep_learning", "checkpoints", args.cad_name)
+        args.checkpoint_dir = os.path.join(project_root, "checkpoints", args.cad_name)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     best_model_path = os.path.join(args.checkpoint_dir, "best_hierarchy_model.pth")

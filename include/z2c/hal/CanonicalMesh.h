@@ -48,6 +48,10 @@ struct CanonicalMesh {
     bool loadFromFile(const std::string& path);
     bool saveBinaryPly(const std::string& path) const;
     bool saveObj(const std::string& path) const;
+    bool saveBinaryStl(const std::string& path, size_t max_triangles = 0) const;
+
+    // Apply rigid rotation (Euler RPY deg) + optional re-centering
+    void applyEulerRotationDeg(double roll_deg, double pitch_deg, double yaw_deg, bool recenter = true);
 
     static double detectUnitScaleFromSidecar(const std::string& mesh_path);
 };

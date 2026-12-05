@@ -296,7 +296,8 @@ bool FolderDatasetSource::open() {
 
     const fs::path base(_session_dir);
     const fs::path rgb_dir = base / "rgb";
-    const fs::path depth_dir = base / "depth_raw";
+    fs::path depth_dir = base / "depth_raw";
+    if (!fs::is_directory(depth_dir)) depth_dir = base / "depth";
     if (!fs::is_directory(rgb_dir) || !fs::is_directory(depth_dir)) return false;
 
     std::vector<fs::path> rgbs;
@@ -512,6 +513,113 @@ void AsyncRingRecorder::writerLoop() {
             }
         }
     }
+}
+
+// ─── StaticRgbdPairSource ───────────────────────────────────────────────────
+
+StaticRgbdPairSource::StaticRgbdPairSource(std::string rgb_path,
+                                           std::string depth_path,
+                                           const CameraIntrinsics& explicit_intr)
+    : _rgb_path(std::move(rgb_path)), _depth_path(std::move(depth_path)), _intrinsics(explicit_intr) {}
+
+CameraIntrinsics StaticRgbdPairSource::autoDetectIntrinsics(const std::string& rgb_path, int img_w, int img_h) {
+    const double def_fx = 0.955 * static_cast<double>(std::max(1, img_w));
+    CameraIntrinsics intr(img_w, img_h, def_fx, def_fx, img_w * 0.5, img_h * 0.5, 0.001);
+
+    const fs::path rp(rgb_path);
+    const fs::path dir = rp.parent_path();
+    const std::vector<fs::path> json_cands = {
+        dir / "intrinsics.json",
+        dir.parent_path() / "intrinsics.json",
+        dir / "camera.json",
+        dir.parent_path() / "camera.json"
+    };
+    for (const auto& jc : json_cands) {
+        if (!fs::exists(jc)) continue;
+        std::ifstream in(jc);
+        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto parseNum = [&](const std::string& key, double def_val) -> double {
+            std::regex re("\"" + key + "\"\\s*:\\s*([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)");
+            std::smatch m;
+            if (std::regex_search(content, m, re)) return std::stod(m[1].str());
+            return def_val;
+        };
+        const double fx = parseNum("fx", 0.0);
+        const double fy = parseNum("fy", fx);
+        if (fx > 50.0) {
+            const double cx = parseNum("cx", parseNum("ppx", img_w * 0.5));
+            const double cy = parseNum("cy", parseNum("ppy", img_h * 0.5));
+            double ds = parseNum("depth_scale", 0.001);
+            if (ds > 1.0) ds = 1.0 / ds;
+            return CameraIntrinsics(img_w, img_h, fx, fy, cx, cy, ds);
+        }
+    }
+
+    // Companion dump_meta.txt support (from TMCAD debug snapshots)
+    const fs::path meta_txt = dir / "dump_meta.txt";
+    if (fs::exists(meta_txt)) {
+        std::ifstream in(meta_txt);
+        std::string line;
+        double fx = intr.fx, fy = intr.fy, cx = intr.cx, cy = intr.cy, ds = intr.depth_scale;
+        while (std::getline(in, line)) {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = line.substr(0, eq);
+            const double v = std::atof(line.substr(eq + 1).c_str());
+            if (k.find("fx") != std::string::npos && v > 50.0) fx = v;
+            else if (k.find("fy") != std::string::npos && v > 50.0) fy = v;
+            else if ((k.find("cx") != std::string::npos || k.find("ppx") != std::string::npos) && v > 1.0) cx = v;
+            else if ((k.find("cy") != std::string::npos || k.find("ppy") != std::string::npos) && v > 1.0) cy = v;
+            else if (k.find("depth_scale") != std::string::npos && v > 0.0) ds = (v > 1.0) ? (1.0 / v) : v;
+        }
+        return CameraIntrinsics(img_w, img_h, fx, fy, cx, cy, ds);
+    }
+
+    return intr;
+}
+
+bool StaticRgbdPairSource::open() {
+    cv::Mat bgr = cv::imread(_rgb_path, cv::IMREAD_COLOR);
+    cv::Mat d16 = cv::imread(_depth_path, cv::IMREAD_UNCHANGED);
+    if (bgr.empty() || d16.empty()) return false;
+
+    if (d16.type() == CV_32FC1) {
+        cv::Mat conv;
+        d16.convertTo(conv, CV_16UC1, 1000.0);
+        d16 = std::move(conv);
+    } else if (d16.type() != CV_16UC1) {
+        return false;
+    }
+
+    if (d16.cols != bgr.cols || d16.rows != bgr.rows) {
+        cv::resize(d16, d16, bgr.size(), 0.0, 0.0, cv::INTER_NEAREST);
+    }
+
+    if (_intrinsics.fx <= 50.0) {
+        _intrinsics = autoDetectIntrinsics(_rgb_path, bgr.cols, bgr.rows);
+    } else {
+        _intrinsics.width = bgr.cols;
+        _intrinsics.height = bgr.rows;
+    }
+
+    _cached_frame.rgb = std::move(bgr);
+    _cached_frame.depth_z16 = std::move(d16);
+    _cached_frame.width = static_cast<uint32_t>(_cached_frame.rgb.cols);
+    _cached_frame.height = static_cast<uint32_t>(_cached_frame.rgb.rows);
+    _cached_frame.intrinsics = _intrinsics;
+    _cached_frame.depth_scale = _intrinsics.depth_scale;
+    _cached_frame.color_stride_bytes = static_cast<uint32_t>(_cached_frame.rgb.step[0]);
+    _cached_frame.depth_stride_bytes = static_cast<uint32_t>(_cached_frame.depth_z16.step[0]);
+    _opened = true;
+    return true;
+}
+
+bool StaticRgbdPairSource::grabFrame(RgbdFrame& out_frame) {
+    if (!_opened || !_cached_frame.valid()) return false;
+    out_frame = _cached_frame;
+    out_frame.rgb = _cached_frame.rgb.clone();
+    out_frame.depth_z16 = _cached_frame.depth_z16.clone();
+    return true;
 }
 
 } // namespace z2c

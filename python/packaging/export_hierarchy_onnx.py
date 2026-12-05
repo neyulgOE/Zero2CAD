@@ -18,13 +18,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if project_root not in sys.path:
-    sys.path.insert(0, project_root)
+py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+project_root = os.path.abspath(os.path.join(py_root, ".."))
+for _p in (project_root, py_root):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from deep_learning.model_hierarchy import CADHierarchyCorrespondenceModel
+from training.model_hierarchy import CADHierarchyCorrespondenceModel
 try:
-    from deep_learning.dataset_hierarchy import fps_sampling_np
+    from training.dataset_hierarchy import fps_sampling_np
 except ImportError:
     def fps_sampling_np(pts: np.ndarray, num_samples: int) -> np.ndarray:
         n = len(pts)
@@ -490,7 +492,12 @@ def parse_args():
 def main():
     args = parse_args()
     if not args.checkpoint:
-        args.checkpoint = os.path.join(project_root, "deep_learning", "checkpoints", args.cad_name, "best_hierarchy_model.pth")
+        cands = [
+            os.path.join(project_root, "checkpoints", args.cad_name, "best_hierarchy_model.pth"),
+            os.path.join(project_root, "deep_learning", "checkpoints", args.cad_name, "best_hierarchy_model.pth"),
+            os.path.join(project_root, "..", "TMCAD", "deep_learning", "checkpoints", args.cad_name, "best_hierarchy_model.pth"),
+        ]
+        args.checkpoint = next((c for c in cands if os.path.isfile(c)), cands[0])
 
     if not args.output_dir:
         args.output_dir = os.path.join(project_root, "deploy_orange_pi_5b", args.cad_name)
@@ -687,6 +694,7 @@ def main():
     shutil.copyfile(onnx_path, global_named_onnx)
     if args.cad_name == "TABLE-DEMO":
         root_deploy_onnx = os.path.join(project_root, "deploy_orange_pi_5b", "model_obs_npu.onnx")
+        os.makedirs(os.path.dirname(root_deploy_onnx), exist_ok=True)
         shutil.copyfile(onnx_path, root_deploy_onnx)
 
     size_kb = os.path.getsize(onnx_path) / 1024.0
@@ -700,9 +708,12 @@ def main():
         try:
             import subprocess
             tpl_out = os.path.join(project_root, "models", f"{args.cad_name}_templates.bin")
-            bake_script = os.path.join(project_root, "scripts", "bake_cad_multiview_templates.py")
-            subprocess.run([sys.executable, bake_script, "--cad-name", args.cad_name, "--out-bin", tpl_out,
-                            "--dino-onnx", dino_shared], check=True)
+            bake_script = os.path.join(os.path.dirname(__file__), "bake_cad_multiview_templates.py")
+            canon_ply = os.path.join(active_cad_dir, f"{args.cad_name}_mesh.ply")
+            cmd = [sys.executable, bake_script, "--cad-name", args.cad_name, "--out-bin", tpl_out, "--dino-onnx", dino_shared]
+            if os.path.isfile(canon_ply):
+                cmd += ["--cad-mesh", canon_ply]
+            subprocess.run(cmd, check=True)
         except Exception as e:
             print(f"  [Warn] Multi-view template bake skipped: {e}")
 

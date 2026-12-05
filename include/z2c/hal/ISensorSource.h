@@ -23,6 +23,15 @@ public:
     virtual bool grabFrame(RgbdFrame& out_frame) = 0;
     virtual std::string deviceName() const = 0;
     virtual int estimatedTotalFrames() const { return -1; }
+    virtual bool restart() {
+        close();
+        return open();
+    }
+    virtual bool hasGroundTruthPose() const { return false; }
+    virtual void getGroundTruthPose(cv::Matx33d& out_R, cv::Vec3d& out_t) const {
+        out_R = cv::Matx33d::eye();
+        out_t = cv::Vec3d(0.0, 0.0, 0.0);
+    }
 };
 
 class RealSenseLiveSource final : public ISensorSource {
@@ -82,6 +91,32 @@ private:
     CameraIntrinsics _intrinsics;
     std::vector<std::string> _rgb_files;
     std::vector<std::string> _depth_files;
+};
+
+// Static single RGB + 16-bit Depth image pair source (auto-loads companion intrinsics.json / dump_meta.txt)
+class StaticRgbdPairSource final : public ISensorSource {
+public:
+    StaticRgbdPairSource(std::string rgb_path,
+                         std::string depth_path,
+                         const CameraIntrinsics& explicit_intr = CameraIntrinsics());
+    ~StaticRgbdPairSource() override = default;
+
+    bool open() override;
+    void close() override { _opened = false; }
+    bool isOpen() const override { return _opened; }
+    CameraIntrinsics intrinsics() const override { return _intrinsics; }
+    bool grabFrame(RgbdFrame& out_frame) override;
+    std::string deviceName() const override { return "StaticRGBD(" + _rgb_path + ")"; }
+    int estimatedTotalFrames() const override { return 1; }
+
+    static CameraIntrinsics autoDetectIntrinsics(const std::string& rgb_path, int img_w, int img_h);
+
+private:
+    std::string _rgb_path;
+    std::string _depth_path;
+    CameraIntrinsics _intrinsics;
+    RgbdFrame _cached_frame;
+    bool _opened = false;
 };
 
 // Bounded-RAM asynchronous recorder writing rgb/*.png, depth_raw/*.png, intrinsics.json, imu.csv, poses.json

@@ -7257,11 +7257,19 @@ void UniversalPoseEstimator::drawOverlay(cv::Mat& img,
 
     const cv::Scalar CYAN(255, 229, 0), GREEN(50, 235, 50), YELLOW(0, 235, 255), RED(40, 40, 255), BLUE(255, 120, 30), WHITE(245, 245, 245);
 
-    // 1. Project 3D CAD feature/crease wireframe edges for ANY object
+    // 1. Project ONLY front-facing / silhouette 3D CAD feature/crease wireframe edges (no back-face clutter!)
     for (const auto& e : _cad_feature_edges) {
+        const cv::Vec3d pm = pose.R * (0.5 * (cv::Vec3d(e.p0) + cv::Vec3d(e.p1))) + pose.t;
+        if (pm[2] <= 0.08) continue;
+        const double pm_len = std::max(1e-6, cv::norm(pm));
+        const cv::Vec3d n0_c = pose.R * cv::Vec3d(e.n0);
+        const cv::Vec3d n1_c = pose.R * cv::Vec3d(e.n1);
+        const bool front0 = (n0_c.dot(pm) <= 0.12 * pm_len);
+        const bool front1 = (n1_c.dot(pm) <= 0.12 * pm_len);
+        if (!front0 && !front1) continue; // Hidden back-face edge
         cv::Point2f a = proj_f(e.p0[0], e.p0[1], e.p0[2]);
         cv::Point2f b = proj_f(e.p1[0], e.p1[1], e.p1[2]);
-        cv::line(img, to_pt(a), to_pt(b), CYAN, 2, cv::LINE_AA);
+        cv::line(img, to_pt(a), to_pt(b), CYAN, 1, cv::LINE_AA);
     }
 
     // 1b. Draw floor-standing foot contact ellipses from ONNX _cad_foot_centers (no hardcoded insets)
@@ -7274,26 +7282,6 @@ void UniversalPoseEstimator::drawOverlay(cv::Mat& img,
             const int ry = std::max(3, rx * 2 / 5);
             cv::ellipse(img, to_pt(bp), cv::Size(rx, ry), 0, 0, 360, GREEN, 1, cv::LINE_AA);
         }
-    }
-
-    // 1c. Project actual 3D CAD surface silhouette contour (Magenta) for visual 1:1 shape verification
-    if (!_mesh_pts.empty() && img.cols > 16 && img.rows > 16) {
-        cv::Mat sil_mask = cv::Mat::zeros(img.rows, img.cols, CV_8UC1);
-        const size_t s_step = std::max<size_t>(1, _mesh_pts.size() / 4000);
-        for (size_t i = 0; i < _mesh_pts.size(); i += s_step) {
-            const cv::Vec3d p = pose.R * cv::Vec3d(_mesh_pts[i]) + pose.t;
-            if (p[2] <= 0.10) continue;
-            const int u = static_cast<int>(std::round(fx * p[0] / p[2] + cx));
-            const int v = static_cast<int>(std::round(fy * p[1] / p[2] + cy));
-            if (u >= 1 && u < img.cols - 1 && v >= 1 && v < img.rows - 1) {
-                cv::circle(sil_mask, cv::Point(u, v), 2, cv::Scalar(255), -1);
-            }
-        }
-        cv::morphologyEx(sil_mask, sil_mask, cv::MORPH_CLOSE,
-                         cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(7, 7)));
-        std::vector<std::vector<cv::Point>> sil_contours;
-        cv::findContours(sil_mask, sil_contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
-        cv::drawContours(img, sil_contours, -1, cv::Scalar(255, 0, 255), 2, cv::LINE_AA);
     }
 
     // 2. Draw 8-corner 3D Oriented Bounding Box
@@ -7310,12 +7298,13 @@ void UniversalPoseEstimator::drawOverlay(cv::Mat& img,
         }
     }
 
-    // 3. Scale-adaptive 3D Coordinate Axes at object center
-    const double axis_len = std::clamp(_real_bounding_diag_m * 0.28, 0.025, 0.15);
-    cv::Point2f p_c = proj_f(0, 0, 0);
-    cv::Point2f p_x = proj_f(axis_len, 0, 0);
-    cv::Point2f p_y = proj_f(0, axis_len, 0);
-    cv::Point2f p_z = proj_f(0, 0, axis_len);
+    // 3. Scale-adaptive 3D Coordinate Axes at geometric center
+    const cv::Vec3d org = _is_floor_standing ? cv::Vec3d(0, 0, 0) : (0.5 * (_cad_min + _cad_max));
+    const double axis_len = std::clamp(_real_bounding_diag_m * 0.22, 0.03, 0.14);
+    cv::Point2f p_c = proj_f(org[0], org[1], org[2]);
+    cv::Point2f p_x = proj_f(org[0] + axis_len, org[1], org[2]);
+    cv::Point2f p_y = proj_f(org[0], org[1] + axis_len, org[2]);
+    cv::Point2f p_z = proj_f(org[0], org[1], org[2] + axis_len);
     cv::arrowedLine(img, to_pt(p_c), to_pt(p_x), RED, 2, cv::LINE_AA, 0, 0.22);
     cv::arrowedLine(img, to_pt(p_c), to_pt(p_y), GREEN, 2, cv::LINE_AA, 0, 0.22);
     cv::arrowedLine(img, to_pt(p_c), to_pt(p_z), BLUE, 2, cv::LINE_AA, 0, 0.22);

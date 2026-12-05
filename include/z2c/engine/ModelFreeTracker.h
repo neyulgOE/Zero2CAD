@@ -67,6 +67,8 @@ public:
     double lastLatencyMs() const noexcept { return _last_latency_ms; }
     const IcpObservability6DoF& lastObservability() const noexcept { return _last_obs; }
     const cv::Mat& lastForegroundMask() const noexcept { return _last_fg_mask; }
+    const cv::Vec3d& bboxMinObj() const noexcept { return _bbox_min_obj; }
+    const cv::Vec3d& bboxMaxObj() const noexcept { return _bbox_max_obj; }
 
     void setLiveTsdfEnabled(bool enable) noexcept { _cfg.enable_live_tsdf = enable; }
     bool liveTsdfEnabled() const noexcept { return _cfg.enable_live_tsdf; }

@@ -228,6 +228,7 @@ private:
     QLineEdit* _edit_train_name = nullptr;
     QString _selected_symmetry = "preserve";
     QString _current_mesh_path;
+    bool _scan_has_mesh = false;
 
     QPushButton* _btn_train_onnx = nullptr;
     QProgressBar* _bar_train = nullptr;

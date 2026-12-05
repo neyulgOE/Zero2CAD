@@ -120,7 +120,7 @@ void Zero2CADMainWindow::setupUi() {
         QTabWidget::pane { border:1px solid #1f2937; border-radius:7px; background:#111827; padding:6px; }
         QTabBar::tab { background:#0f172a; color:#94a3b8; border:1px solid #1f2937; padding:6px 10px; border-top-left-radius:6px; border-top-right-radius:6px; font-weight:600; }
         QTabBar::tab:selected { background:#1e3a8a; color:#ffffff; border-color:#3b82f6; }
-        QProgressBar { border:1px solid #334155; border-radius:5px; background:#0f172a; text-align:center; height:18px; font-weight:bold; font-size:11px; }
+        QProgressBar { border:1px solid #334155; border-radius:5px; background:#0f172a; color:#f8fafc; text-align:center; height:20px; font-weight:bold; font-size:11px; }
         QProgressBar::chunk { background:#10b981; border-radius:4px; }
         QScrollArea { border:none; background:transparent; }
     )");
@@ -163,8 +163,8 @@ void Zero2CADMainWindow::setupUi() {
     top_hl->addWidget(brand);
     top_hl->addWidget(btn_demo);
     top_hl->addStretch(1);
-    addWsTab("① 📷 Quét & Dựng 3D", ModeScan3D);
-    addWsTab("② 🧠 Chuẩn Bị & Train AI", ModeCadTrain);
+    addWsTab("① 📷 Quét && Dựng 3D", ModeScan3D);
+    addWsTab("② 🧠 Chuẩn Bị && Train AI", ModeCadTrain);
     addWsTab("③ 🎯 Nhận Diện 6DoF", ModeRun6DoF);
     addWsTab("④ ⚡ Bám Vật Lạ", ModePoint2Pose);
     connect(_ws_btn_group, QOverload<int>::of(&QButtonGroup::idClicked), this, &Zero2CADMainWindow::switchWorkspace);
@@ -222,7 +222,7 @@ void Zero2CADMainWindow::setupUi() {
     };
     _pill_obb    = makePillChk("Hộp 3D", true);
     _pill_wire   = makePillChk("Cạnh CAD", true);
-    _pill_axes   = makePillChk("Trục & HUD", true);
+    _pill_axes   = makePillChk("Trục && HUD", true);
     _pill_pts    = makePillChk("Điểm 3D", false);
     _pill_depth  = makePillChk("Kèm Depth", false);
     _pill_3d_fov = makePillChk("Kèm 3D FOV", false);
@@ -437,12 +437,17 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     auto* tab_live = new QWidget;
     auto* tl_vl = new QVBoxLayout(tab_live);
     tl_vl->setSpacing(6);
-    auto* hint_live = new QLabel("Click hoặc Kéo khung quanh vật trên Video để bám 6DoF & đắp lưới 3D trực tiếp ở 30 FPS.");
+    auto* hint_live = new QLabel(
+        "Quét kiểu Point2Pose: Camera để cố định, tay cầm xoay vật (hoặc đặt bàn xoay) — "
+        "hoặc cầm camera đi quanh vật.\n"
+        "👉 Click hoặc Kéo khung quanh vật trên Video để tách nền & đắp lưới 3D trực tiếp!");
     hint_live->setWordWrap(true);
-    hint_live->setStyleSheet("color:#94a3b8; font-size:11px;");
+    hint_live->setStyleSheet("color:#cbd5e1; font-size:11px; line-height:1.35;");
     _edit_live_scan_name = new QLineEdit("vat_quet_moi");
     _bar_live_cov = new QProgressBar;
     _bar_live_cov->setRange(0, 100);
+    _bar_live_cov->setValue(0);
+    _bar_live_cov->setTextVisible(true);
     _bar_live_cov->setFormat("Độ phủ các mặt: %p%");
     _lbl_live_scan_hint = new QLabel("⚪ Chưa chọn vật trên khung Video.");
     _lbl_live_scan_hint->setWordWrap(true);
@@ -463,6 +468,14 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     connect(btn_finish_live, &QPushButton::clicked, this, &Zero2CADMainWindow::onFinishLiveScanClicked);
     connect(btn_reset_live, &QPushButton::clicked, this, [this] {
         _scene_mgr.clearModelFreeObjects();
+        _latest_poses.clear();
+        _scan_has_mesh = false;
+        _viewport_3d->clearMesh();
+        _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+        if (_latest_frame.valid()) {
+            _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 2);
+            _viewport_3d->autoCenter();
+        }
         _bar_live_cov->setValue(0);
         _lbl_live_scan_hint->setText("⚪ Đã đặt lại. Click hoặc Kéo khung chọn vật trên Video.");
         refreshDisplayViews();
@@ -521,7 +534,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     // Card 2: 6-Option Mesh-to-CAD Post-Processing (with Progressive Disclosure!)
     auto* grp_post = new QGroupBox("Chuẩn Hóa Hình Học Mesh → CAD");
     auto* gp_vl = new QVBoxLayout(grp_post);
-    _btn_postprocess_cad = new QPushButton("✨ Làm Mịn & Sắc Cạnh Chuẩn CAD");
+    _btn_postprocess_cad = new QPushButton("✨ Làm Mịn && Sắc Cạnh Chuẩn CAD");
     _btn_postprocess_cad->setStyleSheet("QPushButton { background:#0f766e; border-color:#14b8a6; color:white; min-height:32px; }");
 
     auto* drawer_pp = new CollapsibleDrawer("Tùy chỉnh 6 bước xử lý hình học");
@@ -583,7 +596,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceTrainPage() {
     auto* btn_open = new QPushButton("📂 Mở File");
     _btn_region_colors = new QPushButton("🎨 Vùng Phẳng");
     _btn_region_colors->setCheckable(true);
-    auto* btn_sym = new QPushButton("⚙ Hướng & Đối Xứng...");
+    auto* btn_sym = new QPushButton("⚙ Hướng && Đối Xứng...");
     cad_btn_row->addWidget(btn_open);
     cad_btn_row->addWidget(_btn_region_colors);
     cad_btn_row->addWidget(btn_sym);
@@ -608,7 +621,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceTrainPage() {
     name_row->addWidget(_edit_train_name, 1);
     gt_vl->addLayout(name_row);
 
-    _btn_train_onnx = new QPushButton("🚀 Train AI & Đóng Gói .onnx (GPU)");
+    _btn_train_onnx = new QPushButton("🚀 Train AI && Đóng Gói .onnx (GPU)");
     _btn_train_onnx->setStyleSheet(
         "QPushButton { background:#4f46e5; border-color:#818cf8; color:white; min-height:36px; font-size:13px; }"
         "QPushButton:hover { background:#6366f1; }");
@@ -630,7 +643,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceTrainPage() {
     _spin_batch = new QSpinBox;      _spin_batch->setRange(2, 64);         _spin_batch->setValue(8);
     _spin_lr = new QDoubleSpinBox;   _spin_lr->setDecimals(4); _spin_lr->setRange(0.0001, 0.02); _spin_lr->setSingleStep(0.0005); _spin_lr->setValue(0.0010);
     _chk_skip_train = new QCheckBox("Chỉ đóng gói lại nhanh (dùng Checkpoint sẵn có)");
-    auto* btn_clear_cache = new QPushButton("🧹 Xóa Checkpoint & Học Lại Từ Đầu");
+    auto* btn_clear_cache = new QPushButton("🧹 Xóa Checkpoint && Học Lại Từ Đầu");
 
     tr_form->addRow("Số Epochs:", _spin_epochs);
     tr_form->addRow("Góc nhìn / Epoch:", _spin_samples_ep);
@@ -652,7 +665,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceTrainPage() {
     // Card 3: Compact Verification & Embedded RKNN Row (2 clean buttons!)
     auto* grp_ver = new QGroupBox("3. Kiểm Chuẩn & Nhúng NPU (Orange Pi 5B)");
     auto* gv_hl = new QHBoxLayout(grp_ver);
-    auto* btn_bench = new QPushButton("🧪 Oracle & FPFH");
+    auto* btn_bench = new QPushButton("🧪 Oracle && FPFH");
     btn_bench->setToolTip("Chạy kiểm chuẩn hệ tọa độ Oracle (ADD-S) & đối chứng FPFH cổ điển");
     auto* btn_rknn = new QPushButton("📦 Xuất / Giả Lập RKNN...");
     gv_hl->addWidget(btn_bench);
@@ -1005,11 +1018,25 @@ void Zero2CADMainWindow::switchWorkspace(int mode_id) {
     if (_btn_vp_eraser) _btn_vp_eraser->setChecked(false);
 
     if (_mode == ModeScan3D) {
+        // Isolate Scan mode strictly from Workspace ③ CAD .onnx overlays & Workspace ② STL files!
+        _latest_poses.erase(
+            std::remove_if(_latest_poses.begin(), _latest_poses.end(),
+                           [](const ObjectPose& p) { return !p.is_model_free; }),
+            _latest_poses.end());
         _video_stage->show();
         _viewport_stage->show();
         _chk_vp_heatmap->show();
+        _pill_wire->hide();
         _pill_3d_fov->hide();
         _video_canvas->setInteractionMode(SmartVideoCanvas::InteractionMode::SelectObject);
+        if (!_scene_mgr.activeModelFreeTracker() && !_scan_has_mesh) {
+            _viewport_3d->clearMesh();
+            _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+            if (_latest_frame.valid()) {
+                _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 2);
+                _viewport_3d->autoCenter();
+            }
+        }
         _center_splitter->setSizes({560, 540});
     } else if (_mode == ModeCadTrain) {
         _video_stage->hide();
@@ -1017,21 +1044,30 @@ void Zero2CADMainWindow::switchWorkspace(int mode_id) {
         _chk_vp_heatmap->hide();
         _viewport_3d->clearPoseInspectionOverlay();
         _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
-        if (!_viewport_3d->hasMesh() && _list_cad->count() > 0) {
-            _list_cad->setCurrentRow(0);
-            onCadListClicked(_list_cad->item(0));
+        if (!_viewport_3d->hasMesh()) {
+            if (!_current_mesh_path.isEmpty() && QFileInfo::exists(_current_mesh_path)) {
+                _viewport_3d->loadMeshFile(_current_mesh_path);
+            } else if (_list_cad->count() > 0) {
+                _list_cad->setCurrentRow(0);
+                onCadListClicked(_list_cad->item(0));
+            }
         }
     } else if (_mode == ModeRun6DoF) {
         _video_stage->show();
         _chk_vp_heatmap->hide();
+        _pill_wire->show();
         _pill_3d_fov->show();
         _viewport_stage->setVisible(_pill_3d_fov->isChecked());
         _video_canvas->setInteractionMode(SmartVideoCanvas::InteractionMode::RoiCrop2D);
         if (_pill_3d_fov->isChecked()) _center_splitter->setSizes({640, 440});
+        if (_latest_frame.valid() && (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play))) {
+            runSynchronousInferenceOnCurrentFrame(true);
+        }
     } else { // ModePoint2Pose
         _video_stage->show();
         _viewport_stage->show();
         _chk_vp_heatmap->show();
+        _pill_wire->setVisible(_chk_p2p_hybrid->isChecked());
         _pill_3d_fov->hide();
         _video_canvas->setInteractionMode(SmartVideoCanvas::InteractionMode::SelectObject);
         _center_splitter->setSizes({600, 480});
@@ -1686,6 +1722,7 @@ void Zero2CADMainWindow::onFinishLiveScanClicked() {
     cad.saveBinaryPly(ply.toStdString());
 
     _current_mesh_path = ply;
+    _scan_has_mesh = true;
     _edit_train_name->setText(name);
     populateCadFilesList();
     _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
@@ -1737,6 +1774,7 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
                 const QString out_ply = rec_dir + "/reconstruction/mesh.ply";
                 if (code == 0 && QFileInfo::exists(out_ply)) {
                     _current_mesh_path = out_ply;
+                    _scan_has_mesh = true;
                     _viewport_3d->loadMeshFile(out_ply);
                     appendLog("🎉 Dựng Mesh Offline hoàn tất: " + out_ply);
                 } else if (code != 0) {
@@ -1778,9 +1816,10 @@ void Zero2CADMainWindow::onRunCadPostprocessClicked() {
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, proc, out_ply](int code, QProcess::ExitStatus) {
                 _btn_postprocess_cad->setEnabled(true);
-                _btn_postprocess_cad->setText("✨ Làm Mịn & Sắc Cạnh Chuẩn CAD");
+                _btn_postprocess_cad->setText("✨ Làm Mịn && Sắc Cạnh Chuẩn CAD");
                 if (code == 0 && QFileInfo::exists(out_ply)) {
                     _current_mesh_path = out_ply;
+                    _scan_has_mesh = true;
                     _viewport_3d->loadMeshFile(out_ply);
                     appendLog("✨ Đã chuẩn hóa hình học Mesh → CAD thành công: " + out_ply);
                 } else {
@@ -1798,6 +1837,7 @@ void Zero2CADMainWindow::onCadListClicked(QListWidgetItem* item) {
     const QString path = item->data(Qt::UserRole).toString();
     if (QFileInfo::exists(path) && _viewport_3d->loadMeshFile(path)) {
         _current_mesh_path = path;
+        _scan_has_mesh = false;
         _btn_region_colors->blockSignals(true);
         _btn_region_colors->setChecked(false);
         _btn_region_colors->blockSignals(false);
@@ -1851,7 +1891,7 @@ void Zero2CADMainWindow::onOpenOrientationSymmetryDialog() {
 void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
     if (_train_proc && _train_proc->state() != QProcess::NotRunning) {
         _train_proc->kill();
-        _btn_train_onnx->setText("🚀 Train AI & Đóng Gói .onnx (GPU)");
+        _btn_train_onnx->setText("🚀 Train AI && Đóng Gói .onnx (GPU)");
         _bar_train->hide();
         _lbl_train_metrics->setText("⏹ Đã hủy tiến trình huấn luyện.");
         appendLog("⏹ Đã hủy huấn luyện AI.");
@@ -1908,7 +1948,7 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
 
     connect(_train_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, expected_onnx, name](int code, QProcess::ExitStatus) {
-                _btn_train_onnx->setText("🚀 Train AI & Đóng Gói .onnx (GPU)");
+                _btn_train_onnx->setText("🚀 Train AI && Đóng Gói .onnx (GPU)");
                 if (code == 0 && QFileInfo::exists(expected_onnx)) {
                     _bar_train->setValue(100);
                     _lbl_train_metrics->setText("✅ Hoàn tất! Đã tạo & nạp nóng models/" + name + ".onnx");
@@ -2029,6 +2069,7 @@ void Zero2CADMainWindow::onExportActiveUnknownToCadClicked() {
     cad.saveBinaryPly(ply.toStdString());
 
     _current_mesh_path = ply;
+    _scan_has_mesh = true;
     _edit_train_name->setText(name);
     populateCadFilesList();
     _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);

@@ -37,6 +37,7 @@ public:
 
     // Mesh operations
     void setCanonicalMesh(const CanonicalMesh& mesh, bool reset_history = false, bool auto_center = false);
+    void clearMesh();
     CanonicalMesh exportCanonicalMesh() const;
     bool loadMeshFile(const QString& path);
     bool savePlyFile(const QString& path) const;

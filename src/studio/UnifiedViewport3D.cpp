@@ -133,6 +133,19 @@ void UnifiedViewport3D::setCanonicalMesh(const CanonicalMesh& mesh, bool reset_h
     update();
 }
 
+void UnifiedViewport3D::clearMesh() {
+    _vx.clear(); _vy.clear(); _vz.clear();
+    _vnx.clear(); _vny.clear(); _vnz.clear();
+    _vr.clear(); _vg.clear(); _vb.clear();
+    _orig_vr.clear(); _orig_vg.clear(); _orig_vb.clear();
+    _faces.clear();
+    _history.clear();
+    _region_colored = false;
+    _mesh_dirty = false;
+    clearPoseInspectionOverlay();
+    update();
+}
+
 CanonicalMesh UnifiedViewport3D::exportCanonicalMesh() const {
     CanonicalMesh m;
     const size_t nv = _vx.size();

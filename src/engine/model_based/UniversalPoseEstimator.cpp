@@ -9,7 +9,9 @@
 #include <iomanip>
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
 #include <random>
+#include <thread>
 #include <unordered_map>
 
 namespace tmcad {
@@ -2674,12 +2676,40 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
     if (!fileExists(onnx_path)) return false;
 
     try {
+        const unsigned hw_threads = std::max(2u, std::thread::hardware_concurrency() / 2);
         Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(4);
+        opts.SetIntraOpNumThreads(static_cast<int>(hw_threads));
         opts.SetInterOpNumThreads(1);
         opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-        _ort_session = std::make_unique<Ort::Session>(_ort_env, onnx_path.c_str(), opts);
+
+        const char* force_cpu = std::getenv("Z2C_FORCE_CPU");
+        const bool want_cuda = !(force_cpu && std::string(force_cpu) == "1");
+        bool cuda_ok = false;
+        if (want_cuda) {
+            try {
+                OrtCUDAProviderOptions cuda_opts;
+                cuda_opts.device_id = 0;
+                cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+                cuda_opts.do_copy_in_default_stream = 1;
+                opts.AppendExecutionProvider_CUDA(cuda_opts);
+                cuda_ok = true;
+            } catch (const std::exception& e) {
+                std::cerr << "[UniversalPoseEstimator] CUDA EP unavailable (" << e.what() << "), falling back to CPU.\n";
+            }
+        }
+        try {
+            _ort_session = std::make_unique<Ort::Session>(_ort_env, onnx_path.c_str(), opts);
+        } catch (const std::exception& e) {
+            if (!cuda_ok) throw;
+            std::cerr << "[UniversalPoseEstimator] CUDA session failed (" << e.what() << "), retrying on CPU.\n";
+            Ort::SessionOptions cpu_opts;
+            cpu_opts.SetIntraOpNumThreads(static_cast<int>(hw_threads));
+            cpu_opts.SetInterOpNumThreads(1);
+            cpu_opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+            cpu_opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            _ort_session = std::make_unique<Ort::Session>(_ort_env, onnx_path.c_str(), cpu_opts);
+        }
         _ort_loaded = true;
         _loaded_onnx_path = onnx_path;
         _model_name = extractStem(onnx_path);
@@ -2694,6 +2724,8 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
         _cad_centroids.clear();
         _mesh_pts.clear();
         _mesh_normals.clear();
+        _mesh_colors_rgb.clear();
+        _has_surface_colors = false;
         _cad_feature_edges.clear();
         _cad_top_polygon.clear();
         _cad_foot_centers.clear();
@@ -2718,14 +2750,22 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
             unpackBlackBoxOnnxMetadata();
 
             // Auto-load Shared 2D Vision Backbones (FastSAM + DINOv2) & Per-CAD Multi-View Templates
+            std::vector<std::filesystem::path> ancestor_roots;
             {
-                std::filesystem::path onnx_p(onnx_path);
-                std::filesystem::path repo_root_cand = onnx_p.parent_path().parent_path();
-                std::vector<std::filesystem::path> shared_dirs = {
-                    onnx_p.parent_path() / "shared",
-                    repo_root_cand / "models" / "shared",
-                    std::filesystem::path("models") / "shared"
-                };
+                std::filesystem::path onnx_p = std::filesystem::absolute(onnx_path);
+                std::filesystem::path cur = onnx_p.parent_path();
+                for (int up = 0; up < 5 && !cur.empty(); ++up) {
+                    ancestor_roots.push_back(cur);
+                    if (!cur.has_parent_path() || cur.parent_path() == cur) break;
+                    cur = cur.parent_path();
+                }
+
+                std::vector<std::filesystem::path> shared_dirs;
+                shared_dirs.push_back(onnx_p.parent_path() / "shared");
+                for (const auto& anc : ancestor_roots) {
+                    shared_dirs.push_back(anc / "models" / "shared");
+                }
+                shared_dirs.push_back(std::filesystem::path("models") / "shared");
                 for (const auto& sd : shared_dirs) {
                     const std::string fs_p = (sd / "fastsam_s.onnx").string();
                     const std::string dn_p = (sd / "dinov2_vits14.onnx").string();
@@ -2735,10 +2775,13 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
                     }
                 }
                 std::vector<std::string> tpl_cands = {
-                    (onnx_p.parent_path() / (_model_name + "_templates.bin")).string(),
-                    (repo_root_cand / "models" / (_model_name + "_templates.bin")).string(),
-                    "models/" + _model_name + "_templates.bin"
+                    (onnx_p.parent_path() / (_model_name + "_templates.bin")).string()
                 };
+                for (const auto& anc : ancestor_roots) {
+                    tpl_cands.push_back((anc / "models" / (_model_name + "_templates.bin")).string());
+                    tpl_cands.push_back((anc / "output" / "cad2pose" / "onnx_models" / (_model_name + "_templates.bin")).string());
+                }
+                tpl_cands.push_back("models/" + _model_name + "_templates.bin");
                 for (const auto& tp : tpl_cands) {
                     if (fileExists(tp) && _mask_matcher.loadTemplates(tp)) {
                         break;
@@ -2747,15 +2790,18 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
             }
 
             // Auto-discover optional <CAD_NAME>_profile.json for adaptive solver hints
-            std::filesystem::path onnx_p(onnx_path);
-            std::filesystem::path repo_root_cand = onnx_p.parent_path().parent_path();
+            std::filesystem::path onnx_p = std::filesystem::absolute(onnx_path);
             std::vector<std::string> profile_cands = {
                 (onnx_p.parent_path() / (_model_name + "_profile.json")).string(),
+                "output/cad2pose/cad_assets/" + _model_name + "/" + _model_name + "_profile.json",
                 "CAD_DATA/" + _model_name + "/" + _model_name + "_profile.json",
-                (repo_root_cand / "CAD_DATA" / _model_name / (_model_name + "_profile.json")).string(),
-                "configs/" + _model_name + "_profile.json",
-                (repo_root_cand / "configs" / (_model_name + "_profile.json")).string()
+                "configs/" + _model_name + "_profile.json"
             };
+            for (const auto& anc : ancestor_roots) {
+                profile_cands.push_back((anc / "output" / "cad2pose" / "cad_assets" / _model_name / (_model_name + "_profile.json")).string());
+                profile_cands.push_back((anc / "CAD_DATA" / _model_name / (_model_name + "_profile.json")).string());
+                profile_cands.push_back((anc / "configs" / (_model_name + "_profile.json")).string());
+            }
             for (const auto& prof : profile_cands) {
                 if (fileExists(prof) && loadUniversalProfile(prof)) {
                     break;
@@ -2765,9 +2811,13 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
             if (_symmetry_code == 0) {
                 std::vector<std::string> sym_cands = {
                     (onnx_p.parent_path() / (_model_name + "_symmetry.json")).string(),
-                    "CAD_DATA/" + _model_name + "/" + _model_name + "_symmetry.json",
-                    (repo_root_cand / "CAD_DATA" / _model_name / (_model_name + "_symmetry.json")).string()
+                    "output/cad2pose/cad_assets/" + _model_name + "/" + _model_name + "_symmetry.json",
+                    "CAD_DATA/" + _model_name + "/" + _model_name + "_symmetry.json"
                 };
+                for (const auto& anc : ancestor_roots) {
+                    sym_cands.push_back((anc / "output" / "cad2pose" / "cad_assets" / _model_name / (_model_name + "_symmetry.json")).string());
+                    sym_cands.push_back((anc / "CAD_DATA" / _model_name / (_model_name + "_symmetry.json")).string());
+                }
                 for (const auto& sym_p : sym_cands) {
                     if (fileExists(sym_p)) {
                         std::ifstream sifs(sym_p);
@@ -2787,7 +2837,9 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
             filterCleanCadFeatureEdges(_cad_feature_edges, _cad_min, _cad_max, _is_floor_standing);
             detectSo2RotationalSymmetry();
             std::vector<cv::Matx33d> tracker_syms = _symmetry_matrices;
-            if (_is_so2_rot_symmetric && _so2_sym_axis >= 0 && _so2_sym_axis < 3) {
+            if (_has_surface_colors) {
+                tracker_syms = {cv::Matx33d::eye()};
+            } else if (_is_so2_rot_symmetric && _so2_sym_axis >= 0 && _so2_sym_axis < 3) {
                 tracker_syms.clear();
                 tracker_syms.reserve(36);
                 cv::Vec3d sym_ax(0.0, 0.0, 0.0);
@@ -2809,6 +2861,7 @@ bool UniversalPoseEstimator::loadModelOnnx(const std::string& onnx_path)
                       << " | Surf Pts: " << _mesh_pts.size()
                       << " | Edges: " << _cad_feature_edges.size()
                       << " | SymMats: " << _symmetry_matrices.size()
+                      << " | ColorSurf: " << (_has_surface_colors ? "YES" : "NO")
                       << " | SO2Sym: " << (_is_so2_rot_symmetric ? ("YES(ax=" + std::to_string(_so2_sym_axis) + ")") : "NO")
                       << std::endl;
             return true;
@@ -2909,6 +2962,52 @@ bool UniversalPoseEstimator::unpackBlackBoxOnnx()
                 } else {
                     _mesh_normals[i] = cv::Vec3f(0.0f, 0.0f, 1.0f);
                 }
+            }
+        }
+    }
+
+    // 3b. Optional cad_surface_colors: (N_surf, 3) RGB in [0, 1], or -1 if uncolored
+    _mesh_colors_rgb.clear();
+    _has_surface_colors = false;
+    if (const Ort::Value* vc = findOut("cad_surface_colors")) {
+        auto shape_c = vc->GetTensorTypeAndShapeInfo().GetShape();
+        const float* c_ptr = vc->GetTensorData<float>();
+        if (shape_c.size() == 2 && shape_c[1] == 3 && c_ptr &&
+            static_cast<size_t>(shape_c[0]) == _mesh_pts.size() && !_mesh_pts.empty()) {
+            _mesh_colors_rgb.resize(_mesh_pts.size());
+            double mean_rgb[3] = {0.0, 0.0, 0.0};
+            size_t valid_cols = 0;
+            for (size_t i = 0; i < _mesh_pts.size(); ++i) {
+                const float r = c_ptr[i * 3 + 0];
+                const float g = c_ptr[i * 3 + 1];
+                const float b = c_ptr[i * 3 + 2];
+                _mesh_colors_rgb[i] = cv::Vec3f(r, g, b);
+                if (r >= 0.0f && g >= 0.0f && b >= 0.0f) {
+                    mean_rgb[0] += r;
+                    mean_rgb[1] += g;
+                    mean_rgb[2] += b;
+                    ++valid_cols;
+                }
+            }
+            if (valid_cols >= 64) {
+                mean_rgb[0] /= static_cast<double>(valid_cols);
+                mean_rgb[1] /= static_cast<double>(valid_cols);
+                mean_rgb[2] /= static_cast<double>(valid_cols);
+                double var_rgb[3] = {0.0, 0.0, 0.0};
+                for (size_t i = 0; i < _mesh_pts.size(); ++i) {
+                    const auto& c = _mesh_colors_rgb[i];
+                    if (c[0] >= 0.0f && c[1] >= 0.0f && c[2] >= 0.0f) {
+                        var_rgb[0] += (c[0] - mean_rgb[0]) * (c[0] - mean_rgb[0]);
+                        var_rgb[1] += (c[1] - mean_rgb[1]) * (c[1] - mean_rgb[1]);
+                        var_rgb[2] += (c[2] - mean_rgb[2]) * (c[2] - mean_rgb[2]);
+                    }
+                }
+                const double max_std = std::sqrt(
+                    std::max({var_rgb[0], var_rgb[1], var_rgb[2]}) / static_cast<double>(valid_cols));
+                _has_surface_colors = (max_std >= 0.045);
+            }
+            if (!_has_surface_colors) {
+                _mesh_colors_rgb.clear();
             }
         }
     }
@@ -3528,7 +3627,7 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
         }
     }
 
-    // 4. Confidence-Weighted 4-Point RANSAC Kabsch SVD
+    // 4. Confidence-Weighted Correspondence Pool + KISS-Matcher Graph (Matula-Beck k-core + Maximal Cliques)
     std::mt19937 rng(1337);
     std::vector<float> sample_weights(nms_indices.size());
     for (size_t i = 0; i < nms_indices.size(); ++i) {
@@ -3539,9 +3638,60 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
             sample_weights[i] = std::max(0.01f, std::exp((sc - max_best_sim) / 0.10f));
         }
     }
-    std::discrete_distribution<int> dist(sample_weights.begin(), sample_weights.end());
 
-    const int max_ransac_iters = _is_floor_standing ? 450 : 900;
+    // 4a. Deterministic O(|V|+|E|) KISS Compatibility Graph Solver (< 1 ms, handles >85% clutter outliers!)
+    if (nms_indices.size() >= 8) {
+        std::vector<z2c::Correspondence3D> kiss_corrs;
+        kiss_corrs.reserve(nms_indices.size());
+        for (size_t k = 0; k < nms_indices.size(); ++k) {
+            const int idx = nms_indices[k];
+            z2c::Correspondence3D c;
+            c.p_obs = obs_pts[idx];
+            c.q_cad = _cad_centroids[matches[idx]];
+            c.weight = sample_weights[k];
+            kiss_corrs.push_back(c);
+        }
+        z2c::KissCompatibilityGraph::Config kcfg;
+        kcfg.distance_tol_m = std::clamp(inlier_thresh * 0.85, 0.006, 0.032);
+        kcfg.min_pair_sep_m = std::clamp(_real_bounding_diag_m * 0.08, 0.008, 0.050);
+        kcfg.min_clique_size = 4;
+        kcfg.max_hypotheses = 4;
+        kcfg.inlier_gate_m = inlier_thresh;
+
+        auto graph_hyps = z2c::KissCompatibilityGraph::solveMultiHypotheses(kiss_corrs, kcfg);
+        for (const auto& gh : graph_hyps) {
+            if (!gh.valid) continue;
+            if (!isCandidateRotationValid(gh.R) || !isInTargetWorkspace(gh.t) ||
+                !passesClusterContainment(gh.R, gh.t)) {
+                continue;
+            }
+            int inliers = 0;
+            double err_sum = 0.0;
+            std::vector<uint8_t> mask(N, 0);
+            for (size_t i = 0; i < N; ++i) {
+                const cv::Vec3d pred = gh.R * cv::Vec3d(_cad_centroids[matches[i]]) + gh.t;
+                const double e = cv::norm(pred - cv::Vec3d(obs_pts[i]));
+                if (e <= inlier_thresh) {
+                    ++inliers;
+                    err_sum += e * e;
+                    mask[i] = 1;
+                }
+            }
+            if (inliers > best_inliers || (inliers == best_inliers && err_sum < best_err_sum)) {
+                best_inliers = inliers;
+                best_err_sum = err_sum;
+                best_mask = std::move(mask);
+                best_pose.valid = true;
+                best_pose.R = gh.R;
+                best_pose.t = gh.t;
+            }
+        }
+    }
+
+    // 4b. Adaptive Residual RANSAC Kabsch (cuts iterations 10x when KISS-Matcher already locked strong clique!)
+    std::discrete_distribution<int> dist(sample_weights.begin(), sample_weights.end());
+    const bool kiss_locked = (best_pose.valid && (best_inliers >= static_cast<int>(0.38 * N) || best_inliers >= 32));
+    const int max_ransac_iters = kiss_locked ? 80 : (_is_floor_standing ? 450 : 650);
     for (int iter = 0; iter < max_ransac_iters; ++iter) {
         int idxs[4];
         for (int s = 0; s < 4; ++s) {
@@ -4760,6 +4910,7 @@ void UniversalPoseEstimator::refinePoseUniversalCrease2D3D(ObjectPose& pose,
     if (_is_floor_standing || icp_cloud.size() < 250) {
         refinePoseUniversalCrease2D3D(pose, rgb, intr);
     }
+    resolveColorSymmetryOrientation(pose, rgb, depth_z16, intr);
     pose.bbox_2d = projectCadBoundingBox(pose.R, pose.t, intr, img_w, img_h, &pose.corners_2d);
 
     pose.cluster_points_count = static_cast<int>(icp_cloud.size());
@@ -5350,7 +5501,9 @@ void UniversalPoseEstimator::detectSo2RotationalSymmetry()
 
 void UniversalPoseEstimator::applySo2SpinStabilization(cv::Matx33d& R, cv::Vec3d& t) const
 {
-    if (_is_floor_standing || !_is_so2_rot_symmetric) return;
+    if (_is_floor_standing || !_is_so2_rot_symmetric || _has_surface_colors) return;
+    // Preserve true physical spin angle when Point2Pose f2m Canonical Texture Anchor is locked onto label graphics!
+    if (_tracker.hasTextureAnchorLock()) return;
 
     const int ax = _so2_sym_axis;
     const int s1 = (ax + 1) % 3;
@@ -5385,6 +5538,124 @@ void UniversalPoseEstimator::applySo2SpinStabilization(cv::Matx33d& R, cv::Vec3d
     const cv::Vec3d world_mid = R * cad_mid + t;
     R = R_stab;
     t = world_mid - R * cad_mid;
+}
+
+void UniversalPoseEstimator::resolveColorSymmetryOrientation(ObjectPose& pose,
+                                                             const cv::Mat& rgb,
+                                                             const cv::Mat& depth_z16,
+                                                             const CameraIntrinsics& intr) const
+{
+    if (!pose.valid || !_has_surface_colors || rgb.empty() || rgb.type() != CV_8UC3 ||
+        _mesh_colors_rgb.size() != _mesh_pts.size() || _mesh_normals.size() != _mesh_pts.size()) {
+        return;
+    }
+
+    std::vector<cv::Matx33d> cand_syms;
+    if (_is_so2_rot_symmetric && _so2_sym_axis >= 0 && _so2_sym_axis < 3) {
+        cand_syms.reserve(36);
+        cv::Vec3d sym_ax(0.0, 0.0, 0.0);
+        sym_ax[_so2_sym_axis] = 1.0;
+        for (int deg = 0; deg < 360; deg += 10) {
+            cand_syms.push_back(axisAngleToMat33(sym_ax, static_cast<double>(deg) * kPi / 180.0));
+        }
+    } else if (_symmetry_matrices.size() > 1) {
+        cand_syms = _symmetry_matrices;
+    } else {
+        return;
+    }
+
+    const int w = rgb.cols;
+    const int h = rgb.rows;
+    const double fx = (intr.fx > 100.0) ? intr.fx : 608.215;
+    const double fy = (intr.fy > 100.0) ? intr.fy : 608.128;
+    const double cx = (intr.ppx > 10.0) ? intr.ppx : ((intr.cx > 10.0) ? intr.cx : 0.5 * w);
+    const double cy = (intr.ppy > 10.0) ? intr.ppy : ((intr.cy > 10.0) ? intr.cy : 0.5 * h);
+    const bool has_depth = (!depth_z16.empty() && depth_z16.type() == CV_16UC1 &&
+                            depth_z16.cols == w && depth_z16.rows == h);
+    const double d_scale = (intr.depth_scale > 0.0) ? intr.depth_scale : 0.001;
+    const double z_tol = std::max(0.014, 0.06 * std::max(0.05, _real_bounding_diag_m));
+
+    const cv::Vec3d cad_mid = 0.5 * (_cad_min + _cad_max);
+    const cv::Vec3d world_mid = pose.R * cad_mid + pose.t;
+    const size_t step = std::max<size_t>(1, _mesh_pts.size() / 1200);
+
+    auto evalSymColorErr = [&](const cv::Matx33d& R_c, const cv::Vec3d& t_c, int& out_cnt) -> double {
+        double err_sum = 0.0;
+        int cnt = 0;
+        for (size_t i = 0; i < _mesh_pts.size(); i += step) {
+            const auto& cad_col = _mesh_colors_rgb[i];
+            if (cad_col[0] < 0.0f || cad_col[1] < 0.0f || cad_col[2] < 0.0f) continue;
+            const cv::Vec3d p_cam = R_c * cv::Vec3d(_mesh_pts[i]) + t_c;
+            const double p_norm = cv::norm(p_cam);
+            if (p_cam[2] <= 0.10 || p_norm <= 1e-6) continue;
+            const cv::Vec3d n_cam = R_c * cv::Vec3d(_mesh_normals[i]);
+            if (n_cam.dot(p_cam) >= -0.15 * p_norm) continue;
+
+            const int u = static_cast<int>(std::round(fx * p_cam[0] / p_cam[2] + cx));
+            const int v = static_cast<int>(std::round(fy * p_cam[1] / p_cam[2] + cy));
+            if (u < 0 || u >= w || v < 0 || v >= h) continue;
+            if (has_depth) {
+                const uint16_t raw_d = depth_z16.at<uint16_t>(v, u);
+                if (raw_d > 0) {
+                    const double z_obs = static_cast<double>(raw_d) * d_scale;
+                    if (std::abs(z_obs - p_cam[2]) > z_tol) continue;
+                }
+            }
+
+            const cv::Vec3b bgr = rgb.at<cv::Vec3b>(v, u);
+            const float r_o = static_cast<float>(bgr[2]) * (1.0f / 255.0f);
+            const float g_o = static_cast<float>(bgr[1]) * (1.0f / 255.0f);
+            const float b_o = static_cast<float>(bgr[0]) * (1.0f / 255.0f);
+            const float min_c = std::min({r_o, g_o, b_o});
+            if (min_c > 0.98f) continue;
+
+            const float s_obs = std::max(r_o + g_o + b_o, 0.12f);
+            const float s_cad = std::max(cad_col[0] + cad_col[1] + cad_col[2], 0.12f);
+            const double chrom_l1 =
+                std::abs(r_o / s_obs - cad_col[0] / s_cad) +
+                std::abs(g_o / s_obs - cad_col[1] / s_cad) +
+                std::abs(b_o / s_obs - cad_col[2] / s_cad);
+            const double rgb_l1 =
+                std::abs(r_o - cad_col[0]) +
+                std::abs(g_o - cad_col[1]) +
+                std::abs(b_o - cad_col[2]);
+            err_sum += 0.70 * chrom_l1 + 0.30 * rgb_l1;
+            ++cnt;
+        }
+        out_cnt = cnt;
+        return (cnt > 0) ? (err_sum / static_cast<double>(cnt)) : 1e9;
+    };
+
+    int base_cnt = 0;
+    const double base_err = evalSymColorErr(pose.R, pose.t, base_cnt);
+    double best_err = 1e9;
+    int best_cnt = 0;
+    cv::Matx33d best_R = pose.R;
+    cv::Vec3d best_t = pose.t;
+
+    for (const auto& S_k : cand_syms) {
+        const cv::Matx33d R_c = pose.R * S_k;
+        const cv::Vec3d t_c = world_mid - R_c * cad_mid;
+        int cnt = 0;
+        const double err = evalSymColorErr(R_c, t_c, cnt);
+        if (cnt >= 12 && err < best_err) {
+            best_err = err;
+            best_cnt = cnt;
+            best_R = R_c;
+            best_t = t_c;
+        }
+    }
+
+    if (best_cnt >= 12 && (base_cnt < 12 || best_err + 0.012 < base_err)) {
+        pose.R = best_R;
+        pose.t = best_t;
+        pose.t_glass = best_t;
+        const cv::Vec3d euler = rotationMatrixToEulerDeg(pose.R, false);
+        pose.roll_deg = euler[0];
+        pose.pitch_deg = euler[1];
+        pose.yaw_deg = euler[2];
+        pose.bbox_2d = projectCadBoundingBox(pose.R, pose.t, intr, w, h, &pose.corners_2d);
+    }
 }
 
 PoseRefinerCallbacks UniversalPoseEstimator::makeTrackerCallbacks() const
@@ -5694,6 +5965,7 @@ PoseRefinerCallbacks UniversalPoseEstimator::makeTrackerCallbacks() const
         cand.yaw_deg = euler[2];
         cand.bbox_2d = projectCadBoundingBox(cand.R, cand.t, intr, w, h, &cand.corners_2d);
     };
+    cb.cad_surface_pts = &_mesh_pts;
 
     cb.evaluatePose = [this](const std::vector<cv::Vec3f>& local_fg, const cv::Mat& depth_z16,
                              double sil_cost, ObjectPose& cand, const CameraIntrinsics& intr) -> bool {
@@ -6088,6 +6360,7 @@ ObjectPose UniversalPoseEstimator::estimate(const cv::Mat& rgb,
         ObjectPose tracked;
         std::vector<cv::Vec3f> local_fg;
         if (_tracker.trackFrame(rgb, depth_z16, intr, tracker_cb, tracked, local_fg)) {
+            _global_search_cooldown = 0;
             _last_valid_depth_pts = static_cast<int>(local_fg.size());
             _last_sparse_depth_fallback = (local_fg.size() < 250);
             _last_segmented_points = std::move(local_fg);
@@ -6103,16 +6376,36 @@ ObjectPose UniversalPoseEstimator::estimate(const cv::Mat& rgb,
             tracked_fallback = tracked;
             pose = std::move(tracked);
         }
+    } else if (_tracker.isEnabled() && !_multi_instance_enabled && roi_hint.empty() && _tracker.hasOccludedMemory()) {
+        // Point2Pose Long-Range Occlusion Re-ID (< 2.5 ms, ZERO FastSAM/DINOv2/ONNX!)
+        ObjectPose reloc;
+        std::vector<cv::Vec3f> reloc_fg;
+        if (_tracker.tryRelocalizeFromMemory(rgb, depth_z16, intr, tracker_cb, reloc, reloc_fg)) {
+            _global_search_cooldown = 0;
+            _last_valid_depth_pts = static_cast<int>(reloc_fg.size());
+            _last_sparse_depth_fallback = (reloc_fg.size() < 250);
+            _last_segmented_points = std::move(reloc_fg);
+            auto t_end = std::chrono::steady_clock::now();
+            _last_ai_latency_ms = 0.0;
+            _last_total_latency_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            _last_solve_latency_ms = _last_total_latency_ms;
+            return reloc;
+        }
     }
+
+    // Throttle heavy FastSAM + DINOv2 global backbone during consecutive empty/occluded streaming frames
+    const bool allow_heavy_mask_search = (!_tracker.isEnabled() || !roi_hint.empty() || _global_search_cooldown <= 0);
+    if (_global_search_cooldown > 0) --_global_search_cooldown;
 
     cv::Mat fg_mask_2d;
     std::vector<MatchedMaskCandidate> mask_cands;
-    if (_mask_matcher.isReady() && !rgb.empty() && roi_hint.empty() && !_is_floor_standing) {
+    if (allow_heavy_mask_search && _mask_matcher.isReady() && !rgb.empty() && roi_hint.empty() && !_is_floor_standing) {
         mask_cands = _mask_matcher.match(rgb, depth_z16, intr, _real_bounding_diag_m, 2);
         if (!mask_cands.empty() && mask_cands[0].score >= 0.42f) {
             fg_mask_2d = mask_cands[0].mask_u8.clone();
             expandMaskWithColorConnectedness(fg_mask_2d, rgb);
             _last_fg_mask_2d = fg_mask_2d.clone();
+            _global_m3t.updateAppearanceModel(rgb, fg_mask_2d);
         }
     }
 
@@ -6180,6 +6473,15 @@ ObjectPose UniversalPoseEstimator::estimate(const cv::Mat& rgb,
 
             double sil_cost = 0.0;
             double z_hole_frac = 0.0;
+            if (!clean_depth_mode && !_mesh_pts.empty() && _global_m3t.hasAppearanceModel() && !rgb.empty()) {
+                cv::Matx33d R_m3t = cand.R;
+                cv::Vec3d t_m3t = cand.t;
+                if (_global_m3t.refinePoseContourOnly(rgb, _mesh_pts, R_m3t, t_m3t, intr, 4) >= 12 &&
+                    isInTargetWorkspace(t_m3t)) {
+                    cand.R = R_m3t;
+                    cand.t = t_m3t;
+                }
+            }
             if (!clean_depth_mode && !dt_canny.empty()) {
                 const double max_ws_z = std::clamp(_real_bounding_diag_m * 4.2 + 0.35, 1.00, 2.50);
                 sil_cost = refineTranslationOnRgbSilhouette(
@@ -6586,7 +6888,12 @@ ObjectPose UniversalPoseEstimator::estimate(const cv::Mat& rgb,
 
     // Cập nhật State Machine SEARCHING <-> TRACKING <-> HOLD <-> LOST qua TemporalPoseTracker
     if (_tracker.isEnabled() && !_multi_instance_enabled && roi_hint.empty()) {
-        _tracker.updateFromGlobal(pose, rgb, seg_res.floor_plane, seg_res.floor_detected, intr, tracker_cb, fg_mask_2d);
+        _tracker.updateFromGlobal(pose, rgb, seg_res.floor_plane, seg_res.floor_detected, intr, tracker_cb, fg_mask_2d, depth_z16);
+        if (!pose.valid && allow_heavy_mask_search) {
+            _global_search_cooldown = _tracker.hasOccludedMemory() ? 4 : 2;
+        } else if (pose.valid) {
+            _global_search_cooldown = 0;
+        }
     }
 
     auto t_end = std::chrono::steady_clock::now();
@@ -6645,11 +6952,21 @@ std::vector<ObjectPose> UniversalPoseEstimator::estimateMultiObjects(const cv::M
     std::vector<TrackedInstance> tracked_instances;
     bool any_slot_lost = false;
 
-    // 0. Fast-Path Multi-Instance Temporal Tracking (~8-12 ms/slot, ZERO FastSAM/DINOv2/ONNX)
+    // 0. Fast-Path Multi-Instance Temporal Tracking + Long-Range Point2Pose Occlusion Re-ID (~8 ms/slot)
     if (use_multi_tracking && !_multi_trackers.empty()) {
         tracked_instances.reserve(_multi_trackers.size());
         for (auto& slot : _multi_trackers) {
             if (!slot.tracker.isTrackingActive()) {
+                // Attempt < 2.5 ms Point2Pose Re-ID before giving up on slot_id!
+                ObjectPose reloc;
+                std::vector<cv::Vec3f> reloc_fg;
+                if (slot.tracker.hasOccludedMemory() &&
+                    slot.tracker.tryRelocalizeFromMemory(rgb, depth_z16, intr, tracker_cb, reloc, reloc_fg)) {
+                    slot.miss_frames = 0;
+                    reloc.segmented_points = std::move(reloc_fg);
+                    tracked_instances.push_back(TrackedInstance{slot.slot_id, std::move(reloc)});
+                    continue;
+                }
                 ++slot.miss_frames;
                 any_slot_lost = true;
                 continue;
@@ -6667,11 +6984,13 @@ std::vector<ObjectPose> UniversalPoseEstimator::estimateMultiObjects(const cv::M
             }
         }
 
-        // Xóa các slot bị mất dấu quá 2 frame hoặc tracker đã chuyển về LOST
+        // Preserve slots with frozen Occlusion Re-ID memory up to 180 frames (~6s) to keep slot_id stable!
         _multi_trackers.erase(
             std::remove_if(_multi_trackers.begin(), _multi_trackers.end(),
                            [](const MultiTrackSlot& s) {
-                               return s.miss_frames > 2 || !s.tracker.isTrackingActive();
+                               if (s.tracker.isTrackingActive()) return s.miss_frames > 2;
+                               if (s.tracker.hasOccludedMemory()) return s.miss_frames > 180;
+                               return true;
                            }),
             _multi_trackers.end());
 
@@ -7059,17 +7378,17 @@ std::vector<ObjectPose> UniversalPoseEstimator::estimateMultiObjects(const cv::M
             }
             if (best_idx >= 0) {
                 auto& slot = _multi_trackers[best_idx];
-                slot.tracker.updateFromGlobal(d.pose, rgb, d.floor_plane, d.floor_detected, intr, tracker_cb, d.fg_mask);
+                slot.tracker.updateFromGlobal(d.pose, rgb, d.floor_plane, d.floor_detected, intr, tracker_cb, d.fg_mask, depth_z16);
                 slot.miss_frames = 0;
             } else if (static_cast<int>(_multi_trackers.size()) < _max_instances) {
                 MultiTrackSlot ns;
                 ns.slot_id = _next_multi_slot_id++;
                 ns.tracker.configure(_real_bounding_diag_m, _cad_min, _cad_max, _is_floor_standing, _tracker_symmetry_matrices);
                 ns.tracker.setEnabled(true);
-                ns.tracker.updateFromGlobal(d.pose, rgb, d.floor_plane, d.floor_detected, intr, tracker_cb, d.fg_mask);
+                ns.tracker.updateFromGlobal(d.pose, rgb, d.floor_plane, d.floor_detected, intr, tracker_cb, d.fg_mask, depth_z16);
                 // Khóa nhanh sau 1 frame Discovery chất lượng cao (>= 0.62) để frame tiếp theo chạy ngay Fast-Path (< 10ms)
                 if (d.pose.confidence >= 0.62f && !ns.tracker.isTrackingActive()) {
-                    ns.tracker.updateFromGlobal(d.pose, rgb, d.floor_plane, d.floor_detected, intr, tracker_cb, d.fg_mask);
+                    ns.tracker.updateFromGlobal(d.pose, rgb, d.floor_plane, d.floor_detected, intr, tracker_cb, d.fg_mask, depth_z16);
                 }
                 _multi_trackers.push_back(std::move(ns));
             }

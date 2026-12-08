@@ -213,7 +213,7 @@ struct MuJoCoSimSource::Impl {
            << "  <visual>\n"
            << "    <global offwidth='" << width << "' offheight='" << height << "'/>\n"
            << "    <map znear='0.05' zfar='3.50'/>\n"
-           << "    <quality shadowsize='2048'/>\n"
+           << "    <quality shadowsize='512' offsamples='0'/>\n"
            << "    <headlight ambient='0.72 0.72 0.72' diffuse='0.82 0.82 0.82' specular='0.30 0.30 0.30'/>\n"
            << "  </visual>\n"
            << "  <asset>\n"
@@ -228,9 +228,9 @@ struct MuJoCoSimSource::Impl {
         ss << "  </asset>\n"
            << "  <worldbody>\n"
            << "    <geom name='floor' type='plane' size='5 5 0.1' pos='0 0 0' material='floor_mat'/>\n"
-           << "    <light directional='true' pos='0.2 -1.0 2.4' dir='-0.1 0.6 -1' diffuse='0.9 0.9 0.9'/>\n"
-           << "    <light directional='true' pos='-1.0 0.2 2.0' dir='0.6 -0.2 -0.8' diffuse='0.7 0.7 0.7'/>\n"
-           << "    <light directional='true' pos='0.8 0.6 2.0' dir='-0.4 -0.4 -0.8' diffuse='0.6 0.6 0.6'/>\n";
+           << "    <light directional='true' castshadow='true' pos='0.2 -1.0 2.4' dir='-0.1 0.6 -1' diffuse='0.9 0.9 0.9'/>\n"
+           << "    <light directional='true' castshadow='false' pos='-1.0 0.2 2.0' dir='0.6 -0.2 -0.8' diffuse='0.7 0.7 0.7'/>\n"
+           << "    <light directional='true' castshadow='false' pos='0.8 0.6 2.0' dir='-0.4 -0.4 -0.8' diffuse='0.6 0.6 0.6'/>\n";
         if (!floor_obj) {
             ss << "    <body name='worktable' pos='0 0 0'>\n"
                << "      <geom name='table_top' type='box' size='0.50 0.35 0.02' pos='0 0 0.73' material='table_mat'/>\n"

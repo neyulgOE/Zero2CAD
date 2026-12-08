@@ -103,7 +103,22 @@ class CADPatchEncoder(nn.Module):
         cos_dih = (n_all * n_center).sum(dim=-1, keepdim=True).clamp(-1.0, 1.0)
         sin_dih = torch.sqrt((1.0 - cos_dih * cos_dih).clamp(min=1e-6))
 
-        x = torch.cat([patch_features, patch_rel_pos, hops_norm, cos_dih, sin_dih], dim=-1)
+        # Scale-normalize CAD spatial features by bounding diag (matches ObservationEncoder normalization)
+        c0 = patch_features[:, :, 0, 0:3]
+        span = c0.max(dim=1, keepdim=True)[0] - c0.min(dim=1, keepdim=True)[0]
+        diag_est = torch.norm(span, dim=-1, keepdim=True).unsqueeze(-1).clamp(min=0.05)
+        if patch_features.shape[-1] >= 13:
+            c_norm = patch_features[..., 0:3] / diag_est
+            n_raw = patch_features[..., 3:6]
+            a_norm = torch.sqrt(patch_features[..., 6:7].clamp(min=0.0)) / diag_est
+            l_norm = patch_features[..., 7:10] / diag_est
+            ang_raw = patch_features[..., 10:]
+            pf_norm = torch.cat([c_norm, n_raw, a_norm, l_norm, ang_raw], dim=-1)
+        else:
+            pf_norm = patch_features
+        rel_norm = patch_rel_pos / diag_est
+
+        x = torch.cat([pf_norm, rel_norm, hops_norm, cos_dih, sin_dih], dim=-1)
         x = x.view(B * N_cad * K, -1)
 
         feat = self.mlp1(x).view(B * N_cad, K, 256)

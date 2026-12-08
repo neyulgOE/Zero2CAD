@@ -23,6 +23,50 @@ from scipy.spatial.transform import Rotation as R
 from scipy.spatial import cKDTree
 import json
 
+def _resolve_weight_file(filename: str) -> str:
+    """Resolve model weights cleanly across local project and sibling TMVisionaryViewerApp."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
+    candidates = [
+        filename,
+        os.path.join(script_dir, filename),
+        os.path.join(repo_root, filename),
+        os.path.join(repo_root, "weights", filename),
+        os.path.join(repo_root, "models", filename),
+        os.path.join(repo_root, "..", "TMVisionaryViewerApp", filename),
+        os.path.join(repo_root, "..", "TMVisionaryViewerApp", "weights", filename),
+    ]
+    for c in candidates:
+        ac = os.path.abspath(c)
+        if os.path.isfile(ac):
+            return ac
+    return filename
+
+
+def _peel_gripping_hand_skin(color_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Peel gripping human hand/fingers using YCrCb skin chrominance unless the object itself is skin-toned."""
+    if mask is None:
+        return mask
+    fg = mask > 0
+    fg_count = int(np.count_nonzero(fg))
+    if fg_count < 300:
+        return mask
+    ycrcb = cv2.cvtColor(color_bgr, cv2.COLOR_BGR2YCrCb)
+    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
+    skin = (y_ch > 60) & (cr_ch >= 133) & (cr_ch <= 173) & (cb_ch >= 77) & (cb_ch <= 127)
+    skin_fg = skin & fg
+    skin_ratio = float(np.count_nonzero(skin_fg)) / float(fg_count)
+    # Guard against deleting whole tan/wood/terracotta objects
+    if skin_ratio <= 0.01 or skin_ratio >= 0.45:
+        return mask
+    peeled = (fg & (~skin_fg)).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    peeled = cv2.morphologyEx(peeled, cv2.MORPH_OPEN, kernel)
+    if np.count_nonzero(peeled) < 300:
+        return mask
+    return peeled
+
+
 def _resolve_compute_device():
     try:
         if o3d.core.cuda.device_count() > 0:
@@ -461,6 +505,8 @@ def main():
     # Pipeline v2.0 Backends (Global SfM Pose + Clamped-Only PromptDA)
     parser.add_argument("--pose-backend", type=str, default="sfm", choices=["sfm", "pgo"],
                         help="Handheld pose backend: 'sfm' (GLOMAP Global SfM, auto-fallback to pgo) hoặc 'pgo'")
+    parser.add_argument("--in-hand", action="store_true", default=False,
+                        help="Chế độ xoay vật trên tay 360° (bóc da tay YCrCb & Object-Centric masked GLOMAP SfM)")
     parser.add_argument("--sfm-keyframes", type=int, default=90,
                         help="Số keyframe lấy mẫu đều cho GLOMAP Global SfM (mặc định 90)")
     parser.add_argument("--depth-refiner", type=str, default="promptda", choices=["promptda", "prefilter", "none"],
@@ -519,7 +565,7 @@ def main():
         print(f"   Cache: {valid}/{n_frames} frames have valid masks")
     else:
         print(f"   [Cache Miss] Loading AI Models for prompt '{args.prompt}'...")
-        sam2_checkpoint = f"{args.sam2_model}.pt"
+        sam2_checkpoint = _resolve_weight_file(f"{args.sam2_model}.pt")
         config_map = {
             "sam2_hiera_tiny": "sam2_hiera_t.yaml",
             "sam2_hiera_small": "sam2_hiera_s.yaml",
@@ -530,8 +576,9 @@ def main():
         sam2_predictor = build_sam2_video_predictor(sam2_config, sam2_checkpoint)
 
         try:
-            yolo_model = YOLOWorld('yolov8s-world.pt')
-            yolo_model.set_classes([args.prompt])
+            yolo_model = YOLOWorld(_resolve_weight_file('yolov8s-world.pt'))
+            prompt_classes = [c.strip() for c in str(args.prompt).split(",") if c.strip()] or ["object"]
+            yolo_model.set_classes(prompt_classes)
         except Exception:
             yolo_model = None
 
@@ -548,6 +595,13 @@ def main():
         for i, m in enumerate(masks):
             if m is not None:
                 cv2.imwrite(cached_mask_paths[i], (m * 255).astype(np.uint8))
+
+    if args.in_hand:
+        print("2.2. [In-Hand 360°] Peeling gripping hand skin regions (YCrCb guard)...")
+        masks = [
+            _peel_gripping_hand_skin(color_np[i], m) if m is not None else None
+            for i, m in enumerate(masks)
+        ]
 
     # ── 2.5. Input Depth Pre-filtering ───────────────────────────────────────
     dataset_depth_scale = load_depth_scale(args.dataset_dir)
@@ -597,6 +651,7 @@ def main():
             depth_scale=dataset_depth_scale,
             target_keyframes=args.sfm_keyframes,
             image_dir=os.path.join(args.dataset_dir, "rgb"),
+            object_masks=(masks if args.in_hand else None),
         )
         if _sfm_poses is not None and _sfm_diag.get("ok"):
             used_sfm = True

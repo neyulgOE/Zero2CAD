@@ -27,9 +27,75 @@ struct RealSenseLiveSource::Impl {
     rs2::pipeline pipe;
     rs2::config cfg;
     std::unique_ptr<rs2::align> align;
-    bool opened = false;
+    std::atomic<bool> opened{false};
+    std::atomic<bool> stop_worker{false};
+    std::thread capture_thread;
+    mutable std::mutex frame_mtx;
+    RgbdFrame latest_frame;
+    uint64_t latest_seq = 0;
+    uint64_t consumed_seq = 0;
     CameraIntrinsics intr;
     std::string dev_name = "RealSense D400 (Live)";
+
+    bool extractRgbdFromFrameset(const rs2::frameset& fs_raw, RgbdFrame& out_f) const {
+        rs2::frameset aligned = align ? align->process(fs_raw) : fs_raw;
+        rs2::video_frame cf = aligned.get_color_frame();
+        rs2::depth_frame df = aligned.get_depth_frame();
+        if (!cf || !df) return false;
+
+        const int w = cf.get_width();
+        const int h = cf.get_height();
+        cv::Mat raw_col(h, w, CV_8UC3, const_cast<void*>(cf.get_data()), cf.get_stride_in_bytes());
+        if (cf.get_profile().format() == RS2_FORMAT_RGB8) {
+            cv::cvtColor(raw_col, out_f.rgb, cv::COLOR_RGB2BGR);
+        } else {
+            out_f.rgb = raw_col.clone();
+        }
+
+        cv::Mat d16(df.get_height(), df.get_width(), CV_16UC1,
+                    const_cast<void*>(df.get_data()), df.get_stride_in_bytes());
+        if (d16.cols != w || d16.rows != h) {
+            cv::resize(d16, out_f.depth_z16, cv::Size(w, h), 0.0, 0.0, cv::INTER_NEAREST);
+        } else {
+            out_f.depth_z16 = d16.clone();
+        }
+
+        out_f.intrinsics = intr;
+        out_f.width = static_cast<uint32_t>(w);
+        out_f.height = static_cast<uint32_t>(h);
+        out_f.color_stride_bytes = static_cast<uint32_t>(out_f.rgb.step[0]);
+        out_f.depth_stride_bytes = static_cast<uint32_t>(out_f.depth_z16.step[0]);
+        out_f.depth_scale = intr.depth_scale;
+        out_f.rgb_timestamp_ms = cf.get_timestamp();
+        out_f.depth_timestamp_ms = df.get_timestamp();
+        return out_f.valid() && !out_f.rgb.empty();
+    }
+
+    void captureLoop() {
+        uint64_t err_cnt = 0;
+        while (!stop_worker.load(std::memory_order_acquire)) {
+            try {
+                rs2::frameset fs_raw;
+                if (!pipe.try_wait_for_frames(&fs_raw, 500)) continue;
+                RgbdFrame next_f;
+                if (!extractRgbdFromFrameset(fs_raw, next_f)) continue;
+
+                std::lock_guard<std::mutex> lk(frame_mtx);
+                latest_frame = std::move(next_f);
+                ++latest_seq;
+            } catch (const rs2::error& e) {
+                if (++err_cnt <= 5 || (err_cnt % 100 == 0)) {
+                    std::cerr << "[RealSenseLiveSource] rs2::error: " << e.what() << "\n";
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } catch (const std::exception& e) {
+                if (++err_cnt <= 5 || (err_cnt % 100 == 0)) {
+                    std::cerr << "[RealSenseLiveSource] exception: " << e.what() << "\n";
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    }
 };
 
 RealSenseLiveSource::RealSenseLiveSource(int width, int height, int fps, bool enable_imu)
@@ -44,113 +110,104 @@ RealSenseLiveSource::~RealSenseLiveSource() { close(); }
 
 bool RealSenseLiveSource::open() {
     if (_impl->opened) return true;
-    try {
-        _impl->cfg = rs2::config();
-        _impl->cfg.enable_stream(RS2_STREAM_COLOR, _impl->req_w, _impl->req_h, RS2_FORMAT_BGR8, _impl->req_fps);
-        _impl->cfg.enable_stream(RS2_STREAM_DEPTH, _impl->req_w, _impl->req_h, RS2_FORMAT_Z16, _impl->req_fps);
 
-        rs2::pipeline_profile profile;
-        if (_impl->req_imu) {
-            try {
-                rs2::config imu_cfg = _impl->cfg;
-                imu_cfg.enable_stream(RS2_STREAM_ACCEL, RS2_FORMAT_MOTION_XYZ32F);
-                imu_cfg.enable_stream(RS2_STREAM_GYRO, RS2_FORMAT_MOTION_XYZ32F);
-                profile = _impl->pipe.start(imu_cfg);
-            } catch (...) {
-                profile = _impl->pipe.start(_impl->cfg);
+    auto startAndWarmup = [&](int w, int h, int fps, bool use_default_profile, RgbdFrame& first_frame) -> bool {
+        try {
+            _impl->cfg = rs2::config();
+            if (!use_default_profile) {
+                _impl->cfg.enable_stream(RS2_STREAM_COLOR, w, h, RS2_FORMAT_RGB8, fps);
+                _impl->cfg.enable_stream(RS2_STREAM_DEPTH, w, h, RS2_FORMAT_Z16, fps);
             }
-        } else {
-            profile = _impl->pipe.start(_impl->cfg);
-        }
+            rs2::pipeline_profile profile = use_default_profile ? _impl->pipe.start() : _impl->pipe.start(_impl->cfg);
 
-        _impl->align = std::make_unique<rs2::align>(RS2_STREAM_COLOR);
-        auto dev = profile.get_device();
-        if (dev.supports(RS2_CAMERA_INFO_NAME)) {
-            _impl->dev_name = dev.get_info(RS2_CAMERA_INFO_NAME);
-        }
-        auto depth_sensor = dev.first<rs2::depth_sensor>();
-        const double d_scale = depth_sensor.get_depth_scale();
+            _impl->align = std::make_unique<rs2::align>(RS2_STREAM_COLOR);
+            auto dev = profile.get_device();
+            if (dev.supports(RS2_CAMERA_INFO_NAME)) {
+                _impl->dev_name = dev.get_info(RS2_CAMERA_INFO_NAME);
+            }
+            double d_scale = 0.001;
+            try {
+                d_scale = dev.first<rs2::depth_sensor>().get_depth_scale();
+            } catch (...) {}
 
-        auto vsp = profile.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>();
-        const rs2_intrinsics rs_intr = vsp.get_intrinsics();
-        _impl->intr = CameraIntrinsics(rs_intr.width, rs_intr.height,
-                                       rs_intr.fx, rs_intr.fy,
-                                       rs_intr.ppx, rs_intr.ppy, d_scale);
+            auto vsp = profile.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>();
+            const rs2_intrinsics rs_intr = vsp.get_intrinsics();
+            _impl->intr = CameraIntrinsics(rs_intr.width, rs_intr.height,
+                                           rs_intr.fx, rs_intr.fy,
+                                           rs_intr.ppx, rs_intr.ppy, d_scale);
 
-        for (int i = 0; i < 8; ++i) {
-            _impl->pipe.wait_for_frames(1000);
+            bool got_first = false;
+            for (int i = 0; i < 6; ++i) {
+                rs2::frameset warmup;
+                if (_impl->pipe.try_wait_for_frames(&warmup, 500)) {
+                    RgbdFrame tmp;
+                    if (_impl->extractRgbdFromFrameset(warmup, tmp)) {
+                        first_frame = std::move(tmp);
+                        got_first = true;
+                        if (i >= 2) break;
+                    }
+                }
+            }
+            if (!got_first) {
+                try { _impl->pipe.stop(); } catch (...) {}
+                return false;
+            }
+            return true;
+        } catch (const std::exception& e) {
+            std::cerr << "[RealSenseLiveSource] start (" << w << "x" << h << "@" << fps
+                      << ", def=" << use_default_profile << ") failed: " << e.what() << "\n";
+            try { _impl->pipe.stop(); } catch (...) {}
+            return false;
         }
-        _impl->opened = true;
-        return true;
-    } catch (const std::exception& e) {
-        std::cerr << "[RealSenseLiveSource] open failed: " << e.what() << "\n";
-        return false;
+    };
+
+    RgbdFrame first_frame;
+    bool ok = startAndWarmup(_impl->req_w, _impl->req_h, _impl->req_fps, false, first_frame);
+    if (!ok) {
+        std::cerr << "[RealSenseLiveSource] Retrying 640x480 @ 15 FPS (USB 2.1 / low-bandwidth fallback)...\n";
+        ok = startAndWarmup(640, 480, 15, false, first_frame);
     }
+    if (!ok) {
+        std::cerr << "[RealSenseLiveSource] Retrying default RealSense stream profile...\n";
+        ok = startAndWarmup(0, 0, 0, true, first_frame);
+    }
+    if (!ok) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(_impl->frame_mtx);
+        _impl->latest_frame = std::move(first_frame);
+        _impl->latest_seq = 1;
+        _impl->consumed_seq = 0;
+    }
+    _impl->stop_worker.store(false, std::memory_order_release);
+    _impl->opened.store(true, std::memory_order_release);
+    _impl->capture_thread = std::thread(&Impl::captureLoop, _impl.get());
+    return true;
 }
 
 void RealSenseLiveSource::close() {
-    if (_impl->opened) {
+    _impl->stop_worker.store(true, std::memory_order_release);
+    if (_impl->capture_thread.joinable()) {
+        _impl->capture_thread.join();
+    }
+    if (_impl->opened.exchange(false)) {
         try { _impl->pipe.stop(); } catch (...) {}
-        _impl->opened = false;
     }
 }
 
-bool RealSenseLiveSource::isOpen() const { return _impl->opened; }
+bool RealSenseLiveSource::isOpen() const { return _impl->opened.load(std::memory_order_acquire); }
 CameraIntrinsics RealSenseLiveSource::intrinsics() const { return _impl->intr; }
 std::string RealSenseLiveSource::deviceName() const { return _impl->dev_name; }
 
 bool RealSenseLiveSource::grabFrame(RgbdFrame& out_frame) {
-    if (!_impl->opened) return false;
-    try {
-        rs2::frameset fs_raw = _impl->pipe.wait_for_frames(3000);
-        std::vector<ImuSample> imu_vec;
-        for (const rs2::frame& f : fs_raw) {
-            if (auto mf = f.as<rs2::motion_frame>()) {
-                const rs2_vector mv = mf.get_motion_data();
-                ImuSample s;
-                s.timestamp_ns = static_cast<uint64_t>(mf.get_timestamp() * 1e6);
-                s.is_accel = (mf.get_profile().stream_type() == RS2_STREAM_ACCEL);
-                s.data = cv::Vec3d(mv.x, mv.y, mv.z);
-                imu_vec.push_back(s);
-            }
-        }
-
-        rs2::frameset aligned = _impl->align ? _impl->align->process(fs_raw) : fs_raw;
-        rs2::video_frame cf = aligned.get_color_frame();
-        rs2::depth_frame df = aligned.get_depth_frame();
-        if (!cf || !df) return false;
-
-        const int w = cf.get_width();
-        const int h = cf.get_height();
-        cv::Mat bgr(h, w, CV_8UC3, const_cast<void*>(cf.get_data()), cf.get_stride_in_bytes());
-        if (cf.get_profile().format() == RS2_FORMAT_RGB8) {
-            cv::cvtColor(bgr, out_frame.rgb, cv::COLOR_RGB2BGR);
-        } else {
-            out_frame.rgb = bgr.clone();
-        }
-
-        cv::Mat d16(df.get_height(), df.get_width(), CV_16UC1,
-                    const_cast<void*>(df.get_data()), df.get_stride_in_bytes());
-        if (d16.cols != w || d16.rows != h) {
-            cv::resize(d16, out_frame.depth_z16, cv::Size(w, h), 0.0, 0.0, cv::INTER_NEAREST);
-        } else {
-            out_frame.depth_z16 = d16.clone();
-        }
-
-        out_frame.intrinsics = _impl->intr;
-        out_frame.width = static_cast<uint32_t>(w);
-        out_frame.height = static_cast<uint32_t>(h);
-        out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
-        out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
-        out_frame.depth_scale = _impl->intr.depth_scale;
-        out_frame.rgb_timestamp_ms = cf.get_timestamp();
-        out_frame.depth_timestamp_ms = df.get_timestamp();
-        out_frame.imu_samples = std::move(imu_vec);
-        return true;
-    } catch (const std::exception& e) {
-        std::cerr << "[RealSenseLiveSource] grabFrame failed: " << e.what() << "\n";
+    if (!_impl->opened.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lk(_impl->frame_mtx);
+    if (_impl->latest_seq == 0 || _impl->latest_seq == _impl->consumed_seq || !_impl->latest_frame.valid()) {
         return false;
     }
+    _impl->consumed_seq = _impl->latest_seq;
+    out_frame = _impl->latest_frame;
+    return true;
 }
 
 // ─── RealSenseBagSource ─────────────────────────────────────────────────────
@@ -166,6 +223,89 @@ struct RealSenseBagSource::Impl {
     CameraIntrinsics intr;
     int est_frames = -1;
     uint64_t last_frame_num = 0;
+
+    // Background 3-frame aligned prefetch ring so UI never blocks on rs2::align or wait_for_frames!
+    std::thread prefetch_thread;
+    std::mutex q_mtx;
+    std::condition_variable q_cv;
+    std::deque<RgbdFrame> prefetched;
+    bool stop_prefetch = false;
+    bool eof_reached = false;
+
+    bool decodeOne(RgbdFrame& out_frame) {
+        try {
+            rs2::frameset fs_raw;
+            if (!pipe.poll_for_frames(&fs_raw)) {
+                if (!pipe.try_wait_for_frames(&fs_raw, 450)) {
+                    return false;
+                }
+            }
+            rs2::video_frame raw_cf = fs_raw.get_color_frame();
+            if (!loop && raw_cf) {
+                const uint64_t fnum = raw_cf.get_frame_number();
+                if (last_frame_num > 0 && fnum < last_frame_num) {
+                    return false;
+                }
+                last_frame_num = fnum;
+            }
+            rs2::frameset aligned = align ? align->process(fs_raw) : fs_raw;
+            rs2::video_frame cf = aligned.get_color_frame();
+            rs2::depth_frame df = aligned.get_depth_frame();
+            if (!cf || !df) return false;
+
+            const int w = cf.get_width();
+            const int h = cf.get_height();
+            cv::Mat raw_c(h, w, CV_8UC3, const_cast<void*>(cf.get_data()), cf.get_stride_in_bytes());
+            if (cf.get_profile().format() == RS2_FORMAT_RGB8) {
+                cv::cvtColor(raw_c, out_frame.rgb, cv::COLOR_RGB2BGR);
+            } else {
+                out_frame.rgb = raw_c.clone();
+            }
+
+            cv::Mat raw_d(df.get_height(), df.get_width(), CV_16UC1,
+                          const_cast<void*>(df.get_data()), df.get_stride_in_bytes());
+            if (raw_d.cols != w || raw_d.rows != h) {
+                cv::resize(raw_d, out_frame.depth_z16, cv::Size(w, h), 0.0, 0.0, cv::INTER_NEAREST);
+            } else {
+                out_frame.depth_z16 = raw_d.clone();
+            }
+
+            out_frame.intrinsics = intr;
+            out_frame.intrinsics.width = w;
+            out_frame.intrinsics.height = h;
+            out_frame.width = static_cast<uint32_t>(w);
+            out_frame.height = static_cast<uint32_t>(h);
+            out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
+            out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
+            out_frame.depth_scale = intr.depth_scale;
+            out_frame.rgb_timestamp_ms = cf.get_timestamp();
+            out_frame.depth_timestamp_ms = df.get_timestamp();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void prefetchLoop() {
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(q_mtx);
+                q_cv.wait(lk, [&] { return stop_prefetch || prefetched.size() < 3; });
+                if (stop_prefetch) break;
+            }
+            RgbdFrame f;
+            if (decodeOne(f) && f.valid()) {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                prefetched.push_back(std::move(f));
+                q_cv.notify_all();
+            } else {
+                std::lock_guard<std::mutex> lk(q_mtx);
+                eof_reached = true;
+                q_cv.notify_all();
+                break;
+            }
+        }
+    }
 };
 
 RealSenseBagSource::RealSenseBagSource(std::string bag_path, bool realtime_pacing, bool loop)
@@ -205,7 +345,11 @@ bool RealSenseBagSource::open() {
         _impl->intr = CameraIntrinsics(rs_intr.width, rs_intr.height,
                                        rs_intr.fx, rs_intr.fy,
                                        rs_intr.ppx, rs_intr.ppy, d_scale);
+        _impl->prefetched.clear();
+        _impl->stop_prefetch = false;
+        _impl->eof_reached = false;
         _impl->opened = true;
+        _impl->prefetch_thread = std::thread(&Impl::prefetchLoop, _impl.get());
         return true;
     } catch (const std::exception& e) {
         std::cerr << "[RealSenseBagSource] open failed: " << e.what() << "\n";
@@ -214,10 +358,19 @@ bool RealSenseBagSource::open() {
 }
 
 void RealSenseBagSource::close() {
+    {
+        std::lock_guard<std::mutex> lk(_impl->q_mtx);
+        _impl->stop_prefetch = true;
+    }
+    _impl->q_cv.notify_all();
+    if (_impl->prefetch_thread.joinable()) {
+        _impl->prefetch_thread.join();
+    }
     if (_impl->opened) {
         try { _impl->pipe.stop(); } catch (...) {}
         _impl->opened = false;
     }
+    _impl->prefetched.clear();
 }
 
 bool RealSenseBagSource::isOpen() const { return _impl->opened; }
@@ -227,61 +380,23 @@ int RealSenseBagSource::estimatedTotalFrames() const { return _impl->est_frames;
 
 bool RealSenseBagSource::grabFrame(RgbdFrame& out_frame) {
     if (!_impl->opened) return false;
-    try {
-        rs2::frameset fs_raw;
-        if (!_impl->pipe.poll_for_frames(&fs_raw)) {
-            fs_raw = _impl->pipe.wait_for_frames(600);
+    {
+        std::unique_lock<std::mutex> lk(_impl->q_mtx);
+        _impl->q_cv.wait_for(lk, std::chrono::milliseconds(500), [&] {
+            return !_impl->prefetched.empty() || _impl->eof_reached || _impl->stop_prefetch;
+        });
+        if (!_impl->prefetched.empty()) {
+            out_frame = std::move(_impl->prefetched.front());
+            _impl->prefetched.pop_front();
+            _impl->q_cv.notify_one();
+            return true;
         }
-        rs2::video_frame raw_cf = fs_raw.get_color_frame();
-        if (!_impl->loop && raw_cf) {
-            const uint64_t fnum = raw_cf.get_frame_number();
-            if (_impl->last_frame_num > 0 && fnum < _impl->last_frame_num) {
-                return false; // Single-pass EOF reached
-            }
-            _impl->last_frame_num = fnum;
-        }
-        rs2::frameset aligned = _impl->align ? _impl->align->process(fs_raw) : fs_raw;
-        rs2::video_frame cf = aligned.get_color_frame();
-        rs2::depth_frame df = aligned.get_depth_frame();
-        if (!cf || !df) return false;
-
-        const int w = cf.get_width();
-        const int h = cf.get_height();
-        cv::Mat raw_c(h, w, CV_8UC3, const_cast<void*>(cf.get_data()), cf.get_stride_in_bytes());
-        if (cf.get_profile().format() == RS2_FORMAT_RGB8) {
-            cv::cvtColor(raw_c, out_frame.rgb, cv::COLOR_RGB2BGR);
-        } else {
-            out_frame.rgb = raw_c.clone();
-        }
-
-        cv::Mat raw_d(df.get_height(), df.get_width(), CV_16UC1,
-                      const_cast<void*>(df.get_data()), df.get_stride_in_bytes());
-        if (raw_d.cols != w || raw_d.rows != h) {
-            cv::resize(raw_d, out_frame.depth_z16, cv::Size(w, h), 0.0, 0.0, cv::INTER_NEAREST);
-        } else {
-            out_frame.depth_z16 = raw_d.clone();
-        }
-
-        out_frame.intrinsics = _impl->intr;
-        out_frame.intrinsics.width = w;
-        out_frame.intrinsics.height = h;
-        out_frame.width = static_cast<uint32_t>(w);
-        out_frame.height = static_cast<uint32_t>(h);
-        out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
-        out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
-        out_frame.depth_scale = _impl->intr.depth_scale;
-        out_frame.rgb_timestamp_ms = cf.get_timestamp();
-        out_frame.depth_timestamp_ms = df.get_timestamp();
-        return true;
-    } catch (...) {
-        if (_impl->loop) {
-            close();
-            if (open()) {
-                return grabFrame(out_frame);
-            }
-        }
-        return false;
     }
+    if (_impl->loop) {
+        close();
+        if (open()) return grabFrame(out_frame);
+    }
+    return false;
 }
 
 // ─── FolderDatasetSource ────────────────────────────────────────────────────

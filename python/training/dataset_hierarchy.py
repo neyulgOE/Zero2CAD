@@ -651,15 +651,6 @@ class OnTheFlyTriangleDataset(Dataset):
             self.real_bounding_diag_m = float(np.linalg.norm(self.bbox_max - self.bbox_min))
         self.cad_center = 0.5 * (self.bbox_min + self.bbox_max)
 
-        # Auto-detect continuous SO(2) rotational symmetry (e.g. paper cups, cylinders)
-        # so unobservable azimuth spin is gauge-fixed to canonical az=0 during training.
-        pts_for_sym = np.concatenate([self.v0, self.v1, self.v2], axis=0) if self.has_exact_mesh else self.tri_centers
-        self.so2_sym_axis = -1 if self.is_floor_standing else detect_so2_rotational_symmetry_axis(pts_for_sym)
-        if self.so2_sym_axis >= 0 and self.split == "train":
-            ax_name = ("X", "Y", "Z")[self.so2_sym_axis]
-            print(f"[SO2-Sym] {self.cad_name}: detected rotational symmetry around {ax_name}-axis "
-                  f"-> canonical azimuth gauge-fixing (az=0) enabled for rigid 3D correspondence learning.")
-
         sym_path = self._resolve_file("_symmetry.json")
         self.symmetry_type = "None"
         sym_list = [np.eye(3, dtype=np.float32)]
@@ -667,7 +658,7 @@ class OnTheFlyTriangleDataset(Dataset):
             with open(sym_path, "r", encoding="utf-8") as f:
                 sym_j = json.load(f)
             self.symmetry_type = sym_j.get("symmetry_type", "None")
-            mats = sym_j.get("symmetry_transforms", [])
+            mats = sym_j.get("rotation_matrices") or sym_j.get("symmetry_transforms", [])
             if mats:
                 parsed_syms = []
                 for m in mats:
@@ -681,6 +672,18 @@ class OnTheFlyTriangleDataset(Dataset):
                 if parsed_syms:
                     sym_list = parsed_syms
         self.symmetry_matrices_tensor = torch.from_numpy(np.stack(sym_list, axis=0))
+
+        # Auto-detect continuous SO(2) rotational symmetry ONLY when symmetry_type is Continuous_*
+        # (prevents cubes/blocks from triggering azimuth gauge-fixing).
+        if (not self.is_floor_standing) and str(self.symmetry_type).startswith("Continuous_"):
+            pts_for_sym = np.concatenate([self.v0, self.v1, self.v2], axis=0) if self.has_exact_mesh else self.tri_centers
+            self.so2_sym_axis = detect_so2_rotational_symmetry_axis(pts_for_sym)
+        else:
+            self.so2_sym_axis = -1
+        if self.so2_sym_axis >= 0 and self.split == "train":
+            ax_name = ("X", "Y", "Z")[self.so2_sym_axis]
+            print(f"[SO2-Sym] {self.cad_name}: detected rotational symmetry around {ax_name}-axis "
+                  f"-> canonical azimuth gauge-fixing (az=0) enabled for rigid 3D correspondence learning.")
 
         M_total = len(self.tri_features)
         key_path = os.path.join(self.cad_data_dir, f"{self.cad_name}_key_triangles_{self.num_cad_samples}.npy")
@@ -772,16 +775,18 @@ class OnTheFlyTriangleDataset(Dataset):
             az = 0.0
             sin_el = float(rng.uniform(math.sin(math.radians(-20.0)), math.sin(math.radians(85.0))))
             el = math.asin(max(-1.0, min(1.0, sin_el)))
-            roll_rad = math.radians(float(rng.uniform(-65.0, 65.0)))
-            dist = float(rng.uniform(max(0.28, 1.8 * self.real_bounding_diag_m), max(0.85, 5.5 * self.real_bounding_diag_m)))
+            roll_deg = float(rng.uniform(-35.0, 35.0)) if rng.random() < 0.75 else float(rng.uniform(-180.0, 180.0))
+            roll_rad = math.radians(roll_deg)
+            dist = float(rng.uniform(max(0.18, 1.5 * self.real_bounding_diag_m), max(0.85, 5.5 * self.real_bounding_diag_m)))
             target = self.cad_center + rng.normal(0.0, 0.02 * self.real_bounding_diag_m, size=3).astype(np.float32)
             return _sphere_view_with_roll(az, el, roll_rad, dist, target, self.cad_center, sym_axis=self.so2_sym_axis)
 
         az = float(rng.uniform(0.0, 2.0 * math.pi))
         sin_el = float(rng.uniform(math.sin(math.radians(-20.0)), math.sin(math.radians(85.0))))
         el = math.asin(max(-1.0, min(1.0, sin_el)))
-        roll_rad = math.radians(float(rng.uniform(-20.0, 20.0)))
-        dist = float(rng.uniform(max(0.28, 1.8 * self.real_bounding_diag_m), max(0.85, 5.5 * self.real_bounding_diag_m)))
+        roll_deg = float(rng.uniform(-35.0, 35.0)) if rng.random() < 0.75 else float(rng.uniform(-180.0, 180.0))
+        roll_rad = math.radians(roll_deg)
+        dist = float(rng.uniform(max(0.18, 1.5 * self.real_bounding_diag_m), max(0.85, 5.5 * self.real_bounding_diag_m)))
         target = self.cad_center + rng.normal(0.0, 0.02 * self.real_bounding_diag_m, size=3).astype(np.float32)
         return _sphere_view_with_roll(az, el, roll_rad, dist, target, self.cad_center)
 
@@ -892,7 +897,7 @@ class OnTheFlyTriangleDataset(Dataset):
             inlier_mask = np.ones(self.num_obs_points, dtype=np.float32)
 
         centroid_3d = obs_cam.mean(axis=0, keepdims=True)
-        obs_points_norm = ((obs_cam - centroid_3d) / max(1e-4, self.real_bounding_diag_m)).astype(np.float32)
+        obs_points_norm = ((obs_cam - centroid_3d) / max(0.05, self.real_bounding_diag_m)).astype(np.float32)
 
         dists_sq = np.sum((obs_cad[:, None, :] - self.patch_centers[None, :, :]) ** 2, axis=-1)
         patch_targets = np.argmin(dists_sq, axis=1).astype(np.int64)

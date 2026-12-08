@@ -46,7 +46,6 @@ public:
                               const CameraIntrinsics& intr,
                               int iterations = 4) const;
 
-private:
     inline float lookupFgProb(const cv::Vec3b& px) const noexcept {
         if (!_model_ready) return 0.5f;
         const int b = px[0] >> 3; // 0..31
@@ -54,6 +53,8 @@ private:
         const int r = px[2] >> 4; // 0..15
         return _fg_prob_lut[(r << 10) | (g << 5) | b];
     }
+
+private:
 
     std::vector<float> _fg_prob_lut; // 16 * 32 * 32 = 16,384 floats (64 KB L1/L2 cache-resident!)
     bool _model_ready = false;

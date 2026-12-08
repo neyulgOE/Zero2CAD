@@ -43,10 +43,11 @@ public:
 
     void setSourceBadge(const QString& text, const QColor& accent);
 
-    // Update displayed RGB frame + 6DoF overlays (CAD + Model-Free + optional Ground Truth)
+    // Update displayed RGB frame + thread-safe 6DoF snapshot (zero lock contention / zero data race!)
     void updateSceneView(const RgbdFrame& frame,
+                         uint64_t frame_seq,
                          const std::vector<ObjectPose>& poses,
-                         const SceneGraphManager& scene_mgr,
+                         const SceneRenderSnapshot& snap,
                          bool paused = false,
                          bool has_gt = false,
                          const cv::Matx33d& gt_R = cv::Matx33d::eye(),
@@ -79,7 +80,17 @@ private:
     InteractionMode _interaction_mode = InteractionMode::RoiCrop2D;
     OverlayStyleFlags _flags;
 
+    cv::Mat _rgb_buffer;
     QImage _rendered_img;
+    uint64_t _last_frame_seq = 0;
+    CameraIntrinsics _intr;
+    std::vector<ObjectPose> _poses;
+    SceneRenderSnapshot _snap;
+    bool _paused = false;
+    bool _has_gt = false;
+    cv::Matx33d _gt_R = cv::Matx33d::eye();
+    cv::Vec3d _gt_t{0, 0, 0};
+    double _latency_ms = 0.0;
     int _frame_w = 640;
     int _frame_h = 480;
     bool _has_frame = false;

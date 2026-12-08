@@ -3,6 +3,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
 #include <QFileDialog>
@@ -24,6 +25,7 @@
 #include <QShortcut>
 #include <QStandardPaths>
 #include <QToolButton>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -35,6 +37,27 @@ namespace z2c {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
+
+void fillEulerDeg(ObjectPose& p) {
+    const double sy = std::sqrt(p.R(0, 0) * p.R(0, 0) + p.R(1, 0) * p.R(1, 0));
+    constexpr double r2d = 180.0 / kPi;
+    if (sy > 1e-6) {
+        p.roll_deg  = std::atan2(p.R(2, 1), p.R(2, 2)) * r2d;
+        p.pitch_deg = std::atan2(-p.R(2, 0), sy) * r2d;
+        p.yaw_deg   = std::atan2(p.R(1, 0), p.R(0, 0)) * r2d;
+    } else {
+        p.roll_deg  = std::atan2(-p.R(1, 2), p.R(1, 1)) * r2d;
+        p.pitch_deg = std::atan2(-p.R(2, 0), sy) * r2d;
+        p.yaw_deg   = 0.0;
+    }
+}
+
+QString sanitizeScanName(const QString& raw, const QString& fallback = "vat_quet_moi") {
+    QString s = raw.trimmed();
+    s.replace(QRegularExpression("[^A-Za-z0-9_.-]+"), "_");
+    s.remove(QRegularExpression("^_+|_+$"));
+    return s.isEmpty() ? fallback : s;
+}
 } // namespace
 
 Zero2CADMainWindow::Zero2CADMainWindow(QWidget* parent) : QMainWindow(parent) {
@@ -42,23 +65,26 @@ Zero2CADMainWindow::Zero2CADMainWindow(QWidget* parent) : QMainWindow(parent) {
     resize(1500, 910);
 
     setupUi();
+    ensureOutputDirectories();
+    startInferWorker();
+
     populateSourcesCombo();
     populateOfflineRecordsCombo();
+    populateOfflineMeshesList();
     populateCadFilesList();
     populateOnnxModelsList();
-
-    startInferWorker();
 
     _stream_timer = new QTimer(this);
     _stream_timer->setInterval(25);
     connect(_stream_timer, &QTimer::timeout, this, &Zero2CADMainWindow::onStreamTick);
 
     new QShortcut(QKeySequence(Qt::Key_Space), this, SLOT(onPlayPauseClicked()));
+    new QShortcut(QKeySequence(Qt::Key_Escape), this, SLOT(closeActiveSource()));
     new QShortcut(QKeySequence::Undo, this, [this] {
         if (_viewport_3d && _viewport_stage->isVisible()) _viewport_3d->undo();
     });
 
-    switchWorkspace(_list_onnx->count() > 0 ? ModeRun6DoF : ModeCadTrain);
+    switchWorkspace(ModeScan3D);
 }
 
 Zero2CADMainWindow::~Zero2CADMainWindow() {
@@ -67,6 +93,10 @@ Zero2CADMainWindow::~Zero2CADMainWindow() {
     if (_offline_recon_proc && _offline_recon_proc->state() != QProcess::NotRunning) {
         _offline_recon_proc->kill();
         _offline_recon_proc->waitForFinished(400);
+    }
+    if (_smart_build_proc && _smart_build_proc->state() != QProcess::NotRunning) {
+        _smart_build_proc->kill();
+        _smart_build_proc->waitForFinished(400);
     }
     if (_train_proc && _train_proc->state() != QProcess::NotRunning) {
         _train_proc->kill();
@@ -77,10 +107,15 @@ Zero2CADMainWindow::~Zero2CADMainWindow() {
 }
 
 void Zero2CADMainWindow::keyPressEvent(QKeyEvent* e) {
+    if (qobject_cast<QLineEdit*>(focusWidget()) != nullptr) {
+        QMainWindow::keyPressEvent(e);
+        return;
+    }
     if (e->key() == Qt::Key_1) switchWorkspace(ModeScan3D);
     else if (e->key() == Qt::Key_2) switchWorkspace(ModeCadTrain);
     else if (e->key() == Qt::Key_3) switchWorkspace(ModeRun6DoF);
     else if (e->key() == Qt::Key_4) switchWorkspace(ModePoint2Pose);
+    else if (e->key() == Qt::Key_C && _mode == ModeScan3D) onSmartManualSnapClicked();
     else QMainWindow::keyPressEvent(e);
 }
 
@@ -141,12 +176,12 @@ void Zero2CADMainWindow::setupUi() {
     auto* brand = new QLabel("◆ Zero2CAD");
     brand->setStyleSheet("font-size:15px; font-weight:900; color:#38bdf8; border:none;");
 
-    auto* btn_demo = new QPushButton("⚡ Demo Mẫu");
-    btn_demo->setToolTip("Nạp nhanh Model Hokori + File .bag mẫu để kiểm thử nhận diện ngay!");
-    btn_demo->setStyleSheet(
+    _btn_demo = new QPushButton("⚡ Demo Mẫu");
+    _btn_demo->setToolTip("Bật / Tắt nhanh Demo Mẫu (Model Hokori + File .bag mẫu)");
+    _btn_demo->setStyleSheet(
         "QPushButton { background:#d97706; border-color:#f59e0b; color:white; font-weight:800; padding:5px 10px; }"
         "QPushButton:hover { background:#f59e0b; }");
-    connect(btn_demo, &QPushButton::clicked, this, &Zero2CADMainWindow::onQuickDemoClicked);
+    connect(_btn_demo, &QPushButton::clicked, this, &Zero2CADMainWindow::onQuickDemoClicked);
 
     _ws_btn_group = new QButtonGroup(this);
     _ws_btn_group->setExclusive(true);
@@ -161,7 +196,7 @@ void Zero2CADMainWindow::setupUi() {
     };
 
     top_hl->addWidget(brand);
-    top_hl->addWidget(btn_demo);
+    top_hl->addWidget(_btn_demo);
     top_hl->addStretch(1);
     addWsTab("① 📷 Quét && Dựng 3D", ModeScan3D);
     addWsTab("② 🧠 Chuẩn Bị && Train AI", ModeCadTrain);
@@ -174,6 +209,12 @@ void Zero2CADMainWindow::setupUi() {
     _combo_sources->setMinimumWidth(245);
     connect(_combo_sources, QOverload<int>::of(&QComboBox::activated), this, &Zero2CADMainWindow::onSourceComboActivated);
 
+    _btn_stop_source = new QPushButton("⏹");
+    _btn_stop_source->setFixedWidth(34);
+    _btn_stop_source->setEnabled(false);
+    _btn_stop_source->setToolTip("Đóng nguồn phát / Demo hiện tại (Esc)");
+    connect(_btn_stop_source, &QPushButton::clicked, this, &Zero2CADMainWindow::closeActiveSource);
+
     _btn_play_pause = new QPushButton("⏸");
     _btn_play_pause->setFixedWidth(34);
     _btn_play_pause->setEnabled(false);
@@ -182,7 +223,7 @@ void Zero2CADMainWindow::setupUi() {
 
     _btn_record = new QPushButton("🔴 Quay");
     _btn_record->setEnabled(false);
-    _btn_record->setToolTip("Ghi Dataset RGB-D vào thư mục records/");
+    _btn_record->setToolTip("Ghi Dataset RGB-D vào output/3d_reconstruction/recordings/");
     connect(_btn_record, &QPushButton::clicked, this, &Zero2CADMainWindow::onRecordToggled);
 
     _btn_snapshot = new QPushButton("📸");
@@ -192,6 +233,7 @@ void Zero2CADMainWindow::setupUi() {
     connect(_btn_snapshot, &QPushButton::clicked, this, &Zero2CADMainWindow::onSnapshotClicked);
 
     top_hl->addWidget(_combo_sources);
+    top_hl->addWidget(_btn_stop_source);
     top_hl->addWidget(_btn_play_pause);
     top_hl->addWidget(_btn_record);
     top_hl->addWidget(_btn_snapshot);
@@ -279,7 +321,15 @@ void Zero2CADMainWindow::setupUi() {
     connect(_pill_pts, &QCheckBox::toggled, this, syncCanvasFlags);
     connect(_pill_depth, &QCheckBox::toggled, this, syncCanvasFlags);
     connect(_pill_3d_fov, &QCheckBox::toggled, this, syncCanvasFlags);
-    connect(_btn_clear_roi, &QPushButton::clicked, _video_canvas, &SmartVideoCanvas::clearRoi);
+    connect(_btn_clear_roi, &QPushButton::clicked, this, [this] {
+        _video_canvas->clearRoi();
+        if (_smart_use_roi_hint) {
+            _smart_use_roi_hint = false;
+            _smart_scanner.setOptionalFocusRoi(cv::Rect());
+            _btn_clear_roi->hide();
+            appendLog("↺ Đã bỏ vùng ưu tiên — quay về tách vật tự động giữa khung hình.");
+        }
+    });
 
     connect(_video_canvas, &SmartVideoCanvas::pointClicked, this, &Zero2CADMainWindow::onCanvasPointClicked);
     connect(_video_canvas, &SmartVideoCanvas::boxSelected, this, &Zero2CADMainWindow::onCanvasBoxSelected);
@@ -334,12 +384,25 @@ void Zero2CADMainWindow::setupUi() {
     btn_undo->setToolTip("Hoàn tác (Ctrl+Z)");
     connect(btn_undo, &QPushButton::clicked, _viewport_3d, &UnifiedViewport3D::undo);
 
+    auto* btn_clear_mesh = new QPushButton("🗑 Xóa Lưới");
+    btn_clear_mesh->setFixedHeight(26);
+    btn_clear_mesh->setToolTip("Xóa sạch lưới hiện tại khỏi khung nhìn 3D");
+    btn_clear_mesh->setStyleSheet("QPushButton:hover { border-color:#ef4444; color:#fca5a5; }");
+    connect(btn_clear_mesh, &QPushButton::clicked, this, &Zero2CADMainWindow::onClearViewportMeshClicked);
+
     auto* chk_wire = new QCheckBox("Khung dây");
     auto* chk_white = new QCheckBox("Nền sáng");
     _chk_vp_heatmap = new QCheckBox("Màu độ phủ");
     _chk_vp_heatmap->setChecked(true);
     connect(chk_wire, &QCheckBox::toggled, _viewport_3d, &UnifiedViewport3D::setWireframeMode);
     connect(chk_white, &QCheckBox::toggled, _viewport_3d, &UnifiedViewport3D::setWhiteBackground);
+    connect(_chk_vp_heatmap, &QCheckBox::toggled, this, [this](bool checked) {
+        _worker_seen_mesh_rev.store(0);
+        if (_scene_mgr.hasActiveModelFreeObject()) {
+            CanonicalMesh m = _scene_mgr.extractActiveModelFreeLiveMesh(checked);
+            if (!m.empty()) _viewport_3d->setCanonicalMesh(m, false, false);
+        }
+    });
 
     // Single File I/O Menu Button instead of 4 separate export buttons!
     auto* btn_mesh_io = new QToolButton;
@@ -350,18 +413,25 @@ void Zero2CADMainWindow::setupUi() {
     connect(menu_io->addAction("📂 Mở File 3D (.stl / .ply / .obj)..."), &QAction::triggered, this, &Zero2CADMainWindow::onOpenExternalMeshClicked);
     connect(menu_io->addAction("💾 Lưu Nhị Phân PLY..."), &QAction::triggered, this, [this] {
         if (!_viewport_3d->hasMesh()) return;
-        const QString p = QFileDialog::getSaveFileName(this, "Lưu PLY", _current_mesh_path, "PLY (*.ply)");
-        if (!p.isEmpty() && _viewport_3d->savePlyFile(p)) { _current_mesh_path = p; appendLog("💾 Đã lưu: " + p); }
+        const QString def_p = _current_mesh_path.isEmpty() ? outputSubdir("3d_reconstruction/cad_postprocess") + "/model.ply" : _current_mesh_path;
+        const QString p = QFileDialog::getSaveFileName(this, "Lưu PLY", def_p, "PLY (*.ply)");
+        if (!p.isEmpty() && _viewport_3d->savePlyFile(p)) {
+            _current_mesh_path = p;
+            populateOfflineMeshesList();
+            appendLog("💾 Đã lưu: " + p);
+        }
     });
     connect(menu_io->addAction("📤 Xuất CAD Wavefront OBJ..."), &QAction::triggered, this, [this] {
         if (!_viewport_3d->hasMesh()) return;
-        const QString p = QFileDialog::getSaveFileName(this, "Xuất OBJ", "model.obj", "OBJ (*.obj)");
+        const QString p = QFileDialog::getSaveFileName(this, "Xuất OBJ", outputSubdir("3d_reconstruction/cad_postprocess") + "/model.obj", "OBJ (*.obj)");
         if (!p.isEmpty() && _viewport_3d->saveObjFile(p)) appendLog("📤 Đã xuất OBJ: " + p);
     });
     connect(menu_io->addAction("🖼 Chụp Ảnh Khung 3D (.png)..."), &QAction::triggered, this, [this] {
-        const QString p = QFileDialog::getSaveFileName(this, "Lưu Ảnh 3D", "viewport_3d.png", "PNG (*.png)");
+        const QString p = QFileDialog::getSaveFileName(this, "Lưu Ảnh 3D", outputSubdir("point2pose/screenshots") + "/viewport_3d.png", "PNG (*.png)");
         if (!p.isEmpty() && _viewport_3d->saveScreenshotPng(p)) appendLog("🖼 Đã chụp ảnh 3D: " + p);
     });
+    menu_io->addSeparator();
+    connect(menu_io->addAction("🗑 Xóa Lưới Khỏi Khung 3D"), &QAction::triggered, this, &Zero2CADMainWindow::onClearViewportMeshClicked);
     btn_mesh_io->setMenu(menu_io);
 
     vp_bar->addWidget(btn_center);
@@ -369,6 +439,7 @@ void Zero2CADMainWindow::setupUi() {
     vp_bar->addWidget(_btn_vp_eraser);
     vp_bar->addWidget(btn_clean);
     vp_bar->addWidget(btn_undo);
+    vp_bar->addWidget(btn_clear_mesh);
     vp_bar->addWidget(chk_wire);
     vp_bar->addWidget(chk_white);
     vp_bar->addWidget(_chk_vp_heatmap);
@@ -433,52 +504,137 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
 
     _scan_tabs = new QTabWidget;
 
-    // Sub-tab A: Online Point2Pose Live TSDF Scan
+    // Sub-tab A: Zero-Click Smart Keyframe + Multi-Pass 6-Face Scanner
     auto* tab_live = new QWidget;
     auto* tl_vl = new QVBoxLayout(tab_live);
     tl_vl->setSpacing(6);
     auto* hint_live = new QLabel(
-        "Quét kiểu Point2Pose: Camera để cố định, tay cầm xoay vật (hoặc đặt bàn xoay) — "
-        "hoặc cầm camera đi quanh vật.\n"
-        "👉 Click hoặc Kéo khung quanh vật trên Video để tách nền & đắp lưới 3D trực tiếp!");
+        "Quét 6 Mặt Thông Minh (< 2 GB VRAM):\n"
+        "• Chọn Tự động (lọc nghiêm ngặt tay, nhòe & đủ điểm 3D) hoặc Thủ công (bấm [C] / nút Chụp).\n"
+        "• Quét đủ hướng Lượt 1 + lật đáy Lượt 2 đến khi Đủ điểm 3D >= 68% rồi Ghép & Đúc!");
     hint_live->setWordWrap(true);
     hint_live->setStyleSheet("color:#cbd5e1; font-size:11px; line-height:1.35;");
     _edit_live_scan_name = new QLineEdit("vat_quet_moi");
+
+    _combo_snap_mode = new QComboBox;
+    _combo_snap_mode->addItem("🤖 Tự động chụp khi giữ yên & đủ điểm 3D (Khắt khe)", "auto");
+    _combo_snap_mode->addItem("📸 Thủ công — Tự bấm [Chụp Góc] hoặc phím [C]", "manual");
+
     _bar_live_cov = new QProgressBar;
     _bar_live_cov->setRange(0, 100);
     _bar_live_cov->setValue(0);
     _bar_live_cov->setTextVisible(true);
-    _bar_live_cov->setFormat("Độ phủ các mặt: %p%");
-    _lbl_live_scan_hint = new QLabel("⚪ Chưa chọn vật trên khung Video.");
+    _bar_live_cov->setFormat("Đủ điểm 3D: 0% • L1:0 hướng | L2:0 đáy");
+    _bar_live_cov->setStyleSheet(
+        "QProgressBar { background:#0f172a; border:1px solid #334155; border-radius:4px; text-align:center; color:#f8fafc; font-weight:700; min-height:20px; }"
+        "QProgressBar::chunk { background:#f59e0b; border-radius:3px; }");
+
+    _lbl_live_frame_quality = new QLabel("⚪ Khung hình: Chưa thấy vật thể ở vùng trung tâm");
+    _lbl_live_frame_quality->setWordWrap(true);
+    _lbl_live_frame_quality->setStyleSheet(
+        "background:#0f172a; border:1px solid #334155; border-radius:4px; "
+        "padding:4px 6px; color:#cbd5e1; font-size:11px; font-weight:600;");
+
+    _lbl_live_scan_hint = new QLabel("⚪ Đặt vật trước camera — khung xanh tự bắt vật ở giữa.");
     _lbl_live_scan_hint->setWordWrap(true);
     _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:600;");
 
-    auto* btn_finish_live = new QPushButton("💎 Kết Tinh Thành Mesh CAD");
-    btn_finish_live->setStyleSheet("QPushButton { background:#059669; border-color:#10b981; color:white; min-height:32px; }");
-    auto* btn_reset_live = new QPushButton("↺ Quét lại từ đầu");
+    auto* row_scan_ctrl = new QHBoxLayout;
+    _btn_smart_pass1 = new QPushButton("▶ Bắt Đầu Quét (L1)");
+    _btn_smart_pass1->setStyleSheet("QPushButton { background:#2563eb; border-color:#60a5fa; color:white; min-height:30px; font-weight:700; }");
+    _btn_smart_snap = new QPushButton("📸 Chụp Góc [C]");
+    _btn_smart_snap->setStyleSheet("QPushButton { min-height:30px; }");
+    _btn_smart_undo = new QPushButton("↩ Bỏ Góc");
+    _btn_smart_undo->setToolTip("Xóa góc vừa chụp gần nhất");
+    _btn_smart_undo->setStyleSheet("QPushButton { min-height:30px; }");
+    row_scan_ctrl->addWidget(_btn_smart_pass1, 1);
+    row_scan_ctrl->addWidget(_btn_smart_snap);
+    row_scan_ctrl->addWidget(_btn_smart_undo);
+
+    _btn_smart_pass2 = new QPushButton("🔄 Lật Đáy — Quét Lượt 2");
+    _btn_smart_pass2->setStyleSheet("QPushButton { background:#7c3aed; border-color:#a78bfa; color:white; min-height:28px; font-weight:600; }");
+
+    _btn_smart_build = new QPushButton("💎 Ghép && Đúc Mesh 6 Mặt (~4s)");
+    _btn_smart_build->setStyleSheet("QPushButton { background:#059669; border-color:#10b981; color:white; min-height:32px; font-weight:800; }");
+    _bar_smart_build = new QProgressBar;
+    _bar_smart_build->setRange(0, 0);
+    _bar_smart_build->hide();
+
+    auto* btn_reset_live = new QPushButton("↺ Xóa && Quét Lại");
+
+    _lbl_saved_mesh_path = new QLabel("📁 Nơi lưu mặc định: output/3d_reconstruction/live_scans/<tên>/");
+    _lbl_saved_mesh_path->setWordWrap(true);
+    _lbl_saved_mesh_path->setStyleSheet(
+        "background:#0f172a; border:1px solid #1e293b; border-radius:4px; "
+        "padding:4px 6px; color:#94a3b8; font-size:10px;");
+
+    auto* row_saved_actions = new QHBoxLayout;
+    _btn_open_mesh_dir = new QPushButton("📂 Mở Thư Mục Lưu");
+    _btn_save_mesh_copy = new QPushButton("💾 Lưu Ra Nơi Khác...");
+    row_saved_actions->addWidget(_btn_open_mesh_dir);
+    row_saved_actions->addWidget(_btn_save_mesh_copy);
 
     tl_vl->addWidget(hint_live);
     tl_vl->addWidget(new QLabel("Tên vật thể:"));
     tl_vl->addWidget(_edit_live_scan_name);
+    tl_vl->addWidget(new QLabel("Chế độ chụp:"));
+    tl_vl->addWidget(_combo_snap_mode);
     tl_vl->addWidget(_bar_live_cov);
+    tl_vl->addWidget(_lbl_live_frame_quality);
     tl_vl->addWidget(_lbl_live_scan_hint);
-    tl_vl->addWidget(btn_finish_live);
+    tl_vl->addLayout(row_scan_ctrl);
+    tl_vl->addWidget(_btn_smart_pass2);
+    tl_vl->addWidget(_btn_smart_build);
+    tl_vl->addWidget(_bar_smart_build);
     tl_vl->addWidget(btn_reset_live);
+    tl_vl->addWidget(_lbl_saved_mesh_path);
+    tl_vl->addLayout(row_saved_actions);
 
-    connect(btn_finish_live, &QPushButton::clicked, this, &Zero2CADMainWindow::onFinishLiveScanClicked);
-    connect(btn_reset_live, &QPushButton::clicked, this, [this] {
-        _scene_mgr.clearModelFreeObjects();
-        _latest_poses.clear();
-        _scan_has_mesh = false;
-        _viewport_3d->clearMesh();
-        _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
-        if (_latest_frame.valid()) {
-            _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 2);
-            _viewport_3d->autoCenter();
+    connect(_edit_live_scan_name, &QLineEdit::returnPressed, this, [this] {
+        _edit_live_scan_name->clearFocus();
+        setFocus();
+    });
+    connect(_combo_snap_mode, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &Zero2CADMainWindow::onSmartSnapModeChanged);
+    connect(_btn_smart_pass1, &QPushButton::clicked, this, &Zero2CADMainWindow::onSmartStartOrPauseClicked);
+    connect(_btn_smart_snap,  &QPushButton::clicked, this, &Zero2CADMainWindow::onSmartManualSnapClicked);
+    connect(_btn_smart_undo,  &QPushButton::clicked, this, &Zero2CADMainWindow::onSmartUndoLastSnapClicked);
+    connect(_btn_smart_pass2, &QPushButton::clicked, this, &Zero2CADMainWindow::onSmartSwitchPass2Clicked);
+    connect(_btn_smart_build, &QPushButton::clicked, this, &Zero2CADMainWindow::onSmartBuildMeshClicked);
+    connect(btn_reset_live,   &QPushButton::clicked, this, &Zero2CADMainWindow::onSmartResetClicked);
+    connect(_btn_open_mesh_dir, &QPushButton::clicked, this, [this] {
+        QString dir = outputSubdir("3d_reconstruction/live_scans");
+        if (!_current_mesh_path.isEmpty() && QFileInfo::exists(_current_mesh_path)) {
+            dir = QFileInfo(_current_mesh_path).absolutePath();
+        } else if (!_smart_scanner.sessionDir().empty()) {
+            const QString sdir = QString::fromStdString(_smart_scanner.sessionDir());
+            if (QDir(sdir).exists()) dir = QFileInfo(sdir).absolutePath();
         }
-        _bar_live_cov->setValue(0);
-        _lbl_live_scan_hint->setText("⚪ Đã đặt lại. Click hoặc Kéo khung chọn vật trên Video.");
-        refreshDisplayViews();
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+    connect(_btn_save_mesh_copy, &QPushButton::clicked, this, [this] {
+        if (!_viewport_3d->hasMesh()) {
+            QMessageBox::information(this, "Chưa có Mesh", "Hãy đúc hoặc mở một Mesh 3D trước khi lưu bản sao!");
+            return;
+        }
+        const QString def_name = _edit_live_scan_name->text().trimmed().isEmpty()
+            ? "vat_quet_moi" : _edit_live_scan_name->text().trimmed();
+        const QString def_path = _current_mesh_path.isEmpty()
+            ? outputSubdir("3d_reconstruction/live_scans/" + def_name) + "/" + def_name + "_mesh.ply"
+            : _current_mesh_path;
+        const QString dst = QFileDialog::getSaveFileName(
+            this, "Lưu Mesh 3D (.ply)", def_path, "Stanford PLY (*.ply)");
+        if (!dst.isEmpty() && _viewport_3d->savePlyFile(dst)) {
+            _current_mesh_path = dst;
+            if (_lbl_saved_mesh_path) {
+                const QString rel = QDir(resolveProjectRoot()).relativeFilePath(dst);
+                _lbl_saved_mesh_path->setText("💾 Đã lưu: " + (rel.startsWith("..") ? dst : rel));
+                _lbl_saved_mesh_path->setToolTip(dst);
+            }
+            populateOfflineMeshesList(dst);
+            populateCadFilesList(dst);
+            appendLog("💾 Đã lưu bản sao Mesh -> " + dst);
+        }
     });
 
     // Sub-tab B: Offline High-Precision Reconstruction (TMVisionary Pipeline v2.0)
@@ -494,8 +650,10 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     rec_row->addWidget(btn_pick_rec);
 
     _combo_offline_mode = new QComboBox;
+    _combo_offline_mode->addItem("⚡ Quét Thông Minh (Auto-Snap 24 Góc — Nhẹ VRAM, Kín 6 Mặt)", "smart_multiview");
     _combo_offline_mode->addItem("Cầm tay xoay quanh vật (GLOMAP SfM)", "sfm");
     _combo_offline_mode->addItem("Bàn xoay 360° (Turntable)", "turntable");
+    _combo_offline_mode->addItem("Xoay vật trên tay 360° (In-Hand — Cả Mặt Đáy)", "in_hand");
 
     _edit_offline_prompt = new QLineEdit("box, cup, bottle, object");
     _edit_offline_prompt->setPlaceholderText("Từ khóa YOLOWorld + SAM2...");
@@ -508,7 +666,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     _bar_offline_prog->setRange(0, 100);
     _bar_offline_prog->hide();
 
-    to_vl->addWidget(new QLabel("Bản ghi RGB-D (records/):"));
+    to_vl->addWidget(new QLabel("Bản ghi RGB-D (output/3d_reconstruction/recordings/):"));
     to_vl->addLayout(rec_row);
     to_vl->addWidget(new QLabel("Chế độ quét:"));
     to_vl->addWidget(_combo_offline_mode);
@@ -518,16 +676,38 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     to_vl->addWidget(_btn_offline_run);
     to_vl->addWidget(_bar_offline_prog);
 
+    to_vl->addWidget(new QLabel("Mesh 3D đã xuất (output/3d_reconstruction/):"));
+    _list_offline_meshes = new QListWidget;
+    _list_offline_meshes->setMaximumHeight(135);
+    auto* off_mesh_row = new QHBoxLayout;
+    auto* btn_open_scan_mesh = new QPushButton("📂 Mở Mesh (.ply/.obj/.stl)");
+    auto* btn_refresh_scan_meshes = new QPushButton("🔄");
+    btn_refresh_scan_meshes->setFixedWidth(34);
+    btn_refresh_scan_meshes->setToolTip("Làm mới danh sách Mesh 3D đã xuất");
+    off_mesh_row->addWidget(btn_open_scan_mesh, 1);
+    off_mesh_row->addWidget(btn_refresh_scan_meshes);
+    to_vl->addWidget(_list_offline_meshes);
+    to_vl->addLayout(off_mesh_row);
+
     connect(btn_pick_rec, &QPushButton::clicked, this, [this] {
-        const QString d = QFileDialog::getExistingDirectory(this, "Chọn thư mục Dataset RGB-D", resolveProjectRoot() + "/records");
+        const QString d = QFileDialog::getExistingDirectory(
+            this, "Chọn thư mục Dataset RGB-D", outputSubdir("3d_reconstruction/recordings"));
         if (!d.isEmpty()) {
-            _combo_offline_records->addItem(QFileInfo(d).fileName(), d);
+            _combo_offline_records->addItem("📁 " + QFileInfo(d).fileName(), d);
             _combo_offline_records->setCurrentIndex(_combo_offline_records->count() - 1);
         }
     });
+    connect(_combo_offline_records, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { populateOfflineMeshesList(); });
+    connect(_list_offline_meshes, &QListWidget::itemClicked,
+            this, &Zero2CADMainWindow::onOfflineMeshListClicked);
+    connect(btn_open_scan_mesh, &QPushButton::clicked,
+            this, &Zero2CADMainWindow::onOpenScanMeshClicked);
+    connect(btn_refresh_scan_meshes, &QPushButton::clicked,
+            this, [this] { populateOfflineMeshesList(); });
     connect(_btn_offline_run, &QPushButton::clicked, this, &Zero2CADMainWindow::onRunOfflineReconstructClicked);
 
-    _scan_tabs->addTab(tab_live, "⚡ Quét Trực Tiếp");
+    _scan_tabs->addTab(tab_live, "✨ Quét Tự Động 6 Mặt");
     _scan_tabs->addTab(tab_off, "🎯 Dựng Offline SfM");
     vl->addWidget(_scan_tabs);
 
@@ -543,14 +723,16 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     _chk_pp_fill_holes = new QCheckBox("Vá lỗ thủng");    _chk_pp_fill_holes->setChecked(true);
     _chk_pp_cap_base   = new QCheckBox("Bịt đáy phẳng");  _chk_pp_cap_base->setChecked(true);
     _chk_pp_solidify   = new QCheckBox("Tạo dày 3mm");    _chk_pp_solidify->setChecked(false);
-    _chk_pp_sharpen    = new QCheckBox("Sắc cạnh phẳng"); _chk_pp_sharpen->setChecked(true);
-    _chk_pp_align_mm   = new QCheckBox("Chuẩn hóa mm");   _chk_pp_align_mm->setChecked(false);
+    _chk_pp_sharpen     = new QCheckBox("Sắc cạnh phẳng"); _chk_pp_sharpen->setChecked(true);
+    _chk_pp_align_mm    = new QCheckBox("Chuẩn hóa mm");   _chk_pp_align_mm->setChecked(false);
+    _chk_pp_crystallize = new QCheckBox("Khớp Trụ/Phẳng + 8k Δ AI"); _chk_pp_crystallize->setChecked(true);
     pp_grid->addWidget(_chk_pp_bilateral, 0, 0);
     pp_grid->addWidget(_chk_pp_fill_holes, 0, 1);
     pp_grid->addWidget(_chk_pp_cap_base, 1, 0);
     pp_grid->addWidget(_chk_pp_solidify, 1, 1);
     pp_grid->addWidget(_chk_pp_sharpen, 2, 0);
     pp_grid->addWidget(_chk_pp_align_mm, 2, 1);
+    pp_grid->addWidget(_chk_pp_crystallize, 3, 0, 1, 2);
     drawer_pp->contentLayout()->addLayout(pp_grid);
 
     auto* btn_to_train = new QPushButton("➡ Đưa Mesh Đang Mở Sang Bước ② Train AI");
@@ -567,8 +749,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
             return;
         }
         const QString name = _edit_live_scan_name->text().trimmed().isEmpty() ? "vat_quet_moi" : _edit_live_scan_name->text().trimmed();
-        const QString dir = resolveProjectRoot() + "/CAD_DATA/" + name;
-        QDir().mkpath(dir);
+        const QString dir = outputSubdir("cad2pose/cad_assets/" + name);
         const QString ply = dir + "/" + name + "_mesh.ply";
         _viewport_3d->savePlyFile(ply);
         _current_mesh_path = ply;
@@ -587,7 +768,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceTrainPage() {
     vl->setSpacing(8);
 
     // Card 1: CAD Asset Selection & Clean Topology Tools
-    auto* grp_cad = new QGroupBox("1. Mô Hình CAD Đầu Vào (CAD_DATA)");
+    auto* grp_cad = new QGroupBox("1. Mô Hình CAD Đầu Vào (CAD_DATA / output)");
     auto* gc_vl = new QVBoxLayout(grp_cad);
     _list_cad = new QListWidget;
     _list_cad->setMaximumHeight(165);
@@ -705,13 +886,25 @@ QWidget* Zero2CADMainWindow::buildWorkspaceRun6DoFPage() {
     connect(_list_onnx, &QListWidget::itemClicked, this, &Zero2CADMainWindow::onOnnxModelListClicked);
     connect(btn_browse_onnx, &QPushButton::clicked, this, &Zero2CADMainWindow::onBrowseExternalOnnxClicked);
     connect(_chk_multi_inst, &QCheckBox::toggled, this, [this](bool en) {
-        _scene_mgr.setMultiInstanceEnabled(en);
-        if (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play)) {
-            runSynchronousInferenceOnCurrentFrame(true);
+        {
+            std::lock_guard<std::mutex> lk(_infer_mtx);
+            _pending_multi_inst = en;
+            _pending_temporal = _chk_temporal_smooth->isChecked();
+            _has_pending_flags = true;
+        }
+        _infer_cv.notify_one();
+        if (_latest_frame.valid() && (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play))) {
+            submitAsyncInference(_latest_frame, true, true);
         }
     });
     connect(_chk_temporal_smooth, &QCheckBox::toggled, this, [this](bool en) {
-        _scene_mgr.setTemporalTrackingEnabled(en);
+        {
+            std::lock_guard<std::mutex> lk(_infer_mtx);
+            _pending_multi_inst = _chk_multi_inst->isChecked();
+            _pending_temporal = en;
+            _has_pending_flags = true;
+        }
+        _infer_cv.notify_one();
     });
 
     // Card 2: Contextual Source Controller (ONLY shows controls for active source!)
@@ -729,7 +922,9 @@ QWidget* Zero2CADMainWindow::buildWorkspaceRun6DoFPage() {
     auto* btn_snap_infer = new QPushButton("🎯 Nhận Diện 1 Phát (Snapshot)");
     spl_vl->addWidget(lbl_live);
     spl_vl->addWidget(btn_snap_infer);
-    connect(btn_snap_infer, &QPushButton::clicked, this, [this] { runSynchronousInferenceOnCurrentFrame(true); });
+    connect(btn_snap_infer, &QPushButton::clicked, this, [this] {
+        if (_latest_frame.valid()) submitAsyncInference(_latest_frame, true, true);
+    });
 
     // Subpage 1: .bag / Dataset Frame-by-Frame Stepper (Restored from TMCAD!)
     auto* sp_bag = new QWidget;
@@ -809,6 +1004,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceRun6DoFPage() {
         _sl_mj_panx->setValue(0);
         _sl_mj_yaw->setValue(0);
         _sl_mj_occ->setValue(0);
+        _scene_mgr.resetTrackingState();
     });
 
     // Subpage 3: Static RGB-D Pair
@@ -896,6 +1092,10 @@ QWidget* Zero2CADMainWindow::buildWorkspacePoint2PosePage() {
     connect(btn_export_cad, &QPushButton::clicked, this, &Zero2CADMainWindow::onExportActiveUnknownToCadClicked);
     connect(btn_clear_p2p, &QPushButton::clicked, this, [this] {
         _scene_mgr.clearModelFreeObjects();
+        _worker_seen_mesh_rev.store(0);
+        _render_snap.has_active_free = false;
+        _render_snap.free_entities.clear();
+        _render_snap.combined_fg_mask.release();
         _list_p2p_entities->clear();
         refreshDisplayViews();
     });
@@ -909,7 +1109,7 @@ QWidget* Zero2CADMainWindow::buildWorkspacePoint2PosePage() {
 void Zero2CADMainWindow::populateSourcesCombo() {
     QSignalBlocker b(_combo_sources);
     _combo_sources->clear();
-    _combo_sources->addItem("🔌 Chọn Nguồn Hình Ảnh / Mô Phỏng...", "");
+    _combo_sources->addItem("🔌 Chọn Nguồn Hình Ảnh / Mô Phỏng (hoặc Đóng)...", "CLOSE_SOURCE");
     _combo_sources->addItem("📷 Camera Intel RealSense (Live USB)", "LIVE_REALSENSE");
     _combo_sources->addItem("🎮 Camera Ảo 3D MuJoCo (60 FPS + Ground Truth)", "MUJOCO_SIM");
     _combo_sources->addItem("🖼 Mở Cặp Ảnh Tĩnh RGB + Depth...", "OPEN_STATIC_DIALOG");
@@ -925,9 +1125,10 @@ void Zero2CADMainWindow::populateSourcesCombo() {
         _combo_sources->addItem("🎞 .bag: " + QFileInfo(bp).fileName(), "BAG:" + bp);
     }
 
-    QDir rec_root(root.absoluteFilePath("records"));
-    if (rec_root.exists()) {
-        for (const QString& sub : rec_root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+    for (const QString& base_rec : {outputSubdir("3d_reconstruction/recordings"), root.absoluteFilePath("records")}) {
+        QDir rec_root(base_rec);
+        if (!rec_root.exists()) continue;
+        for (const QString& sub : rec_root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time)) {
             const QString full = rec_root.absoluteFilePath(sub);
             if (QDir(full + "/rgb").exists()) {
                 _combo_sources->addItem("📁 Bản ghi: " + sub, "DIR:" + full);
@@ -940,48 +1141,140 @@ void Zero2CADMainWindow::populateOfflineRecordsCombo() {
     if (!_combo_offline_records) return;
     _combo_offline_records->clear();
     const QDir root(resolveProjectRoot());
-    for (const QString& base : {root.absoluteFilePath("records"), root.absoluteFilePath("../TMVisionaryViewerApp/records")}) {
+    QSet<QString> seen_dirs;
+    const QStringList search_roots = {
+        outputSubdir("3d_reconstruction/recordings"),
+        root.absoluteFilePath("records")
+    };
+    for (const QString& base : search_roots) {
         QDir rdir(base);
         if (!rdir.exists()) continue;
-        for (const QString& sub : rdir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        for (const QString& sub : rdir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time)) {
             const QString full = rdir.absoluteFilePath(sub);
+            const QString canon = QFileInfo(full).canonicalFilePath();
+            if (seen_dirs.contains(canon)) continue;
             if (QDir(full + "/rgb").exists()) {
+                seen_dirs.insert(canon);
                 _combo_offline_records->addItem("📁 " + sub, full);
             }
         }
     }
 }
 
-void Zero2CADMainWindow::populateCadFilesList() {
-    _list_cad->clear();
-    const QDir cad_root(QDir(resolveProjectRoot()).absoluteFilePath("CAD_DATA"));
-    if (!cad_root.exists()) return;
+void Zero2CADMainWindow::populateOfflineMeshesList(const QString& select_path) {
+    if (!_list_offline_meshes) return;
+    _list_offline_meshes->clear();
+    struct MeshEntry { QString tag; QFileInfo fi; QString rel; };
+    QVector<MeshEntry> all_entries;
+    QSet<QString> seen_files;
+    const QStringList filters = {"*.ply", "*.PLY", "*.obj", "*.OBJ", "*.stl", "*.STL"};
 
-    QDirIterator it(cad_root.absolutePath(), QStringList{"*_mesh.ply", "*.stl", "*.obj"},
-                    QDir::Files, QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
-    QStringList paths;
-    while (it.hasNext()) paths << it.next();
-    paths.sort();
+    auto scanOutputGroup = [&](const QString& rel_dir, const QString& tag) {
+        const QString base_path = outputSubdir(rel_dir);
+        QDir base_dir(base_path);
+        if (!base_dir.exists()) return;
+        QDirIterator it(base_path, filters, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            const QFileInfo fi = it.fileInfo();
+            const QString rel = base_dir.relativeFilePath(fi.absoluteFilePath());
+            if (tag == "Live" && rel.contains("/session_") && fi.fileName() == "mesh.ply") continue;
+            const QString canon = fi.canonicalFilePath();
+            if (seen_files.contains(canon)) continue;
+            seen_files.insert(canon);
+            all_entries.push_back({tag, fi, rel});
+        }
+    };
 
-    QSet<QString> seen;
-    for (const QString& p : paths) {
-        const QFileInfo fi(p);
-        if (seen.contains(fi.fileName())) continue;
-        seen.insert(fi.fileName());
-        auto* item = new QListWidgetItem("🧱 " + fi.fileName());
-        item->setData(Qt::UserRole, p);
-        item->setToolTip(p);
-        _list_cad->addItem(item);
+    scanOutputGroup("3d_reconstruction/live_scans", "Live");
+    scanOutputGroup("3d_reconstruction/cad_postprocess", "CAD");
+    scanOutputGroup("3d_reconstruction/offline_sfm", "SfM");
+
+    std::sort(all_entries.begin(), all_entries.end(), [](const MeshEntry& a, const MeshEntry& b) {
+        return a.fi.lastModified() > b.fi.lastModified();
+    });
+
+    const QString target_canon = select_path.isEmpty()
+        ? (_current_mesh_path.isEmpty() ? QString() : QFileInfo(_current_mesh_path).canonicalFilePath())
+        : QFileInfo(select_path).canonicalFilePath();
+    int target_row = -1;
+    for (int i = 0; i < all_entries.size(); ++i) {
+        const auto& e = all_entries[i];
+        const bool is_cad = e.fi.completeBaseName().contains("_cad", Qt::CaseInsensitive);
+        const QString icon = is_cad ? "✨ " : "🧱 ";
+        const QString stamp = e.fi.lastModified().toString("dd/MM HH:mm");
+        auto* item = new QListWidgetItem(
+            QString("%1[%2] %3 (%4)").arg(icon, e.tag, e.rel, stamp));
+        item->setData(Qt::UserRole, e.fi.absoluteFilePath());
+        item->setToolTip(e.fi.absoluteFilePath());
+        _list_offline_meshes->addItem(item);
+        if (!target_canon.isEmpty() && e.fi.canonicalFilePath() == target_canon) {
+            target_row = i;
+        }
     }
+    if (target_row >= 0) _list_offline_meshes->setCurrentRow(target_row);
+}
+
+void Zero2CADMainWindow::populateCadFilesList(const QString& select_path) {
+    if (!_list_cad) return;
+    _list_cad->clear();
+    struct CadEntry { QString tag; QFileInfo fi; };
+    QVector<CadEntry> entries;
+    QSet<QString> seen;
+
+    auto scanRec = [&](const QString& dir_path, const QString& tag, const QStringList& pat) {
+        QDir d(dir_path);
+        if (!d.exists()) return;
+        QDirIterator it(d.absolutePath(), pat, QDir::Files, QDirIterator::Subdirectories | QDirIterator::FollowSymlinks);
+        while (it.hasNext()) {
+            const QString p = it.next();
+            const QFileInfo fi(p);
+            if (tag == "LiveScan" && fi.fileName() == "mesh.ply" && p.contains("/session_")) continue;
+            const QString canon = fi.canonicalFilePath();
+            if (seen.contains(canon)) continue;
+            seen.insert(canon);
+            entries.push_back({tag, fi});
+        }
+    };
+
+    scanRec(outputSubdir("3d_reconstruction/live_scans"), "LiveScan", {"*.ply"});
+    scanRec(outputSubdir("3d_reconstruction/cad_postprocess"), "3D-CAD", {"*.ply", "*.stl", "*.obj"});
+    scanRec(outputSubdir("3d_reconstruction/offline_sfm"), "SfM", {"*.ply"});
+    scanRec(outputSubdir("point2pose/tracked_objects"), "P2P", {"*.ply"});
+    scanRec(outputSubdir("cad2pose/cad_assets"), "CAD2Pose", {"*_mesh.ply", "*.stl", "*.obj", "*.ply"});
+    scanRec(QDir(resolveProjectRoot()).absoluteFilePath("CAD_DATA"), "ThưViện", {"*_mesh.ply", "*.stl", "*.obj"});
+
+    std::sort(entries.begin(), entries.end(), [](const CadEntry& a, const CadEntry& b) {
+        return a.fi.lastModified() > b.fi.lastModified();
+    });
+
+    const QString target_canon = select_path.isEmpty()
+        ? (_current_mesh_path.isEmpty() ? QString() : QFileInfo(_current_mesh_path).canonicalFilePath())
+        : QFileInfo(select_path).canonicalFilePath();
+    int target_row = -1;
+    for (int i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        const QString stamp = e.fi.lastModified().toString("dd/MM HH:mm");
+        auto* item = new QListWidgetItem(
+            QString("🧱 [%1] %2 (%3)").arg(e.tag, e.fi.fileName(), stamp));
+        item->setData(Qt::UserRole, e.fi.absoluteFilePath());
+        item->setToolTip(e.fi.absoluteFilePath());
+        _list_cad->addItem(item);
+        if (!target_canon.isEmpty() && e.fi.canonicalFilePath() == target_canon) {
+            target_row = i;
+        }
+    }
+    if (target_row >= 0) _list_cad->setCurrentRow(target_row);
 }
 
 void Zero2CADMainWindow::populateOnnxModelsList(const QString& select_path) {
     _list_onnx->clear();
     const QDir root(resolveProjectRoot());
     QSet<QString> seen_names;
-    int target_row = 0;
+    int target_row = -1;
+    const QString target_canon = select_path.isEmpty() ? QString() : QFileInfo(select_path).canonicalFilePath();
 
-    auto scanDir = [&](const QDir& d) {
+    auto scanDir = [&](const QDir& d, const QString& tag) {
         if (!d.exists()) return;
         for (const QFileInfo& fi : d.entryInfoList(QStringList{"*.onnx"}, QDir::Files, QDir::Name)) {
             const QString fn = fi.fileName();
@@ -991,20 +1284,32 @@ void Zero2CADMainWindow::populateOnnxModelsList(const QString& select_path) {
             const QString base = fi.completeBaseName();
             if (seen_names.contains(base)) continue;
             seen_names.insert(base);
-            auto* item = new QListWidgetItem("📦 " + base);
+            auto* item = new QListWidgetItem(tag.isEmpty() ? ("📦 " + base) : ("📦 [" + tag + "] " + base));
             item->setData(Qt::UserRole, fi.absoluteFilePath());
             item->setToolTip(fi.absoluteFilePath());
             _list_onnx->addItem(item);
-            if (!select_path.isEmpty() && fi.canonicalFilePath() == QFileInfo(select_path).canonicalFilePath()) {
+            if (!target_canon.isEmpty() && fi.canonicalFilePath() == target_canon) {
                 target_row = _list_onnx->count() - 1;
             }
         }
     };
-    scanDir(QDir(root.absoluteFilePath("models")));
+    scanDir(QDir(outputSubdir("cad2pose/onnx_models")), "Zero2CAD");
+    scanDir(QDir(root.absoluteFilePath("models")), "Mẫu");
 
-    if (_list_onnx->count() > 0) {
+    if (!select_path.isEmpty() && QFileInfo::exists(select_path) && target_row < 0) {
+        const QFileInfo fi(select_path);
+        auto* item = new QListWidgetItem("📦 [Ngoài] " + fi.completeBaseName());
+        item->setData(Qt::UserRole, fi.absoluteFilePath());
+        item->setToolTip(fi.absoluteFilePath());
+        _list_onnx->addItem(item);
+        target_row = _list_onnx->count() - 1;
+    }
+
+    if (target_row >= 0 && target_row < _list_onnx->count()) {
         _list_onnx->setCurrentRow(target_row);
-        loadOnnxModelByPath(_list_onnx->item(target_row)->data(Qt::UserRole).toString());
+        requestAsyncModelLoad(_list_onnx->item(target_row)->data(Qt::UserRole).toString());
+    } else {
+        _list_onnx->clearSelection();
     }
 }
 
@@ -1017,19 +1322,32 @@ void Zero2CADMainWindow::switchWorkspace(int mode_id) {
     _viewport_3d->setEraserMode(false);
     if (_btn_vp_eraser) _btn_vp_eraser->setChecked(false);
 
+    if (_mode == ModeCadTrain) {
+        if (_stream_timer && _stream_timer->isActive()) {
+            _stream_timer->stop();
+            _auto_paused_by_train_tab = true;
+        }
+    } else if (_auto_paused_by_train_tab) {
+        _auto_paused_by_train_tab = false;
+        if (_sensor && _sensor->isOpen() && !_paused && (_source_kind != SourceKind::BagOrDataset || _bag_auto_play)) {
+            _stream_timer->start(_source_kind == SourceKind::BagOrDataset ? 40 : 25);
+        }
+    }
+
     if (_mode == ModeScan3D) {
         // Isolate Scan mode strictly from Workspace ③ CAD .onnx overlays & Workspace ② STL files!
         _latest_poses.erase(
             std::remove_if(_latest_poses.begin(), _latest_poses.end(),
                            [](const ObjectPose& p) { return !p.is_model_free; }),
             _latest_poses.end());
+        _viewport_3d->clearPoseInspectionOverlay();
         _video_stage->show();
         _viewport_stage->show();
         _chk_vp_heatmap->show();
         _pill_wire->hide();
         _pill_3d_fov->hide();
         _video_canvas->setInteractionMode(SmartVideoCanvas::InteractionMode::SelectObject);
-        if (!_scene_mgr.activeModelFreeTracker() && !_scan_has_mesh) {
+        if (!_scene_mgr.hasActiveModelFreeObject() && !_scan_has_mesh) {
             _viewport_3d->clearMesh();
             _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
             if (_latest_frame.valid()) {
@@ -1044,15 +1362,13 @@ void Zero2CADMainWindow::switchWorkspace(int mode_id) {
         _chk_vp_heatmap->hide();
         _viewport_3d->clearPoseInspectionOverlay();
         _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
-        if (!_viewport_3d->hasMesh()) {
-            if (!_current_mesh_path.isEmpty() && QFileInfo::exists(_current_mesh_path)) {
-                _viewport_3d->loadMeshFile(_current_mesh_path);
-            } else if (_list_cad->count() > 0) {
-                _list_cad->setCurrentRow(0);
-                onCadListClicked(_list_cad->item(0));
-            }
+        populateCadFilesList(_current_mesh_path);
+        if (!_viewport_3d->hasMesh() && !_current_mesh_path.isEmpty() && QFileInfo::exists(_current_mesh_path)) {
+            _viewport_3d->loadMeshFile(_current_mesh_path);
         }
     } else if (_mode == ModeRun6DoF) {
+        _viewport_3d->clearMesh();
+        _scan_has_mesh = false;
         _video_stage->show();
         _chk_vp_heatmap->hide();
         _pill_wire->show();
@@ -1061,9 +1377,19 @@ void Zero2CADMainWindow::switchWorkspace(int mode_id) {
         _video_canvas->setInteractionMode(SmartVideoCanvas::InteractionMode::RoiCrop2D);
         if (_pill_3d_fov->isChecked()) _center_splitter->setSizes({640, 440});
         if (_latest_frame.valid() && (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play))) {
-            runSynchronousInferenceOnCurrentFrame(true);
+            submitAsyncInference(_latest_frame, true, true);
         }
     } else { // ModePoint2Pose
+        _viewport_3d->clearPoseInspectionOverlay();
+        if (!_scene_mgr.hasActiveModelFreeObject()) {
+            _viewport_3d->clearMesh();
+            _scan_has_mesh = false;
+            _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+            if (_latest_frame.valid()) {
+                _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 2);
+                _viewport_3d->autoCenter();
+            }
+        }
         _video_stage->show();
         _viewport_stage->show();
         _chk_vp_heatmap->show();
@@ -1079,6 +1405,19 @@ void Zero2CADMainWindow::switchWorkspace(int mode_id) {
 // ─── Media & Unified Source Handling ────────────────────────────────────────
 
 void Zero2CADMainWindow::onQuickDemoClicked() {
+    if (_demo_active) {
+        closeActiveSource();
+        return;
+    }
+
+    _demo_active = true;
+    if (_btn_demo) {
+        _btn_demo->setText("⏹ Tắt Demo");
+        _btn_demo->setStyleSheet(
+            "QPushButton { background:#dc2626; border-color:#ef4444; color:white; font-weight:800; padding:5px 10px; }"
+            "QPushButton:hover { background:#b91c1c; }");
+    }
+
     switchWorkspace(ModeRun6DoF);
     int best_model = 0;
     for (int i = 0; i < _list_onnx->count(); ++i) {
@@ -1089,7 +1428,7 @@ void Zero2CADMainWindow::onQuickDemoClicked() {
     }
     if (_list_onnx->count() > 0) {
         _list_onnx->setCurrentRow(best_model);
-        loadOnnxModelByPath(_list_onnx->item(best_model)->data(Qt::UserRole).toString());
+        requestAsyncModelLoad(_list_onnx->item(best_model)->data(Qt::UserRole).toString());
     }
 
     int best_bag = -1;
@@ -1100,55 +1439,133 @@ void Zero2CADMainWindow::onQuickDemoClicked() {
     }
     if (best_bag >= 0) {
         _combo_sources->setCurrentIndex(best_bag);
-        openSourceSpec(_combo_sources->itemData(best_bag).toString());
-        // Start auto-stepping in Quick Demo so user immediately sees smooth 6DoF tracking!
-        if (!_bag_auto_play) onBagToggleAutoClicked();
+        if (openSourceSpec(_combo_sources->itemData(best_bag).toString())) {
+            // Start auto-stepping in Quick Demo so user immediately sees smooth 6DoF tracking!
+            if (!_bag_auto_play) onBagToggleAutoClicked();
+        }
     }
+}
+
+void Zero2CADMainWindow::closeActiveSource() {
+    _session_epoch.fetch_add(1);
+    if (_stream_timer) _stream_timer->stop();
+    if (_recorder.isRecording()) {
+        _recorder.stop();
+        updateLiveRecordingIndicator(true);
+    }
+    if (_sensor) _sensor->close();
+    _sensor.reset();
+    _mujoco_ptr = nullptr;
+    _source_kind = SourceKind::None;
+
+    _paused = false;
+    _bag_auto_play = false;
+    _bag_at_eof = false;
+    _demo_active = false;
+    _auto_paused_by_train_tab = false;
+    _latest_frame = RgbdFrame();
+    _latest_poses.clear();
+    _latest_has_gt = false;
+    _latest_latency_ms = 0.0;
+    _render_snap = SceneRenderSnapshot();
+    _need_cloud_autocenter = true;
+
+    requestAsyncTrackerReset();
+
+    if (_btn_demo) {
+        _btn_demo->setText("⚡ Demo Mẫu");
+        _btn_demo->setStyleSheet(
+            "QPushButton { background:#d97706; border-color:#f59e0b; color:white; font-weight:800; padding:5px 10px; }"
+            "QPushButton:hover { background:#f59e0b; }");
+    }
+    if (_combo_sources) {
+        QSignalBlocker b(_combo_sources);
+        _combo_sources->setCurrentIndex(0);
+    }
+    if (_btn_stop_source) _btn_stop_source->setEnabled(false);
+    if (_btn_play_pause) {
+        _btn_play_pause->setEnabled(false);
+        _btn_play_pause->setText("⏸");
+    }
+    if (_btn_record) {
+        _btn_record->setEnabled(false);
+        _btn_record->setText("🔴 Quay");
+    }
+    if (_btn_snapshot) _btn_snapshot->setEnabled(false);
+    if (_source_ctrl_stack) _source_ctrl_stack->setCurrentIndex(0);
+    setActiveSourceBadge("CHƯA MỞ NGUỒN", QColor(71, 85, 105));
+    if (_viewport_3d) _viewport_3d->clearPoseInspectionOverlay();
+
+    updateTelemetryReadouts({}, 0.0);
+    refreshDisplayViews();
+    appendLog("⏹ Đã đóng nguồn phát hiện tại.");
 }
 
 void Zero2CADMainWindow::onSourceComboActivated(int index) {
     const QString spec = _combo_sources->itemData(index).toString();
-    if (spec.isEmpty()) return;
+    if (spec.isEmpty() || spec == "CLOSE_SOURCE") {
+        closeActiveSource();
+        return;
+    }
+
+    auto clearDemoBadge = [this] {
+        _demo_active = false;
+        if (_btn_demo) {
+            _btn_demo->setText("⚡ Demo Mẫu");
+            _btn_demo->setStyleSheet(
+                "QPushButton { background:#d97706; border-color:#f59e0b; color:white; font-weight:800; padding:5px 10px; }"
+                "QPushButton:hover { background:#f59e0b; }");
+        }
+    };
+
     if (spec == "OPEN_BAG_DIALOG") {
         const QString p = QFileDialog::getOpenFileName(this, "Chọn File RealSense (.bag)", resolveProjectRoot(), "RealSense Bag (*.bag)");
         if (p.isEmpty()) return;
+        clearDemoBadge();
         const QString new_spec = "BAG:" + p;
         _combo_sources->addItem("🎞 .bag: " + QFileInfo(p).fileName(), new_spec);
         _combo_sources->setCurrentIndex(_combo_sources->count() - 1);
         openSourceSpec(new_spec);
     } else if (spec == "OPEN_STATIC_DIALOG") {
+        clearDemoBadge();
         openStaticRgbdDialog();
     } else if (spec == "MUJOCO_SIM") {
+        clearDemoBadge();
         startMuJoCoVirtualSim();
     } else {
+        clearDemoBadge();
         openSourceSpec(spec);
     }
 }
 
 bool Zero2CADMainWindow::openSourceSpec(const QString& spec) {
+    _session_epoch.fetch_add(1);
     _stream_timer->stop();
     if (_sensor) _sensor->close();
     _sensor.reset();
     _mujoco_ptr = nullptr;
     _paused = false;
     _bag_auto_play = false;
+    _bag_at_eof = false;
+    _auto_paused_by_train_tab = false;
     _latest_has_gt = false;
+    _need_cloud_autocenter = true;
 
     if (spec == "LIVE_REALSENSE") {
-        _sensor = std::make_unique<RealSenseLiveSource>(640, 480, 30, true);
+        _sensor = std::make_unique<RealSenseLiveSource>(640, 480, 30, false);
         _source_kind = SourceKind::LiveRealSense;
-        _video_canvas->setSourceBadge("CAMERA REALSENSE LIVE", QColor(16, 185, 129));
+        setActiveSourceBadge("CAMERA REALSENSE LIVE", QColor(16, 185, 129));
         _source_ctrl_stack->setCurrentIndex(0);
     } else if (spec.startsWith("BAG:")) {
         // Non-looping single-step friendly bag source (identical to TMCAD Bag Stepper!)
         _sensor = std::make_unique<RealSenseBagSource>(spec.mid(4).toStdString(), false, false);
         _source_kind = SourceKind::BagOrDataset;
-        _video_canvas->setSourceBadge("FILE .BAG: " + QFileInfo(spec.mid(4)).fileName(), QColor(56, 189, 248));
+        setActiveSourceBadge("FILE .BAG: " + QFileInfo(spec.mid(4)).fileName(), QColor(56, 189, 248));
         _source_ctrl_stack->setCurrentIndex(1);
     } else if (spec.startsWith("DIR:")) {
         _sensor = std::make_unique<FolderDatasetSource>(spec.mid(4).toStdString(), false);
         _source_kind = SourceKind::BagOrDataset;
-        _video_canvas->setSourceBadge("BẢN GHI: " + QFileInfo(spec.mid(4)).fileName(), QColor(56, 189, 248));
+        setActiveSourceBadge("BẢN GHI: " + QFileInfo(spec.mid(4)).fileName(), QColor(56, 189, 248));
         _source_ctrl_stack->setCurrentIndex(1);
     } else {
         return false;
@@ -1159,10 +1576,12 @@ bool Zero2CADMainWindow::openSourceSpec(const QString& spec) {
                              "Không tìm thấy thiết bị RealSense hoặc tệp dữ liệu bị lỗi.");
         _sensor.reset();
         _source_kind = SourceKind::None;
+        if (_demo_active) closeActiveSource();
         return false;
     }
 
-    _scene_mgr.resetTrackingState();
+    requestAsyncTrackerReset();
+    _btn_stop_source->setEnabled(true);
     _btn_play_pause->setEnabled(true);
     _btn_play_pause->setText("⏸");
     _btn_record->setEnabled(true);
@@ -1184,6 +1603,12 @@ bool Zero2CADMainWindow::openSourceSpec(const QString& spec) {
             onBagStepNextClicked();
         }
     } else {
+        RgbdFrame first_f;
+        if (_sensor->grabFrame(first_f) && first_f.valid()) {
+            _latest_frame = first_f;
+            ++_latest_frame_seq;
+            refreshDisplayViews();
+        }
         _stream_timer->start(25);
     }
 
@@ -1196,10 +1621,13 @@ bool Zero2CADMainWindow::openStaticRgbdDialog() {
     if (dlg.exec() != QDialog::Accepted) return false;
     if (dlg.rgbPath().isEmpty() || dlg.depthPath().isEmpty()) return false;
 
+    _session_epoch.fetch_add(1);
     _stream_timer->stop();
     if (_sensor) _sensor->close();
     _mujoco_ptr = nullptr;
     _latest_has_gt = false;
+    _bag_at_eof = false;
+    _auto_paused_by_train_tab = false;
 
     auto src = std::make_unique<StaticRgbdPairSource>(dlg.rgbPath().toStdString(), dlg.depthPath().toStdString());
     if (!src->open() || !src->grabFrame(_latest_frame)) {
@@ -1214,22 +1642,30 @@ bool Zero2CADMainWindow::openStaticRgbdDialog() {
                                   .arg(QFileInfo(dlg.rgbPath()).fileName())
                                   .arg(_latest_frame.width).arg(_latest_frame.height));
     _video_canvas->setSourceBadge("ẢNH TĨNH RGB-D", QColor(251, 191, 36));
+    setActiveSourceBadge("ẢNH TĨNH RGB-D", QColor(251, 191, 36));
+    _btn_stop_source->setEnabled(true);
     _btn_snapshot->setEnabled(true);
     _btn_play_pause->setEnabled(false);
 
     switchWorkspace(ModeRun6DoF);
-    runSynchronousInferenceOnCurrentFrame(true);
+    ++_latest_frame_seq;
+    refreshDisplayViews();
+    submitAsyncInference(_latest_frame, true, true);
     return true;
 }
 
 QString Zero2CADMainWindow::findMatchingCadMeshForActiveModel() const {
     const QDir root(resolveProjectRoot());
-    QString base;
-    if (_scene_mgr.hasCadModel()) {
-        base = QString::fromStdString(_scene_mgr.cadEstimator().modelName());
+    QString base = QString::fromStdString(_render_snap.cad_model_name);
+    if (base.isEmpty()) {
+        std::lock_guard<std::mutex> lk(_scene_mgr.mutex());
+        if (_scene_mgr.hasCadModel()) {
+            base = QString::fromStdString(_scene_mgr.cadEstimator().modelName());
+        }
     }
     if (!base.isEmpty()) {
         const QStringList cands = {
+            outputSubdir("cad2pose/cad_assets/" + base) + "/" + base + "_mesh.ply",
             root.absoluteFilePath("CAD_DATA/" + base + "/" + base + "_mesh.ply"),
             root.absoluteFilePath("CAD_DATA/" + base + "_mesh.ply"),
             root.absoluteFilePath("CAD_DATA/" + base + "/" + base + ".stl"),
@@ -1245,10 +1681,13 @@ QString Zero2CADMainWindow::findMatchingCadMeshForActiveModel() const {
 }
 
 bool Zero2CADMainWindow::startMuJoCoVirtualSim() {
+    _session_epoch.fetch_add(1);
     _stream_timer->stop();
     if (_sensor) _sensor->close();
     _sensor.reset();
     _mujoco_ptr = nullptr;
+    _bag_at_eof = false;
+    _auto_paused_by_train_tab = false;
 
     const QString cad_mesh = findMatchingCadMeshForActiveModel();
     if (cad_mesh.isEmpty() || !QFileInfo::exists(cad_mesh)) {
@@ -1282,16 +1721,17 @@ bool Zero2CADMainWindow::startMuJoCoVirtualSim() {
     _source_kind = SourceKind::MuJoCoSim;
     _paused = false;
 
-    _scene_mgr.resetTrackingState();
+    requestAsyncTrackerReset();
     _source_ctrl_stack->setCurrentIndex(2);
-    _video_canvas->setSourceBadge("CAMERA ẢO 3D MUJOCO (60 FPS)", QColor(167, 139, 250));
+    setActiveSourceBadge("CAMERA ẢO 3D MUJOCO (60 FPS)", QColor(167, 139, 250));
+    _btn_stop_source->setEnabled(true);
     _btn_play_pause->setEnabled(true);
     _btn_play_pause->setText("⏸");
     _btn_record->setEnabled(true);
     _btn_snapshot->setEnabled(true);
 
     switchWorkspace(ModeRun6DoF);
-    _stream_timer->start(16); // Smooth 60 FPS offscreen render!
+    _stream_timer->start(25); // Smooth 40 FPS offscreen render with zero GPU context starvation!
     appendLog("🎮 Đã bật Camera Ảo 3D MuJoCo cho: " + QFileInfo(cad_mesh).fileName());
     return true;
 }
@@ -1305,7 +1745,7 @@ void Zero2CADMainWindow::onMuJoCoOrbitSliderChanged() {
         _sl_mj_panx->value() / 100.0);
     _mujoco_ptr->setTargetRotationRpyDeg(0.0, 0.0, static_cast<double>(_sl_mj_yaw->value()));
     _mujoco_ptr->setOcclusionPercent(static_cast<double>(_sl_mj_occ->value()));
-    _scene_mgr.resetTrackingState();
+    // Keep TemporalPoseTracker warm (< 8 ms ICP) during continuous slider drag!
 }
 
 void Zero2CADMainWindow::onPlayPauseClicked() {
@@ -1321,23 +1761,37 @@ void Zero2CADMainWindow::onPlayPauseClicked() {
 
 void Zero2CADMainWindow::onRecordToggled() {
     if (_recorder.isRecording()) {
+        const QString recorded_dir = QString::fromStdString(_recorder.sessionDir());
         const int n = _recorder.stop();
-        _btn_record->setText("🔴 Quay");
+        updateLiveRecordingIndicator(true);
         populateSourcesCombo();
         populateOfflineRecordsCombo();
-        appendLog(QString("⏹ Đã lưu %1 frame vào %2").arg(n).arg(QString::fromStdString(_recorder.sessionDir())));
+        if (_combo_offline_records) {
+            for (int i = 0; i < _combo_offline_records->count(); ++i) {
+                if (_combo_offline_records->itemData(i).toString() == recorded_dir) {
+                    _combo_offline_records->setCurrentIndex(i);
+                    break;
+                }
+            }
+        }
+        appendLog(QString("⏹ Đã lưu %1 frame vào %2").arg(n).arg(recorded_dir));
+        if (n > 0 && _mode == ModeScan3D && _scan_tabs) {
+            _scan_tabs->setCurrentIndex(1); // Chuyển ngay sang Dựng Offline SfM
+            appendLog("➡ Đã nạp bản ghi vừa quay vào mục Dựng Offline SfM — chọn chế độ (In-Hand / GLOMAP / Turntable) rồi bấm '🚀 Dựng Mesh Độ Chính Xác Cao'.");
+        }
     } else if (_sensor && _sensor->isOpen()) {
-        const QString dir = resolveProjectRoot() + "/records/scan_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        const QString dir = outputSubdir("3d_reconstruction/recordings") + "/scan_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
         if (_recorder.start(dir.toStdString(), _sensor->intrinsics(), 33, 48)) {
-            _btn_record->setText("⏹ Dừng");
-            appendLog("🔴 Đang ghi RGB-D vào: " + dir);
+            _last_rec_badge_frames = -1;
+            updateLiveRecordingIndicator(true);
+            appendLog("🔴 Đang ghi RGB-D vào: " + dir + " (bấm '⏹ Dừng' khi quay đủ các mặt)");
         }
     }
 }
 
 void Zero2CADMainWindow::onSnapshotClicked() {
     if (!_latest_frame.valid() || _latest_frame.rgb.empty()) return;
-    const QString snap_dir = resolveProjectRoot() + "/records/snapshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+    const QString snap_dir = outputSubdir("3d_reconstruction/snapshots") + "/snapshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
     QDir().mkpath(snap_dir);
 
     cv::imwrite((snap_dir + "/color.png").toStdString(), _latest_frame.rgb);
@@ -1365,18 +1819,34 @@ void Zero2CADMainWindow::onBagRestartClicked() {
     if (!_sensor || _source_kind != SourceKind::BagOrDataset) return;
     _stream_timer->stop();
     _bag_auto_play = false;
+    _bag_at_eof = false;
     _btn_bag_auto->setText("▶ Tự Động");
     _btn_play_pause->setText("▶");
     if (_sensor->restart()) {
         _bag_frame_idx = 0;
         _bag_lat_sum = 0.0; _bag_lat_min = 9999.0; _bag_lat_max = 0.0; _bag_lat_cnt = 0;
-        _scene_mgr.resetTrackingState();
+        requestAsyncTrackerReset();
         onBagStepNextClicked();
     }
 }
 
 void Zero2CADMainWindow::onBagToggleAutoClicked() {
     if (!_sensor || _source_kind != SourceKind::BagOrDataset) return;
+    if (_bag_at_eof) {
+        _bag_at_eof = false;
+        if (_sensor->restart()) {
+            _bag_frame_idx = 0;
+            _bag_lat_sum = 0.0; _bag_lat_min = 9999.0; _bag_lat_max = 0.0; _bag_lat_cnt = 0;
+            requestAsyncTrackerReset();
+            onBagStepNextClicked();
+        }
+        _bag_auto_play = true;
+        _paused = false;
+        _btn_bag_auto->setText("⏸ Tạm Dừng");
+        _btn_play_pause->setText("⏸");
+        _stream_timer->start(40);
+        return;
+    }
     _bag_auto_play = !_bag_auto_play;
     _paused = !_bag_auto_play;
     _btn_bag_auto->setText(_bag_auto_play ? "⏸ Tạm Dừng" : "▶ Tự Động");
@@ -1391,11 +1861,22 @@ void Zero2CADMainWindow::onBagToggleAutoClicked() {
 
 void Zero2CADMainWindow::onBagStepNextClicked() {
     if (!_sensor || _source_kind != SourceKind::BagOrDataset) return;
+    if (_bag_at_eof) {
+        _bag_at_eof = false;
+        if (_sensor->restart()) {
+            _bag_frame_idx = 0;
+            _bag_lat_sum = 0.0; _bag_lat_min = 9999.0; _bag_lat_max = 0.0; _bag_lat_cnt = 0;
+            requestAsyncTrackerReset();
+        }
+    }
     RgbdFrame f;
     if (!_sensor->grabFrame(f) || !f.valid()) {
+        _bag_at_eof = true;
         _bag_auto_play = false;
+        _paused = true;
         _stream_timer->stop();
         _btn_bag_auto->setText("▶ Chạy Lại");
+        _btn_play_pause->setText("▶");
         appendLog(QString("🎉 Đã duyệt hết %1 frame (Trung bình: %2 ms/frame).")
                       .arg(_bag_frame_idx)
                       .arg(_bag_lat_cnt > 0 ? (_bag_lat_sum / _bag_lat_cnt) : 0.0, 0, 'f', 1));
@@ -1403,18 +1884,29 @@ void Zero2CADMainWindow::onBagStepNextClicked() {
     }
 
     _latest_frame = f;
+    ++_latest_frame_seq;
+    ++_tick_count;
     ++_bag_frame_idx;
-    if (_recorder.isRecording()) _recorder.enqueue(f);
+    if (_recorder.isRecording()) {
+        _recorder.enqueue(f);
+        updateLiveRecordingIndicator();
+    }
 
     const int tot = std::max(_bag_frame_idx, _sensor->estimatedTotalFrames());
     _slider_bag->setMaximum(tot);
     _slider_bag->setValue(_bag_frame_idx);
     _lbl_bag_progress->setText(QString("Frame: %1 / %2").arg(_bag_frame_idx).arg(tot));
 
-    runSynchronousInferenceOnCurrentFrame(false);
+    // Paint video frame immediately, then dispatch AI inference asynchronously to worker thread!
+    refreshDisplayViews();
+    {
+        std::lock_guard<std::mutex> lk(_infer_mtx);
+        _infer_job_is_bag_step = true;
+    }
+    submitAsyncInference(_latest_frame, false, true);
 }
 
-// ─── Async Latest-Frame Inference Worker + Synchronous Execution ────────────
+// ─── Async Latest-Frame Inference Worker (Zero UI Blocking!) ────────────────
 
 void Zero2CADMainWindow::startInferWorker() {
     if (_infer_thread.joinable()) return;
@@ -1422,31 +1914,184 @@ void Zero2CADMainWindow::startInferWorker() {
     _infer_has_job = false;
     _infer_thread = std::thread([this] {
         while (true) {
+            bool do_reset = false;
+            bool do_flags = false;
+            bool flags_multi = false, flags_temp = true;
+            bool do_load_onnx = false;
+            QString load_path;
+            bool has_frame_job = false;
             RgbdFrame job_f;
             cv::Rect job_roi;
             bool run_cad = true;
+            bool single_shot = false;
+            bool want_fg_mask = false;
+            bool want_live_mesh = false;
+            bool cov_color = true;
+            bool use_smart_scan = false;
+            bool is_bag_step = false;
+            uint64_t job_epoch = 0;
             {
                 std::unique_lock<std::mutex> lk(_infer_mtx);
-                _infer_cv.wait(lk, [this] { return _infer_stop || _infer_has_job; });
+                _infer_cv.wait(lk, [this] {
+                    return _infer_stop || _pending_reset_track || _has_pending_flags || _has_pending_onnx || _infer_has_job;
+                });
                 if (_infer_stop) break;
-                job_f = _infer_job_frame;
-                job_roi = _infer_job_roi;
-                run_cad = _infer_job_run_cad;
-                _infer_has_job = false;
+                if (_pending_reset_track) {
+                    do_reset = true;
+                    _pending_reset_track = false;
+                }
+                if (_has_pending_flags) {
+                    do_flags = true;
+                    flags_multi = _pending_multi_inst;
+                    flags_temp = _pending_temporal;
+                    _has_pending_flags = false;
+                }
+                if (_has_pending_onnx) {
+                    do_load_onnx = true;
+                    load_path = _pending_onnx_path;
+                    flags_multi = _pending_multi_inst;
+                    flags_temp = _pending_temporal;
+                    _has_pending_onnx = false;
+                }
+                if (_infer_has_job) {
+                    has_frame_job = true;
+                    job_f = _infer_job_frame;
+                    job_roi = _infer_job_roi;
+                    run_cad = _infer_job_run_cad;
+                    single_shot = _infer_job_single_shot;
+                    want_fg_mask = _infer_job_want_fg_mask;
+                    want_live_mesh = _infer_job_want_live_mesh;
+                    cov_color = _infer_job_cov_color;
+                    use_smart_scan = _infer_job_use_smart_scan;
+                    is_bag_step = _infer_job_is_bag_step;
+                    job_epoch = _infer_job_epoch;
+                    _infer_job_is_bag_step = false;
+                    _infer_has_job = false;
+                    _infer_busy.store(true);
+                }
             }
-            _infer_busy.store(true);
+
+            if (do_reset) {
+                _scene_mgr.resetTrackingState();
+                _smart_scanner.reset();
+                _worker_seen_mesh_rev.store(0);
+            }
+            if (do_flags) {
+                _scene_mgr.setMultiInstanceEnabled(flags_multi);
+                _scene_mgr.setTemporalTrackingEnabled(flags_temp);
+            }
+            if (do_load_onnx) {
+                const bool ok = _scene_mgr.loadCadModelOnnx(load_path.toStdString(), flags_multi, flags_temp);
+                uint64_t dummy_rev = _worker_seen_mesh_rev.load();
+                SceneRenderSnapshot snap = ok
+                    ? _scene_mgr.captureRenderSnapshot(false, false, true, dummy_rev, _worker_seen_cov_mode)
+                    : SceneRenderSnapshot{};
+                QMetaObject::invokeMethod(this, [this, ok, load_path, snap = std::move(snap)]() mutable {
+                    if (!ok) {
+                        appendLog("❌ Không nạp được model ONNX: " + QFileInfo(load_path).fileName());
+                        return;
+                    }
+                    _render_snap = std::move(snap);
+                    appendLog(QString("📦 Đã nạp nóng Model: %1 (Đường chéo %2 mm)")
+                                  .arg(QString::fromStdString(_render_snap.cad_model_name))
+                                  .arg(_render_snap.cad_bounding_diag_m * 1000.0, 0, 'f', 1));
+                    if (_source_kind == SourceKind::MuJoCoSim && _mujoco_ptr) {
+                        const QString cad_mesh = findMatchingCadMeshForActiveModel();
+                        if (!cad_mesh.isEmpty() && QFileInfo::exists(cad_mesh)) {
+                            _mujoco_ptr->loadTargetMesh(cad_mesh.toStdString());
+                        }
+                    } else if (_latest_frame.valid() && (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play))) {
+                        submitAsyncInference(_latest_frame, true, true);
+                    }
+                }, Qt::QueuedConnection);
+            }
+
+            if (!has_frame_job) continue;
+            if (job_epoch != _session_epoch.load()) {
+                _infer_busy.store(false);
+                continue;
+            }
+
             const auto t0 = std::chrono::steady_clock::now();
-            auto poses = _scene_mgr.processFrame(job_f, run_cad, job_roi, false);
+            std::vector<ObjectPose> poses;
+            SceneRenderSnapshot snap;
+            SmartFrameStatus smart_st;
+            bool used_smart = false;
+
+            if (use_smart_scan) {
+                used_smart = true;
+                smart_st = _smart_scanner.processFrame(job_f);
+                snap.combined_fg_mask = smart_st.fg_mask;
+                if (smart_st.object_detected) {
+                    ObjectPose p;
+                    p.valid = true;
+                    p.is_model_free = true;
+                    p.instance_id = 1;
+                    p.model_name = smart_st.has_table_plane ? "AUTO-TABLE" : "AUTO-HAND";
+                    p.R = smart_st.obb_R_cam;
+                    p.t = smart_st.centroid_cam;
+                    fillEulerDeg(p);
+                    p.confidence = smart_st.has_table_plane ? 0.96f : 0.90f;
+                    p.method = smart_st.has_table_plane ? "ZERO_CLICK_TABLE" : "ZERO_CLICK_HAND";
+                    poses.push_back(p);
+
+                    FreeEntitySnapshot fe;
+                    fe.instance_id = 1;
+                    fe.bbox_min = -smart_st.obb_half_extents;
+                    fe.bbox_max =  smart_st.obb_half_extents;
+                    fe.state = ModelFreeState::TRACKING;
+                    fe.fused_keyframes = smart_st.total_count;
+                    fe.coverage_ratio = std::min(1.0f, static_cast<float>(smart_st.total_count) / 24.0f);
+                    snap.free_entities.push_back(fe);
+                    snap.has_active_free = true;
+                    snap.active_free = fe;
+                }
+            } else {
+                poses = _scene_mgr.processFrame(job_f, run_cad, job_roi, single_shot);
+                uint64_t seen_rev = _worker_seen_mesh_rev.load();
+                snap = _scene_mgr.captureRenderSnapshot(
+                    want_fg_mask, want_live_mesh, cov_color, seen_rev, _worker_seen_cov_mode);
+                _worker_seen_mesh_rev.store(seen_rev);
+            }
             const double lat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-            QMetaObject::invokeMethod(this, [this, poses = std::move(poses), lat_ms]() mutable {
-                _latest_poses = std::move(poses);
-                _latest_latency_ms = lat_ms;
-                updateTelemetryReadouts(_latest_poses, lat_ms);
-                if (_mode == ModeRun6DoF && _pill_3d_fov->isChecked() && _latest_frame.valid()) {
-                    _viewport_3d->setPoseInspectionOverlay(
-                        _latest_poses, _latest_frame.intrinsics, _scene_mgr.cadEstimator().cadSurfacePts());
+            QMetaObject::invokeMethod(this, [this, poses = std::move(poses), snap = std::move(snap), smart_st, used_smart, lat_ms, is_bag_step, job_epoch]() mutable {
+                if (job_epoch != _session_epoch.load()) {
+                    _infer_busy.store(false);
+                    return;
                 }
+                _latest_poses = std::move(poses);
+                _render_snap = std::move(snap);
+                _latest_latency_ms = lat_ms;
+                if (used_smart) {
+                    _latest_smart_status = smart_st;
+                    if (smart_st.just_snapped || smart_st.manual_rejected) {
+                        appendLog(QString::fromStdString(smart_st.gate_reason));
+                    }
+                }
+
+                if (is_bag_step && _source_kind == SourceKind::BagOrDataset) {
+                    _bag_lat_sum += lat_ms;
+                    _bag_lat_cnt++;
+                    _bag_lat_min = std::min(_bag_lat_min, lat_ms);
+                    _bag_lat_max = std::max(_bag_lat_max, lat_ms);
+                    _lbl_bag_latency->setText(QString("Độ trễ: Min %1 | Avg %2 | Max %3 ms")
+                                                  .arg(_bag_lat_min, 0, 'f', 1)
+                                                  .arg(_bag_lat_sum / _bag_lat_cnt, 0, 'f', 1)
+                                                  .arg(_bag_lat_max, 0, 'f', 1));
+                }
+
+                if ((_mode == ModeScan3D || _mode == ModePoint2Pose) && _render_snap.has_new_live_mesh) {
+                    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+                    _viewport_3d->setCanonicalMesh(
+                        _render_snap.live_mesh, false, _render_snap.active_free.fused_keyframes <= 2);
+                } else if (_mode == ModeRun6DoF && _pill_3d_fov->isChecked() && _latest_frame.valid()) {
+                    _viewport_3d->setPoseInspectionOverlay(
+                        _latest_poses, _latest_frame.intrinsics, _render_snap.cad_surface_pts);
+                }
+
+                updateTelemetryReadouts(_latest_poses, lat_ms);
+                refreshDisplayViews();
                 _infer_busy.store(false);
             }, Qt::QueuedConnection);
         }
@@ -1458,17 +2103,45 @@ void Zero2CADMainWindow::stopInferWorker() {
         std::lock_guard<std::mutex> lk(_infer_mtx);
         _infer_stop = true;
         _infer_has_job = false;
+        _has_pending_onnx = false;
+        _has_pending_flags = false;
+        _pending_reset_track = false;
     }
     _infer_cv.notify_all();
     if (_infer_thread.joinable()) _infer_thread.join();
 }
 
-void Zero2CADMainWindow::submitAsyncInference(const RgbdFrame& frame) {
-    if (_infer_busy.load()) return; // Latest-frame drop: never queue stale backlog!
+void Zero2CADMainWindow::requestAsyncTrackerReset() {
+    _latest_smart_status = SmartFrameStatus();
+    _smart_use_roi_hint = false;
+    if (_btn_clear_roi && (_mode != ModeRun6DoF || !_video_canvas->hasActiveRoi())) {
+        _btn_clear_roi->hide();
+    }
+    if (_btn_smart_pass1) {
+        _btn_smart_pass1->setText("▶ Bắt Đầu Quét (L1)");
+        _btn_smart_pass1->setStyleSheet("QPushButton { background:#2563eb; border-color:#60a5fa; color:white; min-height:30px; font-weight:700; }");
+    }
+    {
+        std::lock_guard<std::mutex> lk(_infer_mtx);
+        _pending_reset_track = true;
+        _infer_has_job = false;
+    }
+    _infer_cv.notify_one();
+}
+
+void Zero2CADMainWindow::submitAsyncInference(const RgbdFrame& frame, bool single_shot, bool force_override) {
+    if (!frame.valid()) return;
+    if (!force_override && _infer_busy.load()) return; // Latest-frame drop during live stream: zero stale backlog!
+
     const bool run_cad = (_mode == ModeRun6DoF) || (_mode == ModePoint2Pose && _chk_p2p_hybrid->isChecked());
     const cv::Rect roi = (_mode == ModeRun6DoF)
                              ? _video_canvas->currentRoiImageSpace(frame.rgb.cols, frame.rgb.rows)
                              : cv::Rect();
+    const bool want_fg = (_mode == ModeScan3D || _mode == ModePoint2Pose);
+    const bool want_mesh = (_mode == ModePoint2Pose) && _viewport_stage->isVisible();
+    const bool cov_col = _chk_vp_heatmap ? _chk_vp_heatmap->isChecked() : true;
+    const bool use_smart_scan = (_mode == ModeScan3D) && (!_scan_tabs || _scan_tabs->currentIndex() == 0);
+    const uint64_t epoch = _session_epoch.load();
     {
         std::lock_guard<std::mutex> lk(_infer_mtx);
         _infer_job_frame = frame;
@@ -1476,51 +2149,32 @@ void Zero2CADMainWindow::submitAsyncInference(const RgbdFrame& frame) {
         _infer_job_frame.depth_z16 = frame.depth_z16.clone();
         _infer_job_roi = roi;
         _infer_job_run_cad = run_cad;
+        _infer_job_single_shot = single_shot;
+        _infer_job_want_fg_mask = want_fg;
+        _infer_job_want_live_mesh = want_mesh;
+        _infer_job_cov_color = cov_col;
+        _infer_job_use_smart_scan = use_smart_scan;
+        _infer_job_epoch = epoch;
         _infer_has_job = true;
     }
     _infer_cv.notify_one();
-}
-
-void Zero2CADMainWindow::runSynchronousInferenceOnCurrentFrame(bool single_shot) {
-    if (!_latest_frame.valid()) return;
-    const bool run_cad = (_mode == ModeRun6DoF) || (_mode == ModePoint2Pose && _chk_p2p_hybrid->isChecked());
-    const cv::Rect roi = (_mode == ModeRun6DoF)
-                             ? _video_canvas->currentRoiImageSpace(_latest_frame.rgb.cols, _latest_frame.rgb.rows)
-                             : cv::Rect();
-    const auto t0 = std::chrono::steady_clock::now();
-    _latest_poses = _scene_mgr.processFrame(_latest_frame, run_cad, roi, single_shot);
-    _latest_latency_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
-    if (_source_kind == SourceKind::BagOrDataset) {
-        _bag_lat_sum += _latest_latency_ms;
-        _bag_lat_cnt++;
-        _bag_lat_min = std::min(_bag_lat_min, _latest_latency_ms);
-        _bag_lat_max = std::max(_bag_lat_max, _latest_latency_ms);
-        _lbl_bag_latency->setText(QString("Độ trễ: Min %1 | Avg %2 | Max %3 ms")
-                                      .arg(_bag_lat_min, 0, 'f', 1)
-                                      .arg(_bag_lat_sum / _bag_lat_cnt, 0, 'f', 1)
-                                      .arg(_bag_lat_max, 0, 'f', 1));
-    }
-
-    if (_mode == ModeRun6DoF && _pill_3d_fov->isChecked()) {
-        _viewport_3d->setPoseInspectionOverlay(
-            _latest_poses, _latest_frame.intrinsics, _scene_mgr.cadEstimator().cadSurfacePts());
-    }
-    updateTelemetryReadouts(_latest_poses, _latest_latency_ms);
-    refreshDisplayViews();
 }
 
 void Zero2CADMainWindow::onStreamTick() {
     if (_paused || !_sensor || !_sensor->isOpen()) return;
 
     if (_source_kind == SourceKind::BagOrDataset) {
-        if (_bag_auto_play) onBagStepNextClicked();
+        // Advance .bag / Dataset frame ONLY when async worker finished previous frame -> 0 UI lag & 0 skipped frames!
+        if (_bag_auto_play && !_infer_busy.load()) {
+            onBagStepNextClicked();
+        }
         return;
     }
 
     RgbdFrame frame;
     if (!_sensor->grabFrame(frame) || !frame.valid()) return;
     _latest_frame = frame;
+    ++_latest_frame_seq;
     ++_tick_count;
 
     if (_sensor->hasGroundTruthPose()) {
@@ -1530,11 +2184,13 @@ void Zero2CADMainWindow::onStreamTick() {
         _latest_has_gt = false;
     }
 
-    if (_recorder.isRecording()) _recorder.enqueue(frame);
+    if (_recorder.isRecording()) {
+        _recorder.enqueue(frame);
+        updateLiveRecordingIndicator();
+    }
 
-    // Offload 6DoF inference to Latest-Frame Worker so 60 FPS video/MuJoCo never stutters
     if (_mode != ModeCadTrain) {
-        submitAsyncInference(frame);
+        submitAsyncInference(frame, false, false);
     }
     refreshDisplayViews();
 }
@@ -1546,10 +2202,11 @@ void Zero2CADMainWindow::refreshDisplayViews() {
 
     if (_video_stage->isVisible()) {
         _video_canvas->updateSceneView(
-            _latest_frame, _latest_poses, _scene_mgr, _paused,
+            _latest_frame, _latest_frame_seq, _latest_poses, _render_snap, _paused,
             _latest_has_gt, _latest_gt_R, _latest_gt_t, _latest_latency_ms);
 
-        if (_depth_label->isVisible()) {
+        if (_depth_label->isVisible() && _last_depth_vis_seq != _latest_frame_seq) {
+            _last_depth_vis_seq = _latest_frame_seq;
             cv::Mat d8, turbo, turbo_rgb;
             _latest_frame.depth_z16.convertTo(d8, CV_8U, 255.0 / 2200.0);
             cv::applyColorMap(d8, turbo, cv::COLORMAP_TURBO);
@@ -1561,27 +2218,90 @@ void Zero2CADMainWindow::refreshDisplayViews() {
         }
     }
 
-    // Update live growing TSDF mesh in Scan / Point2Pose modes
-    if ((_mode == ModeScan3D || _mode == ModePoint2Pose) && _viewport_stage->isVisible()) {
-        if (auto* ft = _scene_mgr.activeModelFreeTracker()) {
-            const int cov = static_cast<int>(std::round(ft->surfaceCoverageRatio() * 100.0f));
+    // Update live scan progress readouts (Smart Auto-Snap in Workspace ① or Point2Pose in Workspace ④)
+    if (_mode == ModeScan3D && (!_scan_tabs || _scan_tabs->currentIndex() == 0)) {
+        const auto& st = _latest_smart_status;
+        if (_bar_live_cov) {
+            _bar_live_cov->setRange(0, 100);
+            _bar_live_cov->setValue(std::clamp(st.readiness_pct, 0, 100));
+            _bar_live_cov->setFormat(
+                QString("Đủ điểm 3D: %1% • L1:%2 hướng | L2:%3 đáy (%4k pts)")
+                    .arg(st.readiness_pct)
+                    .arg(st.distinct_views_p1)
+                    .arg(st.distinct_views_p2)
+                    .arg(st.total_valid_3d_pts / 1000.0, 0, 'f', 0));
+            const QString chunk_col = (st.readiness_pct >= 70) ? "#10b981"
+                                    : (st.readiness_pct >= 50 ? "#0ea5e9" : "#f59e0b");
+            _bar_live_cov->setStyleSheet(
+                QString("QProgressBar { background:#0f172a; border:1px solid #334155; border-radius:4px; text-align:center; color:#f8fafc; font-weight:700; min-height:20px; }"
+                        "QProgressBar::chunk { background:%1; border-radius:3px; }").arg(chunk_col));
+        }
+        if (_lbl_live_frame_quality) {
+            const QString qtxt = st.frame_quality_text.empty()
+                ? "⚪ Khung hình: Chưa thấy vật thể ở vùng trung tâm"
+                : QString::fromStdString(st.frame_quality_text);
+            _lbl_live_frame_quality->setText(qtxt);
+            if (st.frame_quality_ok) {
+                _lbl_live_frame_quality->setStyleSheet(
+                    "background:#052e16; border:1px solid #16a34a; border-radius:4px; "
+                    "padding:4px 6px; color:#86efac; font-size:11px; font-weight:700;");
+            } else {
+                _lbl_live_frame_quality->setStyleSheet(
+                    "background:#0f172a; border:1px solid #334155; border-radius:4px; "
+                    "padding:4px 6px; color:#fbbf24; font-size:11px; font-weight:600;");
+            }
+        }
+        if (_lbl_live_scan_hint && (!_smart_build_proc || _smart_build_proc->state() == QProcess::NotRunning) && !_scan_has_mesh) {
+            if (!st.gate_reason.empty()) {
+                _lbl_live_scan_hint->setText(QString::fromStdString(st.gate_reason));
+            } else if (!st.object_detected) {
+                _lbl_live_scan_hint->setText("⚪ Đặt vật vào vùng giữa khung hình (0.22m – 0.85m) để tự tách vật.");
+            } else if (!st.capturing) {
+                const QString env_tag = !st.has_table_plane ? "Cầm tay" : (st.lifted_in_hand ? "Giơ trên tay" : "Trên bàn");
+                _lbl_live_scan_hint->setText(QString("🟢 Đã bắt vật (%1) — bấm [▶ Bắt Đầu Quét (L1)]!").arg(env_tag));
+            } else {
+                _lbl_live_scan_hint->setText(QString("🔄 Lượt %1 • Xoay thêm sang góc mới để tự chụp!").arg(st.active_pass));
+            }
+
+            if (st.just_snapped) {
+                _lbl_live_scan_hint->setStyleSheet("color:#4ade80; font-size:11px; font-weight:700;");
+            } else if (!st.object_detected || (st.has_table_plane && st.hand_detected && !st.lifted_in_hand) || !st.is_steady) {
+                _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:600;");
+            } else if (!st.capturing) {
+                _lbl_live_scan_hint->setStyleSheet("color:#34d399; font-size:11px; font-weight:600;");
+            } else {
+                _lbl_live_scan_hint->setStyleSheet("color:#38bdf8; font-size:11px; font-weight:600;");
+            }
+        }
+        if (_viewport_stage->isVisible() && !_scan_has_mesh && !_viewport_3d->hasMesh() && (_need_cloud_autocenter || (_tick_count % 2 == 0))) {
+            _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+            _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 3);
+            if (_need_cloud_autocenter) {
+                _viewport_3d->autoCenter();
+                _need_cloud_autocenter = false;
+            }
+        }
+    } else if ((_mode == ModeScan3D || _mode == ModePoint2Pose) && _viewport_stage->isVisible()) {
+        if (_render_snap.has_active_free) {
+            const auto& af = _render_snap.active_free;
+            const int cov = static_cast<int>(std::round(af.coverage_ratio * 100.0f));
+            _bar_live_cov->setRange(0, 100);
             _bar_live_cov->setValue(cov);
-            if (ft->state() == ModelFreeState::OCCLUDED_MEMORY) {
+            _bar_live_cov->setFormat("Độ phủ các mặt: %p%");
+            if (af.state == ModelFreeState::OCCLUDED_MEMORY) {
                 _lbl_live_scan_hint->setText("🟡 Vật đang bị che khuất — đưa vật lại vào khung hình để tự bắt tiếp!");
             } else if (cov >= 75) {
                 _lbl_live_scan_hint->setText("🟢 Đã phủ đủ góc nhìn! Có thể bấm [💎 Kết Tinh Thành Mesh CAD].");
             } else {
-                _lbl_live_scan_hint->setText(QString("🟢 Đang bám & đắp lưới (%1 góc chuẩn)...").arg(ft->fusedKeyframesCount()));
+                _lbl_live_scan_hint->setText(QString("🟢 Đang bám & đắp lưới (%1 góc chuẩn)...").arg(af.fused_keyframes));
             }
-            if (_tick_count % 5 == 0 || _paused) {
-                CanonicalMesh live = ft->extractLiveMesh(_chk_vp_heatmap->isChecked());
-                if (!live.empty()) {
-                    _viewport_3d->setCanonicalMesh(live, false, ft->fusedKeyframesCount() <= 2);
-                }
-            }
-        } else if (_mode == ModeScan3D && !_viewport_3d->hasMesh() && (_tick_count % 2 == 0)) {
+        } else if (!_viewport_3d->hasMesh() && (_need_cloud_autocenter || (_tick_count % 2 == 0))) {
             _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
             _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 3);
+            if (_need_cloud_autocenter) {
+                _viewport_3d->autoCenter();
+                _need_cloud_autocenter = false;
+            }
         }
     }
 }
@@ -1604,10 +2324,15 @@ void Zero2CADMainWindow::updateTelemetryReadouts(const std::vector<ObjectPose>& 
         }
     }
 
-    const int d_pts = _scene_mgr.cadEstimator().lastValidDepthPts();
+    const int d_pts = _render_snap.last_valid_depth_pts;
     if (poses.empty() || !poses.front().valid) {
-        _lbl_pose_summary->setStyleSheet("background:#3f1d2e; color:#fbcfe8; border-radius:5px; padding:6px 8px; font-weight:bold;");
-        _lbl_pose_summary->setText(QString("🔍 Đang quét tìm vật thể (%1 điểm Depth)").arg(d_pts));
+        if (_mode == ModeRun6DoF && _render_snap.cad_model_name.empty()) {
+            _lbl_pose_summary->setStyleSheet("background:#1e293b; color:#cbd5e1; border-radius:5px; padding:6px 8px; font-weight:bold;");
+            _lbl_pose_summary->setText("⚪ Chưa nạp Model .onnx — hãy click chọn 1 model ở mục 1 phía trên");
+        } else {
+            _lbl_pose_summary->setStyleSheet("background:#3f1d2e; color:#fbcfe8; border-radius:5px; padding:6px 8px; font-weight:bold;");
+            _lbl_pose_summary->setText(QString("🔍 Đang quét tìm vật thể (%1 điểm Depth)").arg(d_pts));
+        }
         return;
     }
 
@@ -1653,43 +2378,59 @@ void Zero2CADMainWindow::updateTelemetryReadouts(const std::vector<ObjectPose>& 
 
 void Zero2CADMainWindow::onCanvasPointClicked(int u, int v) {
     if (!_latest_frame.valid()) return;
-    if (_mode == ModeScan3D) _scene_mgr.clearModelFreeObjects();
-    const QString raw_name = (_mode == ModeScan3D) ? _edit_live_scan_name->text() : _edit_p2p_name->text();
+    if (_mode == ModeScan3D) {
+        const int r = 90;
+        const int x0 = std::max(0, u - r);
+        const int y0 = std::max(0, v - r);
+        const int rw = std::min(_latest_frame.rgb.cols - x0, 2 * r);
+        const int rh = std::min(_latest_frame.rgb.rows - y0, 2 * r);
+        _smart_scanner.setOptionalFocusRoi(cv::Rect(x0, y0, rw, rh));
+        _smart_use_roi_hint = true;
+        if (_btn_clear_roi) _btn_clear_roi->show();
+        submitAsyncInference(_latest_frame, false, true);
+        appendLog(QString("🎯 Đã ưu tiên vùng quanh (%1, %2) — bấm [✕ Xóa ROI] để tự động toàn khung.").arg(u).arg(v));
+        return;
+    }
+
+    const QString raw_name = _edit_p2p_name->text();
     const std::string label = raw_name.trimmed().isEmpty() ? "vat_la" : raw_name.trimmed().toStdString();
 
     const int id = _scene_mgr.spawnModelFreeFromClick(_latest_frame, cv::Point(u, v), label);
     if (id > 0) {
-        runSynchronousInferenceOnCurrentFrame(false);
-        if (auto* ft = _scene_mgr.activeModelFreeTracker()) {
-            CanonicalMesh m = ft->extractLiveMesh(_chk_vp_heatmap->isChecked());
-            if (!m.empty()) {
-                _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
-                _viewport_3d->setCanonicalMesh(m, true, true);
-            }
+        CanonicalMesh m = _scene_mgr.extractActiveModelFreeLiveMesh(_chk_vp_heatmap->isChecked());
+        if (!m.empty()) {
+            _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+            _viewport_3d->setCanonicalMesh(m, true, true);
         }
+        submitAsyncInference(_latest_frame, false, true);
         appendLog(QString("🎯 Đã bắt dính vật thể '%1' (#%2) tại (%3, %4).").arg(QString::fromStdString(label)).arg(id).arg(u).arg(v));
-    } else if (_mode == ModeScan3D) {
-        _lbl_live_scan_hint->setText("⚠ Điểm vừa bấm thiếu dữ liệu chiều sâu — hãy bấm vào phần thân rõ hơn!");
     }
 }
 
 void Zero2CADMainWindow::onCanvasBoxSelected(const QRect& img_rect) {
     if (!_latest_frame.valid()) return;
-    if (_mode == ModeScan3D) _scene_mgr.clearModelFreeObjects();
-    const QString raw_name = (_mode == ModeScan3D) ? _edit_live_scan_name->text() : _edit_p2p_name->text();
+    if (_mode == ModeScan3D) {
+        const cv::Rect box(img_rect.x(), img_rect.y(), img_rect.width(), img_rect.height());
+        _smart_scanner.setOptionalFocusRoi(box);
+        _smart_use_roi_hint = true;
+        if (_btn_clear_roi) _btn_clear_roi->show();
+        submitAsyncInference(_latest_frame, false, true);
+        appendLog("🎯 Đã ưu tiên vùng vừa khoanh — bấm [✕ Xóa ROI] để tự động toàn khung.");
+        return;
+    }
+
+    const QString raw_name = _edit_p2p_name->text();
     const std::string label = raw_name.trimmed().isEmpty() ? "vat_la" : raw_name.trimmed().toStdString();
 
     const cv::Rect box(img_rect.x(), img_rect.y(), img_rect.width(), img_rect.height());
     const int id = _scene_mgr.spawnModelFreeFromBox(_latest_frame, box, label);
     if (id > 0) {
-        runSynchronousInferenceOnCurrentFrame(false);
-        if (auto* ft = _scene_mgr.activeModelFreeTracker()) {
-            CanonicalMesh m = ft->extractLiveMesh(_chk_vp_heatmap->isChecked());
-            if (!m.empty()) {
-                _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
-                _viewport_3d->setCanonicalMesh(m, true, true);
-            }
+        CanonicalMesh m = _scene_mgr.extractActiveModelFreeLiveMesh(_chk_vp_heatmap->isChecked());
+        if (!m.empty()) {
+            _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+            _viewport_3d->setCanonicalMesh(m, true, true);
         }
+        submitAsyncInference(_latest_frame, false, true);
         appendLog(QString("🎯 Đã khoanh vùng vật thể '%1' (#%2).").arg(QString::fromStdString(label)).arg(id));
     }
 }
@@ -1697,37 +2438,341 @@ void Zero2CADMainWindow::onCanvasBoxSelected(const QRect& img_rect) {
 void Zero2CADMainWindow::onCanvasRoiChanged(bool active) {
     _btn_clear_roi->setVisible(active);
     _scene_mgr.resetTrackingState();
-    if (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play)) {
-        runSynchronousInferenceOnCurrentFrame(true);
+    if (_latest_frame.valid() && (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play))) {
+        submitAsyncInference(_latest_frame, true, true);
     }
 }
 
-// ─── Workspace ① Actions: Live Scan, Offline SfM & 6-Step Postprocess ───────
+// ─── Workspace ① Actions: Smart Keyframe Scan, Offline SfM & CAD Crystallization ──
 
-void Zero2CADMainWindow::onFinishLiveScanClicked() {
-    auto* ft = _scene_mgr.activeModelFreeTracker();
-    if (!ft) {
-        QMessageBox::information(this, "Chưa chọn vật", "Hãy Click hoặc Kéo khung quanh vật trên màn hình Video trước!");
+void Zero2CADMainWindow::runAsynccrystallizeOnMesh(const QString& input_ply, bool switch_to_train_after) {
+    const QString script = resolveProjectRoot() + "/python/cad_postprocess/crystallize_cad.py";
+    if (!QFileInfo::exists(script)) {
+        if (switch_to_train_after) switchWorkspace(ModeCadTrain);
         return;
     }
-    CanonicalMesh cad = ft->crystallizeToCanonicalMesh();
-    if (cad.empty()) {
-        QMessageBox::warning(this, "Chưa đủ góc nhìn", "Hãy xoay vật thêm vài góc nhìn trước khi kết tinh!");
+    auto* proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, input_ply, switch_to_train_after](int code, QProcess::ExitStatus) {
+                if (code == 0 && QFileInfo::exists(input_ply)) {
+                    _viewport_3d->loadMeshFile(input_ply);
+                    appendLog("💎 Đã kết tinh chuẩn CAD (Mặt Phẳng/Trụ + 8k Δ Hierarchy): " + input_ply);
+                }
+                if (switch_to_train_after) switchWorkspace(ModeCadTrain);
+                proc->deleteLater();
+            });
+    proc->start(resolvePythonBin(), {script, input_ply, "-o", input_ply, "--target-tris", "8000"});
+}
+
+void Zero2CADMainWindow::onSmartStartOrPauseClicked() {
+    if (_edit_live_scan_name) _edit_live_scan_name->clearFocus();
+    setFocus();
+    if (!_sensor || !_sensor->isOpen() || !_latest_frame.valid()) {
+        QMessageBox::information(this, "Chưa có Camera", "Hãy mở Camera RealSense (hoặc file .bag / Dataset) ở thanh nguồn trên cùng trước!");
         return;
     }
-    const QString name = _edit_live_scan_name->text().trimmed().isEmpty() ? "vat_quet_moi" : _edit_live_scan_name->text().trimmed();
-    const QString dir = resolveProjectRoot() + "/CAD_DATA/" + name;
-    QDir().mkpath(dir);
-    const QString ply = dir + "/" + name + "_mesh.ply";
-    cad.saveBinaryPly(ply.toStdString());
+    if (_smart_scanner.isCapturing()) {
+        _smart_scanner.pauseCapture();
+        if (_btn_smart_pass1) {
+            _btn_smart_pass1->setText(QString("▶ Tiếp Tục Quét (L%1)").arg(_smart_scanner.activePass()));
+            _btn_smart_pass1->setStyleSheet("QPushButton { background:#2563eb; border-color:#60a5fa; color:white; min-height:30px; font-weight:700; }");
+        }
+        appendLog(QString("⏸ Đã tạm dừng Smart Scanner (%1 góc đã lưu).").arg(_smart_scanner.totalSnapped()));
+        return;
+    }
 
-    _current_mesh_path = ply;
-    _scan_has_mesh = true;
-    _edit_train_name->setText(name);
-    populateCadFilesList();
-    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
-    _viewport_3d->setCanonicalMesh(cad, true, true);
-    appendLog("💎 Đã kết tinh lưới 3D vào: " + ply);
+    const QString clean_name = sanitizeScanName(_edit_live_scan_name->text());
+    if (_scan_has_mesh) {
+        _smart_scanner.reset();
+        _scan_has_mesh = false;
+        _btn_smart_pass1->setText("▶ Bắt Đầu Quét (L1)");
+        appendLog(QString("🆕 Mở phiên quét mới cho '%1' (không gộp đè phiên cũ).").arg(clean_name));
+    }
+
+    QString session_dir = QString::fromStdString(_smart_scanner.sessionDir());
+    if (session_dir.isEmpty()) {
+        const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        session_dir = outputSubdir("3d_reconstruction/live_scans/" + clean_name + "/session_" + ts);
+        _smart_session_name = clean_name;
+    }
+    _scan_has_mesh = false;
+    _viewport_3d->clearMesh();
+    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+    if (_lbl_saved_mesh_path) {
+        _lbl_saved_mesh_path->setText("📁 Sẽ lưu vào: output/3d_reconstruction/live_scans/" + clean_name + "/");
+        _lbl_saved_mesh_path->setToolTip(session_dir);
+    }
+
+    const int pass = _smart_scanner.activePass();
+    _smart_scanner.startCapture(pass, session_dir.toStdString(), _latest_frame.intrinsics);
+    if (_btn_smart_pass1) {
+        _btn_smart_pass1->setText(QString("⏸ Tạm Dừng (Đang Quét L%1)").arg(pass));
+        _btn_smart_pass1->setStyleSheet("QPushButton { background:#d97706; border-color:#f59e0b; color:white; min-height:30px; font-weight:700; }");
+    }
+    appendLog(QString("✨ Bắt đầu Auto-Snap Lượt %1 vào %2").arg(pass).arg(session_dir));
+}
+
+void Zero2CADMainWindow::onSmartManualSnapClicked() {
+    if (_edit_live_scan_name) _edit_live_scan_name->clearFocus();
+    setFocus();
+    if (!_sensor || !_sensor->isOpen() || !_latest_frame.valid()) {
+        QMessageBox::information(this, "Chưa có Camera", "Hãy mở Camera RealSense / nguồn RGB-D trước!");
+        return;
+    }
+    const QString clean_name = sanitizeScanName(_edit_live_scan_name->text());
+    if (_scan_has_mesh) {
+        _smart_scanner.reset();
+        _scan_has_mesh = false;
+    }
+    if (_smart_scanner.sessionDir().empty()) {
+        const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        const QString session_dir = outputSubdir("3d_reconstruction/live_scans/" + clean_name + "/session_" + ts);
+        _smart_session_name = clean_name;
+        _smart_scanner.startCapture(_smart_scanner.activePass(), session_dir.toStdString(), _latest_frame.intrinsics);
+        _smart_scanner.pauseCapture();
+    }
+    _smart_scanner.requestManualSnap();
+    submitAsyncInference(_latest_frame, false, true);
+}
+
+void Zero2CADMainWindow::onSmartSnapModeChanged(int) {
+    if (_edit_live_scan_name) _edit_live_scan_name->clearFocus();
+    setFocus();
+    const bool manual_mode = (_combo_snap_mode && _combo_snap_mode->currentData().toString() == "manual");
+    if (manual_mode) {
+        _smart_scanner.pauseCapture();
+        if (_btn_smart_pass1) {
+            _btn_smart_pass1->setVisible(false);
+        }
+        if (_btn_smart_snap) {
+            _btn_smart_snap->setStyleSheet("QPushButton { background:#0284c7; border-color:#38bdf8; color:white; min-height:30px; font-weight:700; }");
+        }
+        appendLog("📸 Đã chuyển sang chế độ CHỤP THỦ CÔNG — bấm [Chụp Góc] hoặc phím [C] khi khung hình báo xanh.");
+    } else {
+        if (_btn_smart_pass1) {
+            _btn_smart_pass1->setVisible(true);
+            _btn_smart_pass1->setText(QString("▶ Bắt Đầu Quét (L%1)").arg(_smart_scanner.activePass()));
+            _btn_smart_pass1->setStyleSheet("QPushButton { background:#2563eb; border-color:#60a5fa; color:white; min-height:30px; font-weight:700; }");
+        }
+        if (_btn_smart_snap) {
+            _btn_smart_snap->setStyleSheet("QPushButton { min-height:30px; }");
+        }
+        appendLog("🤖 Đã chuyển sang chế độ TỰ ĐỘNG CHỤP (giữ yên tay & đủ điểm 3D).");
+    }
+    if (_latest_frame.valid()) {
+        submitAsyncInference(_latest_frame, false, true);
+    }
+}
+
+void Zero2CADMainWindow::onSmartUndoLastSnapClicked() {
+    if (_smart_scanner.undoLastSnap()) {
+        _latest_smart_status.total_count = _smart_scanner.totalSnapped();
+        _latest_smart_status.pass1_count = _smart_scanner.passCount(1);
+        _latest_smart_status.pass2_count = _smart_scanner.passCount(2);
+        appendLog(QString("↩ Đã xóa góc chụp cuối cùng (còn %1 góc: L1=%2 | L2=%3).")
+                      .arg(_smart_scanner.totalSnapped())
+                      .arg(_smart_scanner.passCount(1))
+                      .arg(_smart_scanner.passCount(2)));
+        if (_latest_frame.valid()) {
+            submitAsyncInference(_latest_frame, false, true);
+        } else {
+            refreshDisplayViews();
+        }
+    } else {
+        appendLog("⚪ Chưa có góc nào để hoàn tác.");
+    }
+}
+
+void Zero2CADMainWindow::onSmartSwitchPass2Clicked() {
+    if (_edit_live_scan_name) _edit_live_scan_name->clearFocus();
+    setFocus();
+    if (!_sensor || !_sensor->isOpen() || !_latest_frame.valid()) {
+        QMessageBox::information(this, "Chưa có Camera", "Hãy mở Camera RealSense trước!");
+        return;
+    }
+    QString session_dir = QString::fromStdString(_smart_scanner.sessionDir());
+    if (session_dir.isEmpty()) {
+        const QString clean_name = sanitizeScanName(_edit_live_scan_name->text());
+        const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        session_dir = outputSubdir("3d_reconstruction/live_scans/" + clean_name + "/session_" + ts);
+        _smart_session_name = clean_name;
+    }
+    const bool manual_mode = (_combo_snap_mode && _combo_snap_mode->currentData().toString() == "manual");
+    _smart_scanner.switchPass(2);
+    _smart_scanner.startCapture(2, session_dir.toStdString(), _latest_frame.intrinsics);
+    if (manual_mode) {
+        _smart_scanner.pauseCapture();
+        appendLog("🔄 Đã chuyển sang LƯỢT 2 (Lật đáy — Thủ công): Lật ngửa vật rồi bấm [📸 Chụp Góc / phím C] thêm 2–6 góc đáy!");
+    } else {
+        if (_btn_smart_pass1) {
+            _btn_smart_pass1->setText("⏸ Tạm Dừng (Đang Quét L2)");
+            _btn_smart_pass1->setStyleSheet("QPushButton { background:#d97706; border-color:#f59e0b; color:white; min-height:30px; font-weight:700; }");
+        }
+        appendLog("🔄 Đã chuyển sang LƯỢT 2 (Lật đáy): Lật ngửa vật (trên bàn hoặc cầm tay soi mặt đáy), máy tự chụp thêm góc sạch!");
+    }
+}
+
+void Zero2CADMainWindow::onSmartBuildMeshClicked() {
+    if (_smart_build_proc && _smart_build_proc->state() != QProcess::NotRunning) {
+        _smart_build_proc->kill();
+        if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 6 Mặt (~4s)");
+        if (_bar_smart_build) _bar_smart_build->hide();
+        appendLog("⏹ Đã hủy tiến trình ghép Mesh 6 mặt.");
+        return;
+    }
+
+    _smart_scanner.pauseCapture();
+    if (_btn_smart_pass1) {
+        _btn_smart_pass1->setText(QString("▶ Tiếp Tục Quét (L%1)").arg(_smart_scanner.activePass()));
+        _btn_smart_pass1->setStyleSheet("QPushButton { background:#2563eb; border-color:#60a5fa; color:white; min-height:30px; font-weight:700; }");
+    }
+
+    const QString session_dir = QString::fromStdString(_smart_scanner.sessionDir());
+    if (session_dir.isEmpty() || _smart_scanner.totalSnapped() < 2) {
+        QMessageBox::information(this, "Chưa đủ góc chụp", "Hãy bấm [▶ Bắt Đầu Quét (L1)] (hoặc [📸 Chụp Góc]) để thu ít nhất 2–4 góc trước khi đúc Mesh!");
+        return;
+    }
+    if (_latest_smart_status.total_count >= 2 && !_latest_smart_status.ready_to_build && _latest_smart_status.readiness_pct < 55) {
+        const auto ans = QMessageBox::question(
+            this,
+            "Chưa đủ độ phủ điểm 3D",
+            QString("Độ đủ điểm 3D hiện mới đạt %1% (L1: %2 hướng khác nhau, L2: %3 góc đáy, tổng %4k điểm 3D).\n"
+                    "Dựng ngay có thể bị thiếu mặt sau hoặc mặt đáy.\n\nBạn có muốn vẫn đúc thử ngay không?")
+                .arg(_latest_smart_status.readiness_pct)
+                .arg(_latest_smart_status.distinct_views_p1)
+                .arg(_latest_smart_status.distinct_views_p2)
+                .arg(_latest_smart_status.total_valid_3d_pts / 1000.0, 0, 'f', 1),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (ans != QMessageBox::Yes) {
+            return;
+        }
+    }
+
+    const QString script = resolveProjectRoot() + "/python/reconstruction/smart_multiview_builder.py";
+    const QString name = sanitizeScanName(_edit_live_scan_name->text());
+    QString ts = QFileInfo(session_dir).fileName();
+    if (ts.startsWith("session_")) ts = ts.mid(8);
+    if (ts.isEmpty()) ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+
+    const QString out_dir = outputSubdir("3d_reconstruction/live_scans/" + name);
+    const QString out_ply = out_dir + "/" + name + "_" + ts + "_mesh.ply";
+    const QString report_json = out_dir + "/smart_scan_report_" + ts + ".json";
+
+    _smart_build_proc = new QProcess(this);
+    _smart_build_proc->setWorkingDirectory(resolveProjectRoot());
+    _smart_build_proc->setProcessChannelMode(QProcess::MergedChannels);
+    if (_btn_smart_build) _btn_smart_build->setText("⏹ Dừng Ghép Mesh");
+    if (_bar_smart_build) {
+        _bar_smart_build->setRange(0, 0);
+        _bar_smart_build->show();
+    }
+    if (_lbl_live_scan_hint) _lbl_live_scan_hint->setText("⚙ Đang chạy SAM2 + LightGlue + Pose Graph + TSDF (< 2 GB VRAM)...");
+
+    connect(_smart_build_proc, &QProcess::readyReadStandardOutput, this, [this] {
+        const QString out = QString::fromUtf8(_smart_build_proc->readAllStandardOutput());
+        for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[Smart3D] " + line.trimmed());
+    });
+    connect(_smart_build_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, out_ply, session_dir, name](int code, QProcess::ExitStatus) {
+                if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 6 Mặt (~4s)");
+                if (_bar_smart_build) _bar_smart_build->hide();
+                if (code == 0 && QFileInfo::exists(out_ply)) {
+                    const QString session_ply = session_dir + "/mesh.ply";
+                    if (QFileInfo::exists(session_ply)) QFile::remove(session_ply);
+                    QFile::copy(out_ply, session_ply);
+
+                    _current_mesh_path = out_ply;
+                    _scan_has_mesh = true;
+                    _edit_train_name->setText(name);
+                    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+                    _viewport_3d->loadMeshFile(out_ply);
+                    populateOfflineMeshesList(out_ply);
+                    populateCadFilesList(out_ply);
+                    if (_lbl_saved_mesh_path) {
+                        const QString rel = QDir(resolveProjectRoot()).relativeFilePath(out_ply);
+                        _lbl_saved_mesh_path->setText("💾 Đã lưu: " + (rel.startsWith("..") ? out_ply : rel));
+                        _lbl_saved_mesh_path->setToolTip(out_ply);
+                    }
+                    if (_lbl_live_scan_hint) {
+                        _lbl_live_scan_hint->setStyleSheet("color:#4ade80; font-size:11px; font-weight:700;");
+                        _lbl_live_scan_hint->setText("🎉 Hoàn tất Mesh 6 mặt chuẩn tâm OBB! Sẵn sàng chuẩn hóa CAD hoặc Train AI.");
+                    }
+                    appendLog("🎉 Đúc Mesh 6 mặt thành công: " + out_ply);
+                } else {
+                    if (_lbl_live_scan_hint) {
+                        _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:600;");
+                        _lbl_live_scan_hint->setText("⚠ Ghép Mesh chưa thành công — hãy mở Nhật ký xem chi tiết hoặc chụp thêm góc chồng lấn.");
+                    }
+                    appendLog("⚠ smart_multiview_builder kết thúc với mã " + QString::number(code));
+                }
+                _smart_build_proc->deleteLater();
+                _smart_build_proc = nullptr;
+            });
+
+    appendLog(QString("💎 Bắt đầu ghép %1 góc (L1=%2, L2=%3) -> %4")
+                  .arg(_smart_scanner.totalSnapped())
+                  .arg(_smart_scanner.passCount(1))
+                  .arg(_smart_scanner.passCount(2))
+                  .arg(out_ply));
+    _smart_build_proc->start(
+        resolvePythonBin(),
+        {script, session_dir, "--output", out_ply, "--voxel", "0.0018", "--max-keyframes", "30", "--report", report_json});
+}
+
+void Zero2CADMainWindow::onSmartResetClicked() {
+    if (_smart_build_proc && _smart_build_proc->state() != QProcess::NotRunning) {
+        _smart_build_proc->kill();
+    }
+    _smart_scanner.reset();
+    _smart_session_name.clear();
+    _latest_smart_status = SmartFrameStatus();
+    _smart_use_roi_hint = false;
+    if (_btn_clear_roi) _btn_clear_roi->hide();
+
+    _scene_mgr.clearModelFreeObjects();
+    _worker_seen_mesh_rev.store(0);
+    _render_snap.has_active_free = false;
+    _render_snap.free_entities.clear();
+    _render_snap.combined_fg_mask.release();
+    _latest_poses.clear();
+    _scan_has_mesh = false;
+    _viewport_3d->clearMesh();
+    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+    if (_latest_frame.valid()) {
+        _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 2);
+        _viewport_3d->autoCenter();
+    }
+    if (_btn_smart_pass1) {
+        const bool manual_mode = (_combo_snap_mode && _combo_snap_mode->currentData().toString() == "manual");
+        _btn_smart_pass1->setVisible(!manual_mode);
+        _btn_smart_pass1->setText("▶ Bắt Đầu Quét (L1)");
+        _btn_smart_pass1->setStyleSheet("QPushButton { background:#2563eb; border-color:#60a5fa; color:white; min-height:30px; font-weight:700; }");
+    }
+    if (_bar_live_cov) {
+        _bar_live_cov->setRange(0, 100);
+        _bar_live_cov->setValue(0);
+        _bar_live_cov->setFormat("Đủ điểm 3D: 0% • L1:0 hướng | L2:0 đáy");
+        _bar_live_cov->setStyleSheet(
+            "QProgressBar { background:#0f172a; border:1px solid #334155; border-radius:4px; text-align:center; color:#f8fafc; font-weight:700; min-height:20px; }"
+            "QProgressBar::chunk { background:#f59e0b; border-radius:3px; }");
+    }
+    if (_lbl_live_frame_quality) {
+        _lbl_live_frame_quality->setText("⚪ Khung hình: Chưa thấy vật thể ở vùng trung tâm");
+        _lbl_live_frame_quality->setStyleSheet(
+            "background:#0f172a; border:1px solid #334155; border-radius:4px; "
+            "padding:4px 6px; color:#cbd5e1; font-size:11px; font-weight:600;");
+    }
+    if (_lbl_live_scan_hint) {
+        _lbl_live_scan_hint->setText("⚪ Đặt vật trước camera — khung xanh tự bắt vật ở giữa.");
+    }
+    if (_lbl_saved_mesh_path) {
+        _lbl_saved_mesh_path->setText("📁 Nơi lưu mặc định: output/3d_reconstruction/live_scans/<tên>/");
+        _lbl_saved_mesh_path->setToolTip("");
+    }
+    refreshDisplayViews();
+    appendLog("↺ Đã đặt lại phiên Quét Tự Động.");
 }
 
 void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
@@ -1741,23 +2786,50 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
 
     const QString rec_dir = _combo_offline_records->currentData().toString();
     if (rec_dir.isEmpty() || !QDir(rec_dir).exists()) {
-        QMessageBox::information(this, "Chưa có bản ghi", "Hãy quay một Dataset (🔴 Quay) hoặc chọn thư mục records/ trước!");
+        QMessageBox::information(this, "Chưa có bản ghi", "Hãy quay một Dataset (🔴 Quay) hoặc chọn thư mục trong output/3d_reconstruction/recordings/ trước!");
         return;
     }
 
-    const QString script = resolveProjectRoot() + "/python/reconstruction/slam_object_builder.py";
     const QString mode = _combo_offline_mode->currentData().toString();
-    QStringList args = {script, rec_dir};
-    const QString prompt = _edit_offline_prompt->text().trimmed();
-    if (!prompt.isEmpty()) args << "--prompt" << prompt;
-    if (mode == "turntable") {
-        args << "--manual-turntable";
+    const QString rec_name = QFileInfo(rec_dir).fileName();
+    const QString sfm_out_dir = outputSubdir("3d_reconstruction/offline_sfm/" + rec_name);
+    const QString ts = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+    const QString out_ply = sfm_out_dir + (mode == "smart_multiview" ? "/smart_mesh_" : "/mesh_") + ts + ".ply";
+    const QString report_path = sfm_out_dir + (mode == "smart_multiview" ? "/smart_report.json" : "/tracking_report.json");
+
+    QStringList args;
+    if (mode == "smart_multiview") {
+        const QString script = resolveProjectRoot() + "/python/reconstruction/smart_multiview_builder.py";
+        args = QStringList{script, rec_dir, "--output", out_ply, "--voxel", "0.0018", "--max-keyframes", "24", "--report", report_path};
     } else {
-        args << "--pose-backend" << "sfm";
+        const QString script = resolveProjectRoot() + "/python/reconstruction/slam_object_builder.py";
+        const bool is_turntable = (mode == "turntable");
+        args = QStringList{
+            script, rec_dir,
+            "--output", out_ply,
+            "--voxel", "0.002",
+            "--depth-filter", "strict",
+            "--max-views", is_turntable ? "48" : "260",
+            "--smooth-iters", is_turntable ? "6" : "20",
+            "--max-input-frames", "1000",
+            "--tracking-report", report_path
+        };
+        const QString prompt = _edit_offline_prompt->text().trimmed();
+        if (!prompt.isEmpty()) args << "--prompt" << prompt;
+        if (is_turntable) {
+            args << "--manual-turntable"
+                 << "--turntable-yaw-mode" << "tracked"
+                 << "--turntable-max-tracking-frames" << "120";
+        } else if (mode == "in_hand") {
+            args << "--in-hand" << "--pose-backend" << "sfm";
+        } else {
+            args << "--pose-backend" << "sfm";
+        }
+        args << "--depth-refiner" << (_chk_offline_promptda->isChecked() ? "promptda" : "none");
     }
-    args << "--depth-refiner" << (_chk_offline_promptda->isChecked() ? "promptda" : "none");
 
     _offline_recon_proc = new QProcess(this);
+    _offline_recon_proc->setWorkingDirectory(resolveProjectRoot());
     _offline_recon_proc->setProcessChannelMode(QProcess::MergedChannels);
     _btn_offline_run->setText("⏹ Dừng Tiến Trình Dựng Mesh");
     _bar_offline_prog->setRange(0, 0);
@@ -1768,17 +2840,21 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
         for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[SfM] " + line.trimmed());
     });
     connect(_offline_recon_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, rec_dir](int code, QProcess::ExitStatus) {
+            [this, out_ply](int code, QProcess::ExitStatus) {
                 _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
                 _bar_offline_prog->hide();
-                const QString out_ply = rec_dir + "/reconstruction/mesh.ply";
                 if (code == 0 && QFileInfo::exists(out_ply)) {
                     _current_mesh_path = out_ply;
                     _scan_has_mesh = true;
+                    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
                     _viewport_3d->loadMeshFile(out_ply);
+                    populateOfflineMeshesList();
+                    populateCadFilesList();
                     appendLog("🎉 Dựng Mesh Offline hoàn tất: " + out_ply);
                 } else if (code != 0) {
                     appendLog("⚠ Dựng Mesh Offline kết thúc với mã " + QString::number(code) + " (mở Nhật ký để xem chi tiết).");
+                } else {
+                    appendLog("⚠ Không tìm thấy file đầu ra: " + out_ply);
                 }
                 _offline_recon_proc->deleteLater();
                 _offline_recon_proc = nullptr;
@@ -1788,17 +2864,89 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
     _offline_recon_proc->start(resolvePythonBin(), args);
 }
 
+void Zero2CADMainWindow::onOfflineMeshListClicked(QListWidgetItem* item) {
+    if (!item) return;
+    const QString path = item->data(Qt::UserRole).toString();
+    if (!QFileInfo::exists(path)) {
+        appendLog("⚠ Không tìm thấy file Mesh: " + path);
+        return;
+    }
+    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+    if (_viewport_3d->loadMeshFile(path)) {
+        _current_mesh_path = path;
+        _scan_has_mesh = true;
+        QString base = QFileInfo(path).completeBaseName();
+        base.remove("_mesh");
+        base.remove("_cad");
+        if (_edit_live_scan_name) _edit_live_scan_name->setText(base);
+        if (_edit_train_name) _edit_train_name->setText(base);
+        appendLog("🧱 Đã mở Mesh 3D: " + path);
+    } else {
+        appendLog("⚠ Không thể nạp Mesh 3D: " + path);
+    }
+}
+
+void Zero2CADMainWindow::onOpenScanMeshClicked() {
+    const QString start_dir = outputSubdir("3d_reconstruction");
+    const QString path = QFileDialog::getOpenFileName(
+        this, "Mở Mesh 3D đã xuất (.ply / .obj / .stl)", start_dir,
+        "3D Mesh (*.ply *.PLY *.obj *.OBJ *.stl *.STL)");
+    if (path.isEmpty()) return;
+
+    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+    if (_viewport_3d->loadMeshFile(path)) {
+        _current_mesh_path = path;
+        _scan_has_mesh = true;
+        QString base = QFileInfo(path).completeBaseName();
+        base.remove("_mesh");
+        base.remove("_cad");
+        if (_edit_live_scan_name) _edit_live_scan_name->setText(base);
+        if (_edit_train_name) _edit_train_name->setText(base);
+        appendLog("🧱 Đã mở Mesh 3D: " + path);
+    }
+}
+
+void Zero2CADMainWindow::onClearViewportMeshClicked() {
+    if (_viewport_3d) {
+        _viewport_3d->clearMesh();
+        _viewport_3d->clearPoseInspectionOverlay();
+        _viewport_3d->setEraserMode(false);
+    }
+    if (_btn_vp_eraser) {
+        QSignalBlocker b(_btn_vp_eraser);
+        _btn_vp_eraser->setChecked(false);
+    }
+    if (_btn_region_colors) {
+        QSignalBlocker b(_btn_region_colors);
+        _btn_region_colors->setChecked(false);
+    }
+    _current_mesh_path.clear();
+    _scan_has_mesh = false;
+    if (_list_offline_meshes) _list_offline_meshes->clearSelection();
+    if (_list_cad) _list_cad->clearSelection();
+
+    if ((_mode == ModeScan3D || _mode == ModePoint2Pose) && !_scene_mgr.hasActiveModelFreeObject() && _viewport_3d) {
+        _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::LivePointCloud);
+        if (_latest_frame.valid()) {
+            _viewport_3d->updatePointCloudFromRgbd(_latest_frame, 2);
+            _viewport_3d->autoCenter();
+        }
+    }
+    appendLog("🗑 Đã xóa lưới khỏi khung nhìn 3D.");
+}
+
 void Zero2CADMainWindow::onRunCadPostprocessClicked() {
     if (!_viewport_3d->hasMesh()) {
         QMessageBox::information(this, "Chưa có Mesh", "Hãy mở hoặc quét một Mesh 3D trước!");
         return;
     }
+    const QString pp_dir = outputSubdir("3d_reconstruction/cad_postprocess");
     if (_current_mesh_path.isEmpty()) {
-        _current_mesh_path = resolveProjectRoot() + "/CAD_DATA/temp_scan_mesh.ply";
+        _current_mesh_path = pp_dir + "/temp_scan_mesh.ply";
     }
     _viewport_3d->savePlyFile(_current_mesh_path);
     const QFileInfo fi(_current_mesh_path);
-    const QString out_ply = fi.absolutePath() + "/" + fi.completeBaseName() + "_cad.ply";
+    const QString out_ply = pp_dir + "/" + fi.completeBaseName() + "_cad.ply";
     const QString script = resolveProjectRoot() + "/python/cad_postprocess/mesh_postprocess.py";
 
     QStringList args = {script, _current_mesh_path, "-o", out_ply};
@@ -1820,8 +2968,15 @@ void Zero2CADMainWindow::onRunCadPostprocessClicked() {
                 if (code == 0 && QFileInfo::exists(out_ply)) {
                     _current_mesh_path = out_ply;
                     _scan_has_mesh = true;
-                    _viewport_3d->loadMeshFile(out_ply);
-                    appendLog("✨ Đã chuẩn hóa hình học Mesh → CAD thành công: " + out_ply);
+                    if (_chk_pp_crystallize && _chk_pp_crystallize->isChecked()) {
+                        runAsynccrystallizeOnMesh(out_ply, false);
+                    } else {
+                        _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+                        _viewport_3d->loadMeshFile(out_ply);
+                        appendLog("✨ Đã chuẩn hóa hình học Mesh → CAD thành công: " + out_ply);
+                    }
+                    populateOfflineMeshesList();
+                    populateCadFilesList();
                 } else {
                     appendLog("⚠ Lỗi hậu xử lý Mesh: " + QString::fromUtf8(proc->readAllStandardOutput()));
                 }
@@ -1851,11 +3006,15 @@ void Zero2CADMainWindow::onCadListClicked(QListWidgetItem* item) {
 void Zero2CADMainWindow::onOpenExternalMeshClicked() {
     const QString p = QFileDialog::getOpenFileName(
         this, "Mở Tệp Lưới 3D (.stl / .ply / .obj)", resolveProjectRoot(), "3D Mesh (*.stl *.STL *.ply *.PLY *.obj *.OBJ)");
-    if (!p.isEmpty() && _viewport_3d->loadMeshFile(p)) {
-        _current_mesh_path = p;
-        QString base = QFileInfo(p).completeBaseName();
-        base.remove("_mesh");
-        _edit_train_name->setText(base);
+    if (!p.isEmpty()) {
+        _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+        if (_viewport_3d->loadMeshFile(p)) {
+            _current_mesh_path = p;
+            QString base = QFileInfo(p).completeBaseName();
+            base.remove("_mesh");
+            base.remove("_cad");
+            _edit_train_name->setText(base);
+        }
     }
 }
 
@@ -1880,11 +3039,11 @@ void Zero2CADMainWindow::onOpenOrientationSymmetryDialog() {
         _viewport_3d->applyEulerRotationDeg(dlg.rollDeg(), dlg.pitchDeg(), dlg.yawDeg());
     }
 
-    const QString out_dir = resolveProjectRoot() + "/CAD_DATA/" + name;
-    QDir().mkpath(out_dir);
+    const QString out_dir = outputSubdir("cad2pose/cad_assets/" + name);
     const QString ply = out_dir + "/" + name + "_mesh.ply";
     _viewport_3d->savePlyFile(ply);
     _current_mesh_path = ply;
+    populateCadFilesList();
     appendLog(QString("⚙ Đã lưu hướng gốc CAD & nhóm đối xứng '%1' cho %2.").arg(_selected_symmetry, name));
 }
 
@@ -1905,19 +3064,20 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
 
     QString name = _edit_train_name->text().trimmed();
     if (name.isEmpty()) name = "custom_cad";
-    const QString out_dir = resolveProjectRoot() + "/CAD_DATA/" + name;
-    QDir().mkpath(out_dir);
+    const QString cad_out_root = outputSubdir("cad2pose");
+    const QString out_dir = outputSubdir("cad2pose/cad_assets/" + name);
     const QString saved_ply = out_dir + "/" + name + "_mesh.ply";
     _viewport_3d->savePlyFile(saved_ply);
     _current_mesh_path = saved_ply;
 
     const QString script = resolveProjectRoot() + "/python/packaging/one_click_cad_to_onnx.py";
-    const QString expected_onnx = resolveProjectRoot() + "/models/" + name + ".onnx";
+    const QString expected_onnx = cad_out_root + "/onnx_models/" + name + ".onnx";
 
     QStringList args = {
         script,
         "--mesh", saved_ply,
         "--name", name,
+        "--output-root", cad_out_root,
         "--epochs", QString::number(_spin_epochs->value()),
         "--samples-per-epoch", QString::number(_spin_samples_ep->value()),
         "--batch-size", QString::number(_spin_batch->value()),
@@ -1951,7 +3111,7 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
                 _btn_train_onnx->setText("🚀 Train AI && Đóng Gói .onnx (GPU)");
                 if (code == 0 && QFileInfo::exists(expected_onnx)) {
                     _bar_train->setValue(100);
-                    _lbl_train_metrics->setText("✅ Hoàn tất! Đã tạo & nạp nóng models/" + name + ".onnx");
+                    _lbl_train_metrics->setText("✅ Hoàn tất! Đã tạo & nạp nóng output/cad2pose/onnx_models/" + name + ".onnx");
                     populateCadFilesList();
                     populateOnnxModelsList(expected_onnx);
                     const auto ans = QMessageBox::question(
@@ -1974,6 +3134,8 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
 void Zero2CADMainWindow::onClearCadCacheClicked() {
     const QString name = _edit_train_name->text().trimmed();
     if (name.isEmpty()) return;
+    QDir(outputSubdir("cad2pose/training_runs/" + name)).removeRecursively();
+    QDir(outputSubdir("cad2pose/rknn_embedded/" + name)).removeRecursively();
     QDir(resolveProjectRoot() + "/checkpoints/" + name).removeRecursively();
     QDir(resolveProjectRoot() + "/deploy_orange_pi_5b/" + name).removeRecursively();
     appendLog("🧹 Đã xóa sạch Checkpoint & Cache của: " + name);
@@ -1986,11 +3148,10 @@ void Zero2CADMainWindow::onRunMathBenchmarksClicked() {
         return;
     }
     const QString name = _edit_train_name->text().trimmed().isEmpty() ? "custom_cad" : _edit_train_name->text().trimmed();
-    const QString out_dir = resolveProjectRoot() + "/CAD_DATA/" + name;
-    QDir().mkpath(out_dir);
-    const QString ply = out_dir + "/" + name + "_mesh.ply";
+    const QString eval_dir = outputSubdir("cad2pose/evaluations/" + name);
+    const QString ply = eval_dir + "/" + name + "_mesh.ply";
     _viewport_3d->savePlyFile(ply);
-    const QString sym = out_dir + "/" + name + "_symmetry.json";
+    const QString sym = eval_dir + "/" + name + "_symmetry.json";
 
     _btn_toggle_log->setChecked(true);
     appendLog("🧪 Đang chạy Oracle Sanity Check (ADD-S) & Benchmark FPFH cổ điển cho " + name + "...");
@@ -2015,67 +3176,113 @@ void Zero2CADMainWindow::onOpenRknnDialogClicked() {
 
 void Zero2CADMainWindow::onOnnxModelListClicked(QListWidgetItem* item) {
     if (!item) return;
-    loadOnnxModelByPath(item->data(Qt::UserRole).toString());
+    requestAsyncModelLoad(item->data(Qt::UserRole).toString());
 }
 
 void Zero2CADMainWindow::onBrowseExternalOnnxClicked() {
     const QString p = QFileDialog::getOpenFileName(
-        this, "Chọn File Model Black-Box (.onnx)", resolveProjectRoot() + "/models", "ONNX (*.onnx)");
+        this, "Chọn File Model Black-Box (.onnx)", outputSubdir("cad2pose/onnx_models"), "ONNX (*.onnx)");
     if (!p.isEmpty()) {
         populateOnnxModelsList(p);
-        loadOnnxModelByPath(p);
     }
 }
 
-bool Zero2CADMainWindow::loadOnnxModelByPath(const QString& path) {
-    if (path.isEmpty() || !QFileInfo::exists(path)) return false;
-    if (!_scene_mgr.loadCadModelOnnx(path.toStdString(),
-                                     _chk_multi_inst->isChecked(),
-                                     _chk_temporal_smooth->isChecked())) {
-        return false;
+void Zero2CADMainWindow::requestAsyncModelLoad(const QString& path) {
+    if (path.isEmpty() || !QFileInfo::exists(path)) return;
+    appendLog("⏳ Đang nạp model nền (CUDA/CPU): " + QFileInfo(path).fileName() + "...");
+    {
+        std::lock_guard<std::mutex> lk(_infer_mtx);
+        _pending_onnx_path = path;
+        _pending_multi_inst = _chk_multi_inst ? _chk_multi_inst->isChecked() : false;
+        _pending_temporal = _chk_temporal_smooth ? _chk_temporal_smooth->isChecked() : true;
+        _has_pending_onnx = true;
     }
-
-    appendLog(QString("📦 Đã nạp nóng Model: %1 (Đường chéo %2 mm)")
-                  .arg(QString::fromStdString(_scene_mgr.cadEstimator().modelName()))
-                  .arg(_scene_mgr.cadEstimator().realBoundingDiagM() * 1000.0, 0, 'f', 1));
-
-    // If MuJoCo Virtual 3D Sim is currently active, hot-swap the simulated 3D CAD object too!
-    if (_source_kind == SourceKind::MuJoCoSim && _mujoco_ptr) {
-        const QString cad_mesh = findMatchingCadMeshForActiveModel();
-        if (!cad_mesh.isEmpty() && QFileInfo::exists(cad_mesh)) {
-            _mujoco_ptr->loadTargetMesh(cad_mesh.toStdString());
-        }
-    } else if (_paused || _source_kind == SourceKind::StaticRgbd || (_source_kind == SourceKind::BagOrDataset && !_bag_auto_play)) {
-        runSynchronousInferenceOnCurrentFrame(true);
-    }
-    return true;
+    _infer_cv.notify_one();
 }
 
 void Zero2CADMainWindow::onExportActiveUnknownToCadClicked() {
-    auto* ft = _scene_mgr.activeModelFreeTracker();
-    if (!ft) {
+    if (!_scene_mgr.hasActiveModelFreeObject()) {
         QMessageBox::information(this, "Chưa có vật lạ", "Hãy Click hoặc Kéo khung chọn một vật lạ trên Video trước!");
         return;
     }
-    CanonicalMesh cad = ft->crystallizeToCanonicalMesh();
+    CanonicalMesh cad = _scene_mgr.crystallizeActiveModelFreeMesh();
     if (cad.empty()) {
         QMessageBox::warning(this, "Chưa đủ góc nhìn", "Hãy di chuyển hoặc xoay vật thêm vài góc trước khi kết tinh!");
         return;
     }
     const QString name = _edit_p2p_name->text().trimmed().isEmpty() ? "vat_la_moi" : _edit_p2p_name->text().trimmed();
-    const QString dir = resolveProjectRoot() + "/CAD_DATA/" + name;
-    QDir().mkpath(dir);
+    const QString dir = outputSubdir("point2pose/tracked_objects/" + name);
     const QString ply = dir + "/" + name + "_mesh.ply";
     cad.saveBinaryPly(ply.toStdString());
 
     _current_mesh_path = ply;
     _scan_has_mesh = true;
     _edit_train_name->setText(name);
+    populateOfflineMeshesList();
     populateCadFilesList();
     _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
     _viewport_3d->setCanonicalMesh(cad, true, true);
-    switchWorkspace(ModeCadTrain);
-    appendLog("💎 Đã chuyển vật lạ vừa theo dõi sang Bước ② Chuẩn Bị & Train AI: " + ply);
+    appendLog("💎 Đang kết tinh vật lạ vừa theo dõi sang Bước ② Chuẩn Bị & Train AI: " + ply);
+    runAsynccrystallizeOnMesh(ply, true);
+}
+
+QString Zero2CADMainWindow::outputSubdir(const QString& rel) const {
+    const QString dir = resolveProjectRoot() + "/output/" + rel;
+    QDir().mkpath(dir);
+    return dir;
+}
+
+void Zero2CADMainWindow::ensureOutputDirectories() const {
+    static const char* kSubdirs[] = {
+        "3d_reconstruction/recordings",
+        "3d_reconstruction/snapshots",
+        "3d_reconstruction/live_scans",
+        "3d_reconstruction/offline_sfm",
+        "3d_reconstruction/cad_postprocess",
+        "cad2pose/cad_assets",
+        "cad2pose/training_runs",
+        "cad2pose/onnx_models",
+        "cad2pose/rknn_embedded",
+        "cad2pose/evaluations",
+        "point2pose/tracked_objects",
+        "point2pose/screenshots"
+    };
+    for (const char* s : kSubdirs) {
+        outputSubdir(QString::fromLatin1(s));
+    }
+}
+
+void Zero2CADMainWindow::setActiveSourceBadge(const QString& text, const QColor& accent) {
+    _saved_source_badge = text;
+    _saved_source_accent = accent;
+    if (_video_canvas && !_recorder.isRecording()) {
+        _video_canvas->setSourceBadge(text, accent);
+    }
+}
+
+void Zero2CADMainWindow::updateLiveRecordingIndicator(bool force) {
+    if (!_btn_record) return;
+    if (!_recorder.isRecording()) {
+        _last_rec_badge_frames = -1;
+        _btn_record->setText("🔴 Quay");
+        _btn_record->setStyleSheet("");
+        if (_video_canvas) {
+            _video_canvas->setSourceBadge(_saved_source_badge, _saved_source_accent);
+        }
+        return;
+    }
+
+    const int n = _recorder.savedCount();
+    if (!force && _last_rec_badge_frames >= 0 && (n - _last_rec_badge_frames) < 3) {
+        return;
+    }
+    _last_rec_badge_frames = n;
+    _btn_record->setText(QString("⏹ Dừng (%1f)").arg(n));
+    _btn_record->setStyleSheet(
+        "QPushButton { background:#dc2626; border-color:#ef4444; color:white; font-weight:800; }");
+    if (_video_canvas) {
+        _video_canvas->setSourceBadge(QString("● REC %1f").arg(n), QColor(220, 38, 38));
+    }
 }
 
 void Zero2CADMainWindow::appendLog(const QString& msg) {

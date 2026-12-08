@@ -11,6 +11,8 @@
 #include "TemporalPoseTracker.h"
 #include "CADSceneSegmenter.h"
 #include "CADMaskMatcher.h"
+#include "z2c/primitives/KissCompatibilityGraph.h"
+#include "z2c/primitives/M3TContourOptimizer.h"
 
 namespace tmcad {
 
@@ -97,9 +99,11 @@ public:
         _tracker.reset();
         _multi_trackers.clear();
         _multi_discovery_counter = 0;
+        _global_search_cooldown = 0;
         _baseline_rmse_m = 0.0;
         _rmse_drift_streak = 0;
         _weak_recheck_cooldown = 0;
+        _global_m3t.reset();
     }
 
     const std::string& modelName() const noexcept { return _model_name; }
@@ -195,6 +199,10 @@ private:
                                double* out_lobe_after = nullptr) const;
     void detectSo2RotationalSymmetry();
     void applySo2SpinStabilization(cv::Matx33d& R, cv::Vec3d& t) const;
+    void resolveColorSymmetryOrientation(ObjectPose& pose,
+                                         const cv::Mat& rgb,
+                                         const cv::Mat& depth_z16,
+                                         const CameraIntrinsics& intr) const;
 
     std::vector<ObjectPose> proposeDepthHoleSeeds(const cv::Mat& rgb,
                                                   const cv::Mat& depth_z16,
@@ -261,6 +269,8 @@ private:
     std::vector<cv::Vec3f> _cad_centroids;
     std::vector<cv::Vec3f> _mesh_pts;
     std::vector<cv::Vec3f> _mesh_normals;
+    std::vector<cv::Vec3f> _mesh_colors_rgb;
+    bool _has_surface_colors{false};
     std::vector<FeatureEdge3D> _cad_feature_edges;
     std::vector<cv::Vec3f> _cad_top_polygon;
     std::vector<cv::Vec3f> _cad_foot_centers;
@@ -268,6 +278,8 @@ private:
 
     CADSceneSegmenter _scene_segmenter;
     CADMaskMatcher _mask_matcher;
+    mutable z2c::M3TContourOptimizer _global_m3t;
+    mutable int _global_search_cooldown{0};
     mutable double _baseline_rmse_m{0.0};
     mutable int _rmse_drift_streak{0};
     mutable int _weak_recheck_cooldown{0};

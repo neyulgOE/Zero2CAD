@@ -64,6 +64,7 @@ public:
     float surfaceCoverageRatio() const noexcept { return _tsdf.computeAngularCoverageRatio(); }
     size_t landmarkCount() const noexcept { return _landmark_bank.size(); }
     int fusedKeyframesCount() const noexcept { return _fused_keyframes; }
+    uint64_t meshRevision() const noexcept { return _mesh_revision; }
     double lastLatencyMs() const noexcept { return _last_latency_ms; }
     const IcpObservability6DoF& lastObservability() const noexcept { return _last_obs; }
     const cv::Mat& lastForegroundMask() const noexcept { return _last_fg_mask; }
@@ -74,6 +75,12 @@ public:
     bool liveTsdfEnabled() const noexcept { return _cfg.enable_live_tsdf; }
 
 private:
+    bool detectSupportPlane(const cv::Mat& depth_z16,
+                            const CameraIntrinsics& intr,
+                            const cv::Rect& obj_roi,
+                            const cv::Vec3d& seed_cam,
+                            cv::Vec4d& out_plane) const;
+
     cv::Mat segmentObjectRegion(const cv::Mat& bgr,
                                 const cv::Mat& depth_z16,
                                 const CameraIntrinsics& intr,
@@ -87,6 +94,7 @@ private:
                                       const cv::Vec3d& t) const;
 
     bool trackPyrLKAndPnP(const cv::Mat& gray,
+                          const cv::Mat& depth_z16,
                           const CameraIntrinsics& intr,
                           cv::Matx33d& io_R,
                           cv::Vec3d& io_t,
@@ -125,8 +133,14 @@ private:
 
     int _frame_counter = 0;
     int _fused_keyframes = 0;
+    uint64_t _mesh_revision = 0;
     int _lost_streak = 0;
     double _last_latency_ms = 0.0;
+    bool _object_is_skin_toned = false;
+    mutable bool _has_support_plane = false;
+    mutable cv::Vec4d _support_plane{0.0, 0.0, 0.0, 0.0};
+    double _init_obj_radius_m = 0.08;
+    cv::Vec3d _prev_fused_t{0.0, 0.0, 0.0};
 
     cv::Matx33d _R_co = cv::Matx33d::eye();
     cv::Vec3d _t_co{0.0, 0.0, 0.5};

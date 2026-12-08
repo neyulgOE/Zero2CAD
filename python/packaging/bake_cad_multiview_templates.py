@@ -85,6 +85,8 @@ def render_168_views(mesh_path: str, img_size: int = 224, mask_size: int = 64):
     has_vc = (hasattr(loaded.visual, "vertex_colors") and
               loaded.visual.vertex_colors is not None and
               len(loaded.visual.vertex_colors) == len(verts))
+    orig_verts_vc = verts.copy() if has_vc else None
+    orig_vc_arr = (np.asarray(loaded.visual.vertex_colors[:, :3], dtype=np.float64) / 255.0) if has_vc else None
     if len(faces) > 12000:
         m_o3d = o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(verts),
@@ -93,16 +95,28 @@ def render_168_views(mesh_path: str, img_size: int = 224, mask_size: int = 64):
         m_dec = m_o3d.simplify_quadric_decimation(10000)
         verts = np.asarray(m_dec.vertices, dtype=np.float64)
         faces = np.asarray(m_dec.triangles, dtype=np.int64)
-        has_vc = False
+        if has_vc and orig_vc_arr is not None and len(verts) > 0:
+            from scipy.spatial import cKDTree
+            d_c, idx_c = cKDTree(orig_verts_vc).query(verts, k=min(3, len(orig_verts_vc)))
+            if idx_c.ndim == 1:
+                dec_vc = orig_vc_arr[idx_c]
+            else:
+                w_c = 1.0 / np.maximum(d_c, 1e-6)
+                w_c /= np.sum(w_c, axis=1, keepdims=True)
+                dec_vc = np.sum(orig_vc_arr[idx_c] * w_c[..., None], axis=1)
+        else:
+            has_vc = False
+            dec_vc = None
+    else:
+        dec_vc = orig_vc_arr
 
     v0, v1, v2 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
     fnorm = np.cross(v1 - v0, v2 - v0)
     fnorm /= np.maximum(np.linalg.norm(fnorm, axis=1, keepdims=True), 1e-9)
     fcenter = (v0 + v1 + v2) / 3.0
 
-    if has_vc:
-        vc = np.asarray(loaded.visual.vertex_colors[:, :3], dtype=np.float64) / 255.0
-        fcolor = (vc[faces[:, 0]] + vc[faces[:, 1]] + vc[faces[:, 2]]) / 3.0
+    if has_vc and dec_vc is not None:
+        fcolor = (dec_vc[faces[:, 0]] + dec_vc[faces[:, 1]] + dec_vc[faces[:, 2]]) / 3.0
         if np.std(fcolor) < 0.02:
             fcolor = np.full_like(fcolor, 0.78)
     else:
@@ -206,7 +220,8 @@ def write_templates_bin(out_path: str, views, feats: np.ndarray, mask_size: int 
 
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(script_dir)
+    cand_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
+    project_root = cand_root if os.path.isdir(os.path.join(cand_root, "models")) else os.path.dirname(script_dir)
     parser = argparse.ArgumentParser()
     parser.add_argument("--cad-name", default="")
     parser.add_argument("--cad-mesh", default="")

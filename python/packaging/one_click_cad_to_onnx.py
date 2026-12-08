@@ -47,14 +47,21 @@ def main():
     ap.add_argument("--batch-size", type=int, default=8, help="Batch size")
     ap.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
     ap.add_argument("--symmetry", default="preserve", help="Symmetry group override")
+    ap.add_argument("--output-root", default=os.path.join(ROOT_DIR, "output", "cad2pose"),
+                    help="Root folder for Zero2CAD CAD-to-Pose outputs (default: output/cad2pose)")
     ap.add_argument("--reset-ckpt", action="store_true", help="Clear previous checkpoint before training")
     ap.add_argument("--skip-train", action="store_true", help="Skip Stage 2 if trained checkpoint already exists")
     args = ap.parse_args()
 
-    cad_dir = os.path.join(ROOT_DIR, "CAD_DATA", args.name)
-    ckpt_dir = os.path.join(ROOT_DIR, "checkpoints", args.name)
+    cad_dir = os.path.join(args.output_root, "cad_assets", args.name)
+    ckpt_dir = os.path.join(args.output_root, "training_runs", args.name)
     ckpt_path = os.path.join(ckpt_dir, "best_hierarchy_model.pth")
-    deploy_dir = os.path.join(ROOT_DIR, "deploy_orange_pi_5b", args.name)
+    deploy_dir = os.path.join(args.output_root, "rknn_embedded", args.name)
+    models_dir = os.path.join(args.output_root, "onnx_models")
+    os.makedirs(cad_dir, exist_ok=True)
+    os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(deploy_dir, exist_ok=True)
+    os.makedirs(models_dir, exist_ok=True)
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
@@ -109,18 +116,20 @@ def main():
             raise SystemExit(f"Huấn luyện AI thất bại (exit={rc}).")
 
     # ── Stage 3: Package Self-Contained Black-Box ONNX + DINOv2 Templates ─────
-    print(f"[PROGRESS 88] Bước 3/3: Đóng gói Black-Box models/{args.name}.onnx & DINOv2 templates...", flush=True)
+    print(f"[PROGRESS 88] Bước 3/3: Đóng gói Black-Box {args.name}.onnx & DINOv2 templates...", flush=True)
     export_script = os.path.join(PY_DIR, "packaging", "export_hierarchy_onnx.py")
     rc_exp = run_streaming([
         sys.executable, export_script,
         "--cad-name", args.name,
+        "--cad-dir", cad_dir,
         "--checkpoint", ckpt_path,
         "--output-dir", deploy_dir,
+        "--models-dir", models_dir,
     ], env=env)
     if rc_exp != 0:
         raise SystemExit(f"Đóng gói ONNX thất bại (exit={rc_exp}).")
 
-    final_onnx = os.path.join(ROOT_DIR, "models", f"{args.name}.onnx")
+    final_onnx = os.path.join(models_dir, f"{args.name}.onnx")
     print(f"[PROGRESS 100] Hoàn tất đóng gói: {final_onnx}", flush=True)
 
 

@@ -6,6 +6,8 @@
 #include "ObjectPose.h"
 #include "CameraIntrinsics.h"
 #include "PoseObservability.h"
+#include "z2c/primitives/KeypointLandmarkBank.h"
+#include "z2c/primitives/M3TContourOptimizer.h"
 
 namespace tmcad {
 
@@ -24,6 +26,7 @@ struct PoseRefinerCallbacks {
     std::function<double(const cv::Mat&, const ObjectPose&, const CameraIntrinsics&)> computeFreeSpaceViolation;
     std::function<void(const ObjectPose&, const CameraIntrinsics&, int, int, std::vector<cv::Vec3d>&)> getVisibleCadPoints;
     std::function<void(ObjectPose&, const CameraIntrinsics&, int, int)> finalizeGeometry;
+    const std::vector<cv::Vec3f>* cad_surface_pts{nullptr};
 };
 
 class TemporalPoseTracker {
@@ -48,6 +51,11 @@ public:
     bool isTrackingActive() const noexcept {
         return _enabled && (_state == TrackState::TRACKING || _state == TrackState::HOLD) && _track_pose.valid;
     }
+    bool hasOccludedMemory() const noexcept {
+        return _enabled && _state == TrackState::LOST && _landmark_bank.size() >= 8 && _occluded_frames < 300;
+    }
+    size_t landmarkCount() const noexcept { return _landmark_bank.size(); }
+    bool hasTextureAnchorLock() const noexcept { return _f2m_locked && _landmark_bank.size() >= 14; }
     const ObjectPose& currentPose() const noexcept { return _track_pose; }
 
     bool trackFrame(const cv::Mat& rgb,
@@ -57,17 +65,33 @@ public:
                     ObjectPose& out_pose,
                     std::vector<cv::Vec3f>& out_local_fg);
 
+    // Long-range (< 2.5 ms) Point2Pose Occlusion Re-ID using frozen Object-Centric 256-bit Landmark Bank + M3T + ICP
+    bool tryRelocalizeFromMemory(const cv::Mat& rgb,
+                                 const cv::Mat& depth_z16,
+                                 const CameraIntrinsics& intr,
+                                 const PoseRefinerCallbacks& cb,
+                                 ObjectPose& out_pose,
+                                 std::vector<cv::Vec3f>& out_local_fg);
+
     void updateFromGlobal(ObjectPose& global_pose,
                           const cv::Mat& rgb,
                           const cv::Vec4d& floor_plane,
                           bool floor_detected,
                           const CameraIntrinsics& intr,
                           const PoseRefinerCallbacks& cb,
-                          const cv::Mat& fg_mask_2d = cv::Mat());
+                          const cv::Mat& fg_mask_2d = cv::Mat(),
+                          const cv::Mat& depth_z16 = cv::Mat());
 
     double symmetryAwareRotationDiffDeg(const cv::Matx33d& R_prev, const cv::Matx33d& R_curr) const;
 
 private:
+    void enterOccludedMemory() noexcept;
+    void harvestCanonicalLandmarks(const cv::Mat& gray,
+                                   const cv::Mat& rgb,
+                                   const cv::Mat& depth_z16,
+                                   const ObjectPose& pose,
+                                   const CameraIntrinsics& intr,
+                                   const PoseRefinerCallbacks& cb);
     bool passesPoseJumpGuard(const ObjectPose& cand, const IcpObservability6DoF* obs = nullptr) const;
 
     void buildColorAppearanceModel(const cv::Mat& rgb,
@@ -117,6 +141,13 @@ private:
 
     std::vector<uint8_t> _color_post_lut;
     bool _color_model_valid{false};
+
+    // Point2Pose Hybrid f2m Landmark Bank + DLR M3T Region Contour + Long-Range Occlusion Re-ID Memory
+    z2c::KeypointLandmarkBank _landmark_bank{256};
+    z2c::M3TContourOptimizer _contour_opt;
+    ObjectPose _frozen_reid_pose;
+    int _occluded_frames{0};
+    bool _f2m_locked{false};
 };
 
 } // namespace tmcad

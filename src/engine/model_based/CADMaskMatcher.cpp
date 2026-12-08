@@ -4,10 +4,12 @@
 #include <opencv2/dnn.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <thread>
 
 namespace tmcad {
 
@@ -83,14 +85,43 @@ bool CADMaskMatcher::initBackbones(const std::string& fastsam_onnx_path,
         if (!_ort_env) {
             _ort_env = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "CADMaskMatcher");
         }
+        const unsigned hw_threads = std::max(2u, std::thread::hardware_concurrency() / 2);
         Ort::SessionOptions opts;
-        opts.SetIntraOpNumThreads(4);
+        opts.SetIntraOpNumThreads(static_cast<int>(hw_threads));
         opts.SetInterOpNumThreads(1);
         opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
-        _fastsam_sess = std::make_unique<Ort::Session>(*_ort_env, fastsam_onnx_path.c_str(), opts);
-        _dinov2_sess = std::make_unique<Ort::Session>(*_ort_env, dinov2_onnx_path.c_str(), opts);
+        const char* force_cpu = std::getenv("Z2C_FORCE_CPU");
+        const bool want_cuda = !(force_cpu && std::string(force_cpu) == "1");
+        bool cuda_ok = false;
+        if (want_cuda) {
+            try {
+                OrtCUDAProviderOptions cuda_opts;
+                cuda_opts.device_id = 0;
+                cuda_opts.cudnn_conv_algo_search = OrtCudnnConvAlgoSearchHeuristic;
+                cuda_opts.do_copy_in_default_stream = 1;
+                opts.AppendExecutionProvider_CUDA(cuda_opts);
+                cuda_ok = true;
+            } catch (const std::exception& e) {
+                std::cerr << "[CADMaskMatcher] CUDA EP unavailable (" << e.what() << "), falling back to CPU.\n";
+            }
+        }
+
+        try {
+            _fastsam_sess = std::make_unique<Ort::Session>(*_ort_env, fastsam_onnx_path.c_str(), opts);
+            _dinov2_sess = std::make_unique<Ort::Session>(*_ort_env, dinov2_onnx_path.c_str(), opts);
+        } catch (const std::exception& e) {
+            if (!cuda_ok) throw;
+            std::cerr << "[CADMaskMatcher] CUDA session creation failed (" << e.what() << "), retrying on CPU.\n";
+            Ort::SessionOptions cpu_opts;
+            cpu_opts.SetIntraOpNumThreads(static_cast<int>(hw_threads));
+            cpu_opts.SetInterOpNumThreads(1);
+            cpu_opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
+            cpu_opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+            _fastsam_sess = std::make_unique<Ort::Session>(*_ort_env, fastsam_onnx_path.c_str(), cpu_opts);
+            _dinov2_sess = std::make_unique<Ort::Session>(*_ort_env, dinov2_onnx_path.c_str(), cpu_opts);
+        }
 
         Ort::AllocatorWithDefaultOptions alloc;
         _fastsam_in_name = _fastsam_sess->GetInputNameAllocated(0, alloc).get();
@@ -446,7 +477,30 @@ std::vector<MatchedMaskCandidate> CADMaskMatcher::match(const cv::Mat& rgb_bgr,
     std::sort(kept_cands.begin(), kept_cands.end(), [](const PreFilteredCand& a, const PreFilteredCand& b) {
         return a.max_sil_iou > b.max_sil_iou;
     });
-    constexpr size_t kMaxDinoCands = 12;
+    // Pre-DINOv2 candidate deduplication (near-identical FastSAM masks)
+    std::vector<PreFilteredCand> deduped;
+    deduped.reserve(kept_cands.size());
+    for (auto& cand : kept_cands) {
+        const cv::Rect& cb = cands[cand.cand_idx].bbox;
+        bool dup = false;
+        for (const auto& kept : deduped) {
+            const cv::Rect& kb = cands[kept.cand_idx].bbox;
+            const float inter_area = static_cast<float>((cb & kb).area());
+            const float union_area = static_cast<float>(cb.area() + kb.area()) - inter_area;
+            const float box_iou = (union_area > 1e-6f) ? (inter_area / union_area) : 0.0f;
+            const int min_area = std::min(cb.area(), kb.area());
+            const int max_area = std::max(cb.area(), kb.area());
+            const float area_ratio = (max_area > 0) ? (static_cast<float>(min_area) / static_cast<float>(max_area)) : 0.0f;
+            if (box_iou > 0.82f && area_ratio > 0.80f) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) deduped.push_back(std::move(cand));
+    }
+    kept_cands.swap(deduped);
+
+    constexpr size_t kMaxDinoCands = 6;
     if (kept_cands.size() > kMaxDinoCands) kept_cands.resize(kMaxDinoCands);
 
     // 3. Batch-encode only pre-filtered candidates with DINOv2-vits14 ONNX

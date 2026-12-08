@@ -61,6 +61,8 @@ class CADBlackBoxONNXModule(nn.Module):
       - cad_top_poly:        (P_top, 3)    [float32] embedded top surface convex polygon vertices
       - cad_foot_centers:    (P_foot, 3)   [float32] embedded floor contact foot centers
       - cad_meta:            (16,)         [float32] embedded physical bounds & archetype parameters
+      - cad_surface_colors:  (10000, 3)    [float32] embedded RGB surface colors (-1 if uncolored)
+      - symmetry_matrices:   (K, 3, 3)     [float32] embedded discrete/continuous symmetry matrices
     """
     def __init__(self,
                  obs_encoder: nn.Module,
@@ -71,7 +73,9 @@ class CADBlackBoxONNXModule(nn.Module):
                  cad_feature_edges: np.ndarray,
                  cad_top_poly: np.ndarray,
                  cad_foot_centers: np.ndarray,
-                 cad_meta: np.ndarray):
+                 cad_meta: np.ndarray,
+                 cad_surface_colors: np.ndarray,
+                 symmetry_matrices: np.ndarray):
         super().__init__()
         self.obs_encoder = obs_encoder
         self.register_buffer("cad_descriptors_buf", torch.from_numpy(cad_descriptors.astype(np.float32)))
@@ -82,6 +86,8 @@ class CADBlackBoxONNXModule(nn.Module):
         self.register_buffer("cad_top_poly_buf", torch.from_numpy(cad_top_poly.astype(np.float32)))
         self.register_buffer("cad_foot_centers_buf", torch.from_numpy(cad_foot_centers.astype(np.float32)))
         self.register_buffer("cad_meta_buf", torch.from_numpy(cad_meta.astype(np.float32)))
+        self.register_buffer("cad_surface_colors_buf", torch.from_numpy(cad_surface_colors.astype(np.float32)))
+        self.register_buffer("symmetry_matrices_buf", torch.from_numpy(symmetry_matrices.astype(np.float32)))
 
     def forward(self, obs_pts: torch.Tensor):
         # 1. Extract 128-D descriptors for observed 3D points: (1, N, 128)
@@ -103,6 +109,8 @@ class CADBlackBoxONNXModule(nn.Module):
         cad_top_poly = self.cad_top_poly_buf + zero_anchor
         cad_foot_centers = self.cad_foot_centers_buf + zero_anchor
         cad_meta = self.cad_meta_buf + zero_anchor
+        cad_surface_colors = self.cad_surface_colors_buf + zero_anchor
+        symmetry_matrices = self.symmetry_matrices_buf + zero_anchor
 
         return (
             D_obs,
@@ -116,6 +124,8 @@ class CADBlackBoxONNXModule(nn.Module):
             cad_top_poly,
             cad_foot_centers,
             cad_meta,
+            cad_surface_colors,
+            symmetry_matrices,
         )
 
 
@@ -165,10 +175,11 @@ def sample_surface_points_from_triangles(vertices: np.ndarray,
                                          normals: np.ndarray,
                                          areas: np.ndarray,
                                          num_samples: int = 10000,
-                                         seed: int = 42):
+                                         seed: int = 42,
+                                         tri_vertex_colors=None):
     """
-    Uniformly sample `num_samples` 3D points and unit normals on the triangle mesh
-    weighted by triangle surface area.
+    Uniformly sample `num_samples` 3D points, unit normals, and optional RGB colors
+    on the triangle mesh weighted by triangle surface area.
     """
     rng = np.random.default_rng(seed)
     probs = np.maximum(areas.astype(np.float64), 0.0)
@@ -190,7 +201,14 @@ def sample_surface_points_from_triangles(vertices: np.ndarray,
     norms = normals[tri_indices].astype(np.float32)
     norm_len = np.linalg.norm(norms, axis=-1, keepdims=True)
     norms = np.where(norm_len > 1e-8, norms / np.maximum(norm_len, 1e-8), np.array([0.0, 0.0, 1.0], dtype=np.float32))
-    return pts.astype(np.float32), norms.astype(np.float32)
+    if tri_vertex_colors is not None:
+        c0 = tri_vertex_colors[tri_indices, 0, :]
+        c1 = tri_vertex_colors[tri_indices, 1, :]
+        c2 = tri_vertex_colors[tri_indices, 2, :]
+        cols = np.clip((1.0 - r1) * c0 + (r1 * (1.0 - r2)) * c1 + (r1 * r2) * c2, 0.0, 1.0).astype(np.float32)
+    else:
+        cols = np.full((num_samples, 3), -1.0, dtype=np.float32)
+    return pts.astype(np.float32), norms.astype(np.float32), cols
 
 
 def extract_topology_and_edges_from_triangles(vertices: np.ndarray,
@@ -278,6 +296,7 @@ def extract_topology_and_edges_from_triangles(vertices: np.ndarray,
 
     cos_thresh = math.cos(feature_angle_deg * math.pi / 180.0)
     edge_dict = {}
+    tri_nbrs = [[] for _ in range(len(tri_vids))]
     for t_idx in range(len(tri_vids)):
         v0, v1, v2 = int(tri_vids[t_idx, 0]), int(tri_vids[t_idx, 1]), int(tri_vids[t_idx, 2])
         n = tri_norms[t_idx]
@@ -285,15 +304,20 @@ def extract_topology_and_edges_from_triangles(vertices: np.ndarray,
             key = (a, b) if a < b else (b, a)
             info = edge_dict.get(key)
             if info is None:
-                edge_dict[key] = [n, n, 1, False]
+                edge_dict[key] = [n, n, 1, False, [t_idx]]
             else:
                 if float(np.dot(info[0], n)) < cos_thresh:
                     info[1] = n
                     info[3] = True
                 info[2] += 1
+                info[4].append(t_idx)
+                t_prev = info[4][0]
+                tri_nbrs[t_prev].append(t_idx)
+                tri_nbrs[t_idx].append(t_prev)
 
     segs = []
-    for (u, v), (n0, n1, count, has_sharp) in edge_dict.items():
+    added_edges = set()
+    for (u, v), (n0, n1, count, has_sharp, _) in edge_dict.items():
         if count != 1 and not has_sharp:
             continue
         p0 = unique_vertices[u]
@@ -302,6 +326,31 @@ def extract_topology_and_edges_from_triangles(vertices: np.ndarray,
         if length < 0.002:
             continue
         segs.append([p0, p1, n0, n1, length])
+        added_edges.add((u, v))
+
+    # 2-hop bevel fallback for TSDF meshes whose chamfered corners span > 1 ring below 14 deg/hop
+    if len(segs) < 16:
+        cos_bevel = math.cos(34.0 * math.pi / 180.0)
+        for (u, v), (n0, n1, count, _, t_list) in edge_dict.items():
+            if (u, v) in added_edges or count < 2 or len(t_list) < 2:
+                continue
+            p0 = unique_vertices[u]
+            p1 = unique_vertices[v]
+            length = float(np.linalg.norm(p1 - p0))
+            if length < 0.002:
+                continue
+            ta, tb = t_list[0], t_list[1]
+            na_list = [tri_norms[ta]] + [tri_norms[nb] for nb in tri_nbrs[ta][:6]]
+            nb_list = [tri_norms[tb]] + [tri_norms[nb] for nb in tri_nbrs[tb][:6]]
+            min_dot = 1.0
+            for na_v in na_list:
+                for nb_v in nb_list:
+                    d_v = float(np.dot(na_v, nb_v))
+                    if d_v < min_dot:
+                        min_dot = d_v
+            if min_dot < cos_bevel:
+                segs.append([p0, p1, tri_norms[ta], tri_norms[tb], length])
+                added_edges.add((u, v))
 
     segs.sort(key=lambda x: x[4], reverse=True)
 
@@ -481,9 +530,11 @@ def extract_topology_and_edges_from_triangles(vertices: np.ndarray,
 def parse_args():
     parser = argparse.ArgumentParser(description="Export Unified Black-Box ONNX Model (Zero STL/BIN/NPY runtime dependencies)")
     parser.add_argument("--cad-name", type=str, default="TABLE-DEMO", help="CAD model name")
+    parser.add_argument("--cad-dir", type=str, default="", help="Optional CAD hierarchy folder override")
     parser.add_argument("--dataset-dir", type=str, default="", help="Path to dataset directory")
     parser.add_argument("--checkpoint", type=str, default="", help="Path to best_hierarchy_model.pth")
     parser.add_argument("--output-dir", type=str, default="", help="Output directory (defaults to deploy_orange_pi_5b/<cad_name>)")
+    parser.add_argument("--models-dir", type=str, default="", help="Optional global ONNX & templates store folder")
     parser.add_argument("--num-points", type=int, default=1024, help="Number of observation points")
     parser.add_argument("--k", type=int, default=20, help="k-nearest neighbors")
     return parser.parse_args()
@@ -532,9 +583,12 @@ def main():
     if not args.dataset_dir:
         args.dataset_dir = os.path.join(project_root, "dataset", args.cad_name)
 
-    cad_base_dir = os.path.join(project_root, "CAD_DATA")
-    cad_sub_dir = os.path.join(cad_base_dir, args.cad_name)
-    active_cad_dir = cad_sub_dir if os.path.isdir(cad_sub_dir) else cad_base_dir
+    if args.cad_dir:
+        active_cad_dir = args.cad_dir
+    else:
+        cad_base_dir = os.path.join(project_root, "CAD_DATA")
+        cad_sub_dir = os.path.join(cad_base_dir, args.cad_name)
+        active_cad_dir = cad_sub_dir if os.path.isdir(cad_sub_dir) else cad_base_dir
 
     # 2. Precompute CAD Descriptors (D_cad) and Centroids (P_cad) directly from Canonical Hierarchy
     print("\n[Step 1/4] Precomputing CAD Descriptors & 3D Keypoints...")
@@ -557,10 +611,15 @@ def main():
     all_patch_hops = patch_data["patch_hops"].astype(np.int64)
 
     symmetry_type = ckpt.get("symmetry_type", "None")
+    sym_mats_np = np.eye(3, dtype=np.float32)[None, ...]
     if os.path.exists(sym_json_path):
         with open(sym_json_path, "r") as f:
             sym_info = json.load(f)
             symmetry_type = sym_info.get("symmetry_type", symmetry_type)
+            raw_mats = sym_info.get("rotation_matrices") or sym_info.get("symmetry_transforms", [])
+            if raw_mats:
+                parsed_m = [np.asarray(m, dtype=np.float32).reshape(3, 3) for m in raw_mats]
+                sym_mats_np = np.stack(parsed_m, axis=0).astype(np.float32)
 
     cache_key_path = os.path.join(active_cad_dir, f"{args.cad_name}_key_triangles_{num_cad_samples}.npy")
     if "cad_key_indices" in ckpt and ckpt["cad_key_indices"] is not None:
@@ -593,23 +652,37 @@ def main():
     D_cad_np.tofile(cad_bin_path)
     np.save(cad_centroids_path, P_cad_np)
 
-    # 3. Prepare 10k Surface Points & Normals + Structural Wireframe Edges
-    print("\n[Step 2/4] Baking 10k Surface Points, Normals & Structural Wireframe into ONNX...")
+    # 3. Prepare 10k Surface Points, Normals & Optional RGB Colors + Structural Wireframe Edges
+    print("\n[Step 2/4] Baking 10k Surface Points, Normals, RGB Colors & Wireframe into ONNX...")
 
     mesh_pts_path = os.path.join(args.output_dir, f"{args.cad_name}_mesh_pts_10k.npy")
     mesh_norms_path = os.path.join(args.output_dir, f"{args.cad_name}_mesh_normals_10k.npy")
 
-    if os.path.exists(mesh_pts_path) and os.path.exists(mesh_norms_path):
-        surface_pts = np.load(mesh_pts_path).astype(np.float32)
-        surface_normals = np.load(mesh_norms_path).astype(np.float32)
-        print(f"  -> Loaded existing 10k surface cloud: {surface_pts.shape}")
-    else:
-        surface_pts, surface_normals = sample_surface_points_from_triangles(
-            tri_vertices, tri_normals, tri_areas, num_samples=10000, seed=42
-        )
-        np.save(mesh_pts_path, surface_pts)
-        np.save(mesh_norms_path, surface_normals)
-        print(f"  -> Sampled new 10k surface cloud from mesh triangles: {surface_pts.shape}")
+    tri_vertex_colors = None
+    canon_ply = os.path.join(active_cad_dir, f"{args.cad_name}_mesh.ply")
+    if os.path.isfile(canon_ply):
+        try:
+            import open3d as o3d
+            m_o3d = o3d.io.read_triangle_mesh(canon_ply)
+            if m_o3d.has_vertex_colors() and len(m_o3d.vertex_colors) == len(m_o3d.vertices) and len(m_o3d.vertices) > 0:
+                vc_raw = np.asarray(m_o3d.vertex_colors, dtype=np.float32)
+                if np.max(np.std(vc_raw, axis=0)) >= 0.045:
+                    if len(m_o3d.triangles) == len(tri_vertices):
+                        tri_vertex_colors = vc_raw[np.asarray(m_o3d.triangles, dtype=np.int64)]
+                    else:
+                        from scipy.spatial import cKDTree
+                        vv_raw = np.asarray(m_o3d.vertices, dtype=np.float32)
+                        _, nn_c = cKDTree(vv_raw).query(tri_vertices.reshape(-1, 3), k=1)
+                        tri_vertex_colors = vc_raw[nn_c].reshape(len(tri_vertices), 3, 3)
+        except Exception as e:
+            print(f"  [Warn] Could not read vertex colors from {canon_ply}: {e}")
+
+    surface_pts, surface_normals, surface_colors = sample_surface_points_from_triangles(
+        tri_vertices, tri_normals, tri_areas, num_samples=10000, seed=42, tri_vertex_colors=tri_vertex_colors
+    )
+    np.save(mesh_pts_path, surface_pts)
+    np.save(mesh_norms_path, surface_normals)
+    print(f"  -> Sampled fresh 10k surface cloud: {surface_pts.shape} (colored={tri_vertex_colors is not None})")
 
     cad_min = surface_pts.min(axis=0).astype(np.float32)
     cad_max = surface_pts.max(axis=0).astype(np.float32)
@@ -624,7 +697,15 @@ def main():
     print(f"  -> Extracted {len(cad_feature_edges)} structural feature edges, "
           f"{len(cad_top_poly)} top polygon vertices, {len(cad_foot_centers)} floor feet.")
 
-    sym_map = {"None": 0.0, "NONE": 0.0, "C2": 1.0, "C4": 2.0, "CS": 3.0, "D2": 4.0}
+    sym_map = {
+        "None": 0.0, "NONE": 0.0,
+        "Discrete_C2_Z": 1.0, "Discrete_C2_X": 1.0, "Discrete_C2_Y": 1.0, "C2": 1.0,
+        "Discrete_C4_Z": 2.0, "C4": 2.0,
+        "Continuous_Z": 3.0, "Continuous_X": 3.0, "Continuous_Y": 3.0, "CS": 3.0,
+        "Discrete_D2": 4.0, "D2": 4.0,
+        "Discrete_D4_Z": 5.0,
+        "Octahedral_24": 6.0,
+    }
     sym_code = sym_map.get(str(symmetry_type), 0.0)
 
     # Detect whether this model is a 4-leg rectangular table frame or a general CAD object
@@ -655,6 +736,8 @@ def main():
         cad_top_poly=cad_top_poly,
         cad_foot_centers=cad_foot_centers,
         cad_meta=cad_meta,
+        cad_surface_colors=surface_colors,
+        symmetry_matrices=sym_mats_np,
     )
     blackbox_model.eval()
 
@@ -671,11 +754,13 @@ def main():
         "cad_top_poly",
         "cad_foot_centers",
         "cad_meta",
+        "cad_surface_colors",
+        "symmetry_matrices",
     ]
 
     onnx_path = os.path.join(args.output_dir, "model_obs_npu.onnx")
     named_onnx_path = os.path.join(args.output_dir, f"{args.cad_name}.onnx")
-    models_root_dir = os.path.join(project_root, "models")
+    models_root_dir = args.models_dir if args.models_dir else os.path.join(project_root, "models")
     os.makedirs(models_root_dir, exist_ok=True)
     global_named_onnx = os.path.join(models_root_dir, f"{args.cad_name}.onnx")
 
@@ -707,7 +792,7 @@ def main():
     if os.path.exists(dino_shared):
         try:
             import subprocess
-            tpl_out = os.path.join(project_root, "models", f"{args.cad_name}_templates.bin")
+            tpl_out = os.path.join(models_root_dir, f"{args.cad_name}_templates.bin")
             bake_script = os.path.join(os.path.dirname(__file__), "bake_cad_multiview_templates.py")
             canon_ply = os.path.join(active_cad_dir, f"{args.cad_name}_mesh.ply")
             cmd = [sys.executable, bake_script, "--cad-name", args.cad_name, "--out-bin", tpl_out, "--dino-onnx", dino_shared]

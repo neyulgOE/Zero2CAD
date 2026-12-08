@@ -40,6 +40,18 @@ void orthonormalizeRotation(cv::Matx33d& R) {
     R = cv::Matx33d(reinterpret_cast<const double*>(Rn.ptr<double>(0)));
 }
 
+// Fast YCrCb human skin detector to peel gripping fingers during In-Hand 360° scanning
+inline bool isHumanSkinBgr(const cv::Vec3b& bgr) noexcept {
+    const int b = bgr[0], g = bgr[1], r = bgr[2];
+    if (r <= 65 || g <= 35 || b <= 20 || r <= g || r <= b || (r - std::min(g, b)) <= 12) {
+        return false;
+    }
+    const int y  = (77 * r + 150 * g + 29 * b) >> 8;
+    const int cr = (((r - y) * 183) >> 8) + 128;
+    const int cb = (((b - y) * 144) >> 8) + 128;
+    return (y >= 45) && (cr >= 134 && cr <= 176) && (cb >= 77 && cb <= 127);
+}
+
 } // namespace
 
 ModelFreeTracker::ModelFreeTracker(int instance_id)
@@ -58,7 +70,13 @@ void ModelFreeTracker::reset() {
     _state = ModelFreeState::UNINITIALIZED;
     _frame_counter = 0;
     _fused_keyframes = 0;
+    _mesh_revision = 0;
     _lost_streak = 0;
+    _object_is_skin_toned = false;
+    _has_support_plane = false;
+    _support_plane = cv::Vec4d(0.0, 0.0, 0.0, 0.0);
+    _init_obj_radius_m = 0.08;
+    _prev_fused_t = cv::Vec3d(0.0, 0.0, 0.0);
     _R_co = cv::Matx33d::eye();
     _t_co = cv::Vec3d(0.0, 0.0, 0.5);
     _vel_t = cv::Vec3d(0.0, 0.0, 0.0);
@@ -76,6 +94,71 @@ void ModelFreeTracker::reset() {
     _last_fg_mask.release();
 }
 
+bool ModelFreeTracker::detectSupportPlane(const cv::Mat& depth_z16,
+                                            const CameraIntrinsics& intr,
+                                            const cv::Rect& obj_roi,
+                                            const cv::Vec3d& seed_cam,
+                                            cv::Vec4d& out_plane) const {
+    const int W = depth_z16.cols;
+    const int H = depth_z16.rows;
+    if (W < 32 || H < 32 || !intr.valid()) return false;
+
+    const cv::Rect inner = obj_roi & cv::Rect(0, 0, W, H);
+    const int pad_x = std::max(50, static_cast<int>(inner.width * 0.75));
+    const int pad_y = std::max(45, static_cast<int>(inner.height * 0.75));
+    const cv::Rect outer = cv::Rect(inner.x - pad_x, inner.y - pad_y,
+                                    inner.width + 2 * pad_x, inner.height + 2 * pad_y) & cv::Rect(0, 0, W, H);
+
+    std::vector<cv::Vec3d> bg_pts;
+    bg_pts.reserve(1024);
+    for (int y = outer.y; y < outer.y + outer.height; y += 5) {
+        const auto* dr = depth_z16.ptr<uint16_t>(y);
+        for (int x = outer.x; x < outer.x + outer.width; x += 5) {
+            if (inner.contains(cv::Point(x, y))) continue;
+            const uint16_t d = dr[x];
+            if (d == 0) continue;
+            const double zm = intr.compensateDepthM(d * intr.depth_scale);
+            if (zm < 0.12 || zm > 2.40) continue;
+            bg_pts.emplace_back((x - intr.principalX()) * zm / intr.fx,
+                                (y - intr.principalY()) * zm / intr.fy,
+                                zm);
+        }
+    }
+    if (bg_pts.size() < 36) return false;
+
+    int best_inliers = 0;
+    cv::Vec4d best_plane(0, 0, 0, 0);
+    const size_t n_pts = bg_pts.size();
+    for (int it = 0; it < 60; ++it) {
+        const auto& p0 = bg_pts[(it * 17) % n_pts];
+        const auto& p1 = bg_pts[(it * 31 + 11) % n_pts];
+        const auto& p2 = bg_pts[(it * 53 + 23) % n_pts];
+        cv::Vec3d n = (p1 - p0).cross(p2 - p0);
+        const double nl = cv::norm(n);
+        if (nl < 1e-5) continue;
+        n *= (1.0 / nl);
+        double d_pl = -n.dot(p0);
+        if (n.dot(seed_cam) + d_pl < 0.0) {
+            n = -n;
+            d_pl = -d_pl;
+        }
+        const double seed_height = n.dot(seed_cam) + d_pl;
+        if (seed_height < 0.010) continue; // Object seed must rise >= 10 mm above support table
+
+        int inl = 0;
+        for (const auto& bp : bg_pts) {
+            if (std::abs(n.dot(bp) + d_pl) < 0.0055) ++inl;
+        }
+        if (inl > best_inliers) {
+            best_inliers = inl;
+            best_plane = cv::Vec4d(n[0], n[1], n[2], d_pl);
+        }
+    }
+    if (best_inliers < std::max<int>(30, static_cast<int>(0.26 * n_pts))) return false;
+    out_plane = best_plane;
+    return true;
+}
+
 cv::Mat ModelFreeTracker::segmentObjectRegion(const cv::Mat& bgr,
                                               const cv::Mat& depth_z16,
                                               const CameraIntrinsics& intr,
@@ -86,28 +169,59 @@ cv::Mat ModelFreeTracker::segmentObjectRegion(const cv::Mat& bgr,
     cv::Mat mask = cv::Mat::zeros(H, W, CV_8UC1);
     if (W < 16 || H < 16 || !intr.valid()) return mask;
 
-    cv::Rect roi = hint_box.empty()
-                       ? cv::Rect(std::max(0, seed_uv.x - W / 3),
+    const bool has_box = !hint_box.empty();
+    cv::Rect roi = has_box
+                       ? (hint_box & cv::Rect(0, 0, W, H))
+                       : cv::Rect(std::max(0, seed_uv.x - W / 3),
                                   std::max(0, seed_uv.y - H / 3),
                                   std::min(W, 2 * W / 3),
-                                  std::min(H, 2 * H / 3))
-                       : (hint_box & cv::Rect(0, 0, W, H));
+                                  std::min(H, 2 * H / 3)) & cv::Rect(0, 0, W, H);
     if (roi.width < 12 || roi.height < 12) return mask;
 
-    // Find valid seed depth in 9x9 window around seed_uv
     cv::Point best_seed = seed_uv;
     double seed_z = 0.0;
-    for (int r = 0; r <= 8 && seed_z <= 0.0; ++r) {
-        for (int dy = -r; dy <= r && seed_z <= 0.0; ++dy) {
-            for (int dx = -r; dx <= r && seed_z <= 0.0; ++dx) {
-                const int ux = std::clamp(seed_uv.x + dx, roi.x, roi.x + roi.width - 1);
-                const int vy = std::clamp(seed_uv.y + dy, roi.y, roi.y + roi.height - 1);
-                const uint16_t raw = depth_z16.at<uint16_t>(vy, ux);
-                if (raw > 0) {
-                    const double zm = intr.compensateDepthM(raw * intr.depth_scale);
-                    if (zm >= 0.12 && zm <= 2.40) {
-                        seed_z = zm;
-                        best_seed = cv::Point(ux, vy);
+    if (has_box) {
+        // Scan inner 70% of drawn box and pick the closest depth cluster (p20) so background/table never wins!
+        struct SeedCand { double z; int x; int y; };
+        std::vector<SeedCand> cands;
+        const int mx = std::max(2, static_cast<int>(roi.width * 0.15));
+        const int my = std::max(2, static_cast<int>(roi.height * 0.15));
+        const cv::Rect core = cv::Rect(roi.x + mx, roi.y + my,
+                                       std::max(4, roi.width - 2 * mx),
+                                       std::max(4, roi.height - 2 * my)) & roi;
+        const int step = std::max(1, std::min(core.width, core.height) / 28);
+        for (int pass = 0; pass < 2 && cands.empty(); ++pass) {
+            for (int y = core.y; y < core.y + core.height; y += step) {
+                const auto* dr = depth_z16.ptr<uint16_t>(y);
+                const auto* cr = (!bgr.empty() && bgr.cols == W && bgr.rows == H) ? bgr.ptr<cv::Vec3b>(y) : nullptr;
+                for (int x = core.x; x < core.x + core.width; x += step) {
+                    if (dr[x] == 0) continue;
+                    if (pass == 0 && cr && isHumanSkinBgr(cr[x])) continue;
+                    const double zm = intr.compensateDepthM(dr[x] * intr.depth_scale);
+                    if (zm >= 0.12 && zm <= 2.20) cands.push_back({zm, x, y});
+                }
+            }
+        }
+        if (!cands.empty()) {
+            std::sort(cands.begin(), cands.end(), [](const SeedCand& a, const SeedCand& b) { return a.z < b.z; });
+            const size_t idx_p20 = std::min(cands.size() - 1, cands.size() / 5);
+            seed_z = cands[idx_p20].z;
+            best_seed = cv::Point(cands[idx_p20].x, cands[idx_p20].y);
+        }
+    }
+    if (seed_z <= 0.0) {
+        for (int r = 0; r <= 8 && seed_z <= 0.0; ++r) {
+            for (int dy = -r; dy <= r && seed_z <= 0.0; ++dy) {
+                for (int dx = -r; dx <= r && seed_z <= 0.0; ++dx) {
+                    const int ux = std::clamp(seed_uv.x + dx, roi.x, roi.x + roi.width - 1);
+                    const int vy = std::clamp(seed_uv.y + dy, roi.y, roi.y + roi.height - 1);
+                    const uint16_t raw = depth_z16.at<uint16_t>(vy, ux);
+                    if (raw > 0) {
+                        const double zm = intr.compensateDepthM(raw * intr.depth_scale);
+                        if (zm >= 0.12 && zm <= 2.20) {
+                            seed_z = zm;
+                            best_seed = cv::Point(ux, vy);
+                        }
                     }
                 }
             }
@@ -115,56 +229,27 @@ cv::Mat ModelFreeTracker::segmentObjectRegion(const cv::Mat& bgr,
     }
     if (seed_z <= 0.0) return mask;
 
-    // Optional dominant table-plane estimation on outer border of ROI so region growing stops cleanly at tabletop
+    const cv::Vec3d seed_cam((best_seed.x - intr.principalX()) * seed_z / intr.fx,
+                             (best_seed.y - intr.principalY()) * seed_z / intr.fy,
+                             seed_z);
     cv::Vec4d support_plane(0, 0, 0, 0);
-    bool has_plane = false;
-    {
-        std::vector<cv::Vec3d> border_pts;
-        for (int y = roi.y; y < roi.y + roi.height; y += 4) {
-            for (int x = roi.x; x < roi.x + roi.width; x += 4) {
-                if (std::abs(x - best_seed.x) < 20 && std::abs(y - best_seed.y) < 20) continue;
-                const uint16_t d = depth_z16.at<uint16_t>(y, x);
-                if (d == 0) continue;
-                const double zm = intr.compensateDepthM(d * intr.depth_scale);
-                if (zm < 0.15 || zm > 2.50) continue;
-                border_pts.emplace_back((x - intr.principalX()) * zm / intr.fx,
-                                        (y - intr.principalY()) * zm / intr.fy,
-                                        zm);
-            }
-        }
-        if (border_pts.size() >= 40) {
-            int best_inliers = 0;
-            const size_t n_bp = border_pts.size();
-            for (int it = 0; it < 45; ++it) {
-                const auto& p0 = border_pts[(it * 13) % n_bp];
-                const auto& p1 = border_pts[(it * 29 + 7) % n_bp];
-                const auto& p2 = border_pts[(it * 47 + 19) % n_bp];
-                cv::Vec3d n = (p1 - p0).cross(p2 - p0);
-                const double nl = cv::norm(n);
-                if (nl < 1e-5) continue;
-                n *= (1.0 / nl);
-                const double d_pl = -n.dot(p0);
-                // Seed point itself must lie >= 8mm above the candidate support plane!
-                const cv::Vec3d p_seed((best_seed.x - intr.principalX()) * seed_z / intr.fx,
-                                       (best_seed.y - intr.principalY()) * seed_z / intr.fy,
-                                       seed_z);
-                if (std::abs(n.dot(p_seed) + d_pl) < 0.008) continue;
+    const cv::Rect plane_inner = has_box
+                                     ? roi
+                                     : (cv::Rect(best_seed.x - 55, best_seed.y - 55, 110, 110) & cv::Rect(0, 0, W, H));
+    const bool has_plane = detectSupportPlane(depth_z16, intr, plane_inner, seed_cam, support_plane);
+    _has_support_plane = has_plane;
+    _support_plane = support_plane;
 
-                int inl = 0;
-                for (const auto& bp : border_pts) {
-                    if (std::abs(n.dot(bp) + d_pl) < 0.006) ++inl;
-                }
-                if (inl > best_inliers && inl >= static_cast<int>(0.32 * n_bp)) {
-                    best_inliers = inl;
-                    support_plane = cv::Vec4d(n[0], n[1], n[2], d_pl);
-                    has_plane = true;
-                }
-            }
-        }
-    }
+    const double est_span_m = has_box
+                                  ? std::max(roi.width / intr.fx, roi.height / intr.fy) * seed_z
+                                  : 0.11;
+    const double max_z_dev = std::clamp(1.5 * est_span_m, 0.07, 0.14);
+    const double max_rad_m = std::clamp(1.15 * est_span_m, 0.08, 0.24);
+    const double max_rad_sq = max_rad_m * max_rad_m;
 
-    // Joint Depth-Continuity + Color-Bounded BFS Region Growing from best_seed
+    // Joint Depth-Continuity + Support-Plane + Hand-Skin Guard BFS Region Growing from best_seed
     const cv::Vec3b seed_bgr = bgr.empty() ? cv::Vec3b(128, 128, 128) : bgr.at<cv::Vec3b>(best_seed.y, best_seed.x);
+    const bool seed_skin = !bgr.empty() && isHumanSkinBgr(seed_bgr);
     std::queue<cv::Point> q;
     q.push(best_seed);
     mask.at<uint8_t>(best_seed.y, best_seed.x) = 255;
@@ -187,24 +272,28 @@ cv::Mat ModelFreeTracker::segmentObjectRegion(const cv::Mat& bgr,
             const uint16_t raw_n = depth_z16.at<uint16_t>(ny, nx);
             if (raw_n == 0) continue;
             const double z_n = intr.compensateDepthM(raw_n * intr.depth_scale);
-            if (std::abs(z_n - z_cur) > 0.014 || std::abs(z_n - seed_z) > 0.22) continue;
+            if (std::abs(z_n - z_cur) > 0.010 || std::abs(z_n - seed_z) > max_z_dev) continue;
+
+            const cv::Vec3d pn((nx - intr.principalX()) * z_n / intr.fx,
+                               (ny - intr.principalY()) * z_n / intr.fy,
+                               z_n);
+            const cv::Vec3d diff_seed = pn - seed_cam;
+            if (diff_seed.dot(diff_seed) > max_rad_sq) continue;
 
             if (has_plane) {
-                const cv::Vec3d pn((nx - intr.principalX()) * z_n / intr.fx,
-                                   (ny - intr.principalY()) * z_n / intr.fy,
-                                   z_n);
-                const double dist_pl = std::abs(support_plane[0] * pn[0] +
-                                                support_plane[1] * pn[1] +
-                                                support_plane[2] * pn[2] + support_plane[3]);
-                if (dist_pl < 0.006) continue;
+                const double dist_pl = support_plane[0] * pn[0] + support_plane[1] * pn[1] +
+                                       support_plane[2] * pn[2] + support_plane[3];
+                if (dist_pl < 0.007) continue;
             }
 
             if (!bgr.empty()) {
                 const cv::Vec3b c_n = bgr.at<cv::Vec3b>(ny, nx);
+                // Prevent BFS region growing from leaking onto gripping hand/fingers during In-Hand scan!
+                if (!seed_skin && isHumanSkinBgr(c_n)) continue;
                 const int c_step = std::abs(int(c_n[0]) - int(c_cur[0])) +
                                    std::abs(int(c_n[1]) - int(c_cur[1])) +
                                    std::abs(int(c_n[2]) - int(c_cur[2]));
-                if (c_step > 135 && std::abs(z_n - z_cur) > 0.005) continue;
+                if (c_step > 135 && std::abs(z_n - z_cur) > 0.004) continue;
             }
 
             mask.at<uint8_t>(ny, nx) = 255;
@@ -214,6 +303,24 @@ cv::Mat ModelFreeTracker::segmentObjectRegion(const cv::Mat& bgr,
 
     cv::morphologyEx(mask, mask, cv::MORPH_CLOSE,
                      cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+
+    // Keep only the single connected component attached to best_seed
+    cv::Mat labels, stats, centroids;
+    const int n_comp = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
+    if (n_comp > 2) {
+        int keep_lbl = labels.at<int>(best_seed.y, best_seed.x);
+        if (keep_lbl <= 0) {
+            int best_area = 0;
+            for (int c = 1; c < n_comp; ++c) {
+                const int area = stats.at<int>(c, cv::CC_STAT_AREA);
+                if (area > best_area) { best_area = area; keep_lbl = c; }
+            }
+        }
+        if (keep_lbl > 0) {
+            cv::Mat clean_mask = (labels == keep_lbl);
+            clean_mask.convertTo(mask, CV_8UC1, 255.0);
+        }
+    }
     return mask;
 }
 
@@ -253,31 +360,32 @@ bool ModelFreeTracker::initFromMask(const RgbdFrame& frame, const cv::Mat& fg_ma
     }
     if (pts_cam.size() < 40) return false;
 
-    // Robust median centroid in camera space for canonical initial object origin
+    // Volumetric 3D center initialization: shift along camera Z into true interior of object!
     std::vector<double> xs, ys, zs;
     xs.reserve(pts_cam.size()); ys.reserve(pts_cam.size()); zs.reserve(pts_cam.size());
     for (const auto& p : pts_cam) {
         xs.push_back(p[0]); ys.push_back(p[1]); zs.push_back(p[2]);
     }
-    auto med = [](std::vector<double>& v) {
-        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
-        return v[v.size() / 2];
-    };
-    _t_co = cv::Vec3d(med(xs), med(ys), med(zs));
+    std::sort(xs.begin(), xs.end());
+    std::sort(ys.begin(), ys.end());
+    std::sort(zs.begin(), zs.end());
+    const size_t n_pts = pts_cam.size();
+    const double x_med = xs[n_pts / 2];
+    const double y_med = ys[n_pts / 2];
+    const double z_front = zs[n_pts / 2];
+    const double span_x = std::max(0.02, xs[(n_pts * 9) / 10] - xs[n_pts / 10]);
+    const double span_y = std::max(0.02, ys[(n_pts * 9) / 10] - ys[n_pts / 10]);
+    const double span_xy = std::min(span_x, span_y);
+    const double depth_push = std::clamp(0.45 * span_xy, 0.015, 0.075);
+
+    _t_co = cv::Vec3d(x_med, y_med, z_front + depth_push);
     _R_co = cv::Matx33d::eye();
     _label = label;
+    _init_obj_radius_m = std::clamp(0.65 * std::max({span_x, span_y, 0.06}), 0.045, 0.22);
+    _prev_fused_t = _t_co;
 
-    // Estimate initial span to scale Object-Centric TSDF voxel size cleanly (volume = 2.4x initial span)
-    cv::Vec3d mn(1e9, 1e9, 1e9), mx(-1e9, -1e9, -1e9);
-    for (const auto& p : pts_cam) {
-        const cv::Vec3d po = p - _t_co;
-        if (cv::norm(po) > 0.35) continue;
-        for (int k = 0; k < 3; ++k) {
-            mn[k] = std::min(mn[k], po[k]);
-            mx[k] = std::max(mx[k], po[k]);
-        }
-    }
-    const double init_span = std::max({0.06, mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]});
+    // Scale Object-Centric TSDF voxel cleanly around volumetric center (volume = 2.4x object extent)
+    const double init_span = std::max({0.06, span_x, span_y, 2.0 * depth_push});
     const double adaptive_voxel = std::clamp((init_span * 2.4) / _cfg.tsdf_resolution, 0.0012, 0.006);
     _tsdf.reset(_cfg.tsdf_resolution, adaptive_voxel);
 
@@ -286,8 +394,8 @@ bool ModelFreeTracker::initFromMask(const RgbdFrame& frame, const cv::Mat& fg_ma
     _tsdf.extractSurfaceCloud(_model_pts, _model_normals, &_bbox_min_obj, &_bbox_max_obj, 1);
     if (_model_pts.empty()) {
         // Fallback direct point cloud if 1-frame TSDF zero-crossing needs >=2 weight
-        _bbox_min_obj = mn;
-        _bbox_max_obj = mx;
+        _bbox_min_obj = cv::Vec3d(-0.5 * span_x, -0.5 * span_y, -depth_push);
+        _bbox_max_obj = cv::Vec3d( 0.5 * span_x,  0.5 * span_y,  depth_push);
         const size_t step = std::max<size_t>(1, pts_cam.size() / 1500);
         for (size_t i = 0; i < pts_cam.size(); i += step) {
             const cv::Vec3d po = pts_cam[i] - _t_co;
@@ -295,9 +403,21 @@ bool ModelFreeTracker::initFromMask(const RgbdFrame& frame, const cv::Mat& fg_ma
             _model_normals.emplace_back(0.0f, 0.0f, -1.0f);
         }
     }
-    _obj_diag_m = std::max(0.05, cv::norm(_bbox_max_obj - _bbox_min_obj));
+    _obj_diag_m = std::clamp(cv::norm(_bbox_max_obj - _bbox_min_obj), 0.05, 2.6 * _init_obj_radius_m);
 
     if (!frame.rgb.empty()) {
+        int skin_px = 0, fg_px = 0;
+        for (int y = 0; y < fg_mask_u8.rows; y += 2) {
+            const auto* mr = fg_mask_u8.ptr<uint8_t>(y);
+            const auto* cr = frame.rgb.ptr<cv::Vec3b>(y);
+            for (int x = 0; x < fg_mask_u8.cols; x += 2) {
+                if (mr[x] > 0) {
+                    ++fg_px;
+                    if (isHumanSkinBgr(cr[x])) ++skin_px;
+                }
+            }
+        }
+        _object_is_skin_toned = (fg_px > 0 && skin_px * 100 >= fg_px * 45);
         _contour_opt.updateAppearanceModel(frame.rgb, fg_mask_u8);
         cv::Mat gray;
         cv::cvtColor(frame.rgb, gray, cv::COLOR_BGR2GRAY);
@@ -308,6 +428,7 @@ bool ModelFreeTracker::initFromMask(const RgbdFrame& frame, const cv::Mat& fg_ma
 
     _fused_view_dirs_obj.push_back(cv::Vec3d(0.0, 0.0, -1.0));
     _fused_keyframes = 1;
+    _mesh_revision = 1;
     _last_fg_mask = fg_mask_u8.clone();
     _state = ModelFreeState::TRACKING;
     return true;
@@ -321,34 +442,47 @@ cv::Mat ModelFreeTracker::segmentForegroundNearPose(const cv::Mat& bgr,
     const int W = depth_z16.cols;
     const int H = depth_z16.rows;
     cv::Mat mask = cv::Mat::zeros(H, W, CV_8UC1);
-    const double radius_m = std::max(0.05, 0.68 * _obj_diag_m);
+    const double radius_m = std::clamp(std::min(0.68 * _obj_diag_m, 1.45 * _init_obj_radius_m), 0.045, 0.25);
     const double radius_sq = radius_m * radius_m;
 
     const cv::Vec3d c_obj = 0.5 * (_bbox_min_obj + _bbox_max_obj);
     const cv::Vec3d c_cam = R * c_obj + t;
     if (c_cam[2] <= 0.10) return mask;
 
-    const double px_rad = std::max(32.0, radius_m * intr.fx / c_cam[2] * 1.25);
+    const double px_rad = std::max(28.0, radius_m * intr.fx / c_cam[2] * 1.25);
     const int u0 = std::max(0, static_cast<int>(c_cam[0] * intr.fx / c_cam[2] + intr.principalX() - px_rad));
     const int u1 = std::min(W, static_cast<int>(c_cam[0] * intr.fx / c_cam[2] + intr.principalX() + px_rad));
     const int v0 = std::max(0, static_cast<int>(c_cam[1] * intr.fy / c_cam[2] + intr.principalY() - px_rad));
     const int v1 = std::min(H, static_cast<int>(c_cam[1] * intr.fy / c_cam[2] + intr.principalY() + px_rad));
 
+    const bool check_color = (!bgr.empty() && bgr.cols == W && bgr.rows == H);
     const cv::Matx33d R_oc = R.t();
     for (int y = v0; y < v1; ++y) {
         const auto* dr = depth_z16.ptr<uint16_t>(y);
+        const auto* cr = check_color ? bgr.ptr<cv::Vec3b>(y) : nullptr;
         auto* mr = mask.ptr<uint8_t>(y);
         for (int x = u0; x < u1; ++x) {
             if (dr[x] == 0) continue;
+            // Reject gripping fingers & low-posterior background contact during In-Hand 360° rotation!
+            if (cr && !_object_is_skin_toned && isHumanSkinBgr(cr[x])) {
+                if (!_contour_opt.hasAppearanceModel() || _contour_opt.lookupFgProb(cr[x]) < 0.58f) {
+                    continue;
+                }
+            }
             const double zm = intr.compensateDepthM(dr[x] * intr.depth_scale);
             const cv::Vec3d pc((x - intr.principalX()) * zm / intr.fx,
                                (y - intr.principalY()) * zm / intr.fy,
                                zm);
+            if (_has_support_plane) {
+                const double dist_pl = _support_plane[0] * pc[0] + _support_plane[1] * pc[1] +
+                                       _support_plane[2] * pc[2] + _support_plane[3];
+                if (dist_pl < 0.007) continue;
+            }
             const cv::Vec3d d_center = pc - c_cam;
             if (d_center.dot(d_center) > radius_sq) continue;
 
             const cv::Vec3d po = R_oc * (pc - t);
-            const double margin = 0.020;
+            const double margin = 0.015;
             if (po[0] >= _bbox_min_obj[0] - margin && po[0] <= _bbox_max_obj[0] + margin &&
                 po[1] >= _bbox_min_obj[1] - margin && po[1] <= _bbox_max_obj[1] + margin &&
                 po[2] >= _bbox_min_obj[2] - margin && po[2] <= _bbox_max_obj[2] + margin) {
@@ -356,7 +490,21 @@ cv::Mat ModelFreeTracker::segmentForegroundNearPose(const cv::Mat& bgr,
             }
         }
     }
-    (void)bgr;
+
+    // Keep only the largest connected foreground component to reject stray desk/background fragments
+    cv::Mat labels, stats, centroids;
+    const int n_comp = cv::connectedComponentsWithStats(mask, labels, stats, centroids, 8, CV_32S);
+    if (n_comp > 2) {
+        int best_lbl = -1, best_area = 0;
+        for (int c = 1; c < n_comp; ++c) {
+            const int area = stats.at<int>(c, cv::CC_STAT_AREA);
+            if (area > best_area) { best_area = area; best_lbl = c; }
+        }
+        if (best_lbl > 0 && best_area >= 40) {
+            cv::Mat clean_mask = (labels == best_lbl);
+            clean_mask.convertTo(mask, CV_8UC1, 255.0);
+        }
+    }
     return mask;
 }
 
@@ -396,6 +544,7 @@ void ModelFreeTracker::seedOpticalFlowPoints(const cv::Mat& gray,
 }
 
 bool ModelFreeTracker::trackPyrLKAndPnP(const cv::Mat& gray,
+                                        const cv::Mat& depth_z16,
                                         const CameraIntrinsics& intr,
                                         cv::Matx33d& io_R,
                                         cv::Vec3d& io_t,
@@ -415,7 +564,7 @@ bool ModelFreeTracker::trackPyrLKAndPnP(const cv::Mat& gray,
     std::vector<cv::Point3f> good_3d;
     for (size_t i = 0; i < _flow_pts_2d.size(); ++i) {
         if (!st_fwd[i] || !st_bwd[i]) continue;
-        if (cv::norm(_flow_pts_2d[i] - back_pts[i]) > 1.5f) continue;
+        if (cv::norm(_flow_pts_2d[i] - back_pts[i]) > 1.2f) continue;
         if (next_pts[i].x < 2 || next_pts[i].x >= gray.cols - 2 ||
             next_pts[i].y < 2 || next_pts[i].y >= gray.rows - 2) continue;
         good_2d.push_back(next_pts[i]);
@@ -425,6 +574,135 @@ bool ModelFreeTracker::trackPyrLKAndPnP(const cv::Mat& gray,
     _flow_pts_2d = good_2d;
     _flow_pts_obj = good_3d;
     if (good_2d.size() < 6) return false;
+
+    // Upgrade to 3D-3D Rigid RANSAC + Kabsch using live Depth (immune to planar PnP ambiguity!)
+    if (!depth_z16.empty() && intr.valid()) {
+        struct Pair3D { cv::Vec3d obj; cv::Vec3d cam; };
+        std::vector<Pair3D> pairs;
+        pairs.reserve(good_2d.size());
+        for (size_t i = 0; i < good_2d.size(); ++i) {
+            const int u = static_cast<int>(std::round(good_2d[i].x));
+            const int v = static_cast<int>(std::round(good_2d[i].y));
+            double zs[9];
+            int z_cnt = 0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int yy = std::clamp(v + dy, 0, depth_z16.rows - 1);
+                const auto* dr = depth_z16.ptr<uint16_t>(yy);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int xx = std::clamp(u + dx, 0, depth_z16.cols - 1);
+                    if (dr[xx] > 0) {
+                        const double zm = intr.compensateDepthM(dr[xx] * intr.depth_scale);
+                        if (zm >= 0.12 && zm <= 2.40) zs[z_cnt++] = zm;
+                    }
+                }
+            }
+            if (z_cnt == 0) continue;
+            std::sort(zs, zs + z_cnt);
+            const double zm = zs[z_cnt / 2];
+            const cv::Vec3d p_cam((good_2d[i].x - intr.principalX()) * zm / intr.fx,
+                                  (good_2d[i].y - intr.principalY()) * zm / intr.fy,
+                                  zm);
+            if (_has_support_plane) {
+                const double dist_pl = _support_plane[0] * p_cam[0] + _support_plane[1] * p_cam[1] +
+                                       _support_plane[2] * p_cam[2] + _support_plane[3];
+                if (dist_pl < 0.005) continue;
+            }
+            pairs.push_back({cv::Vec3d(good_3d[i].x, good_3d[i].y, good_3d[i].z), p_cam});
+        }
+
+        if (pairs.size() >= 6) {
+            auto solveKabsch = [&](const std::vector<int>& idxs, cv::Matx33d& R_out, cv::Vec3d& t_out) -> bool {
+                const size_t k = idxs.size();
+                if (k < 3) return false;
+                cv::Vec3d mu_o(0, 0, 0), mu_c(0, 0, 0);
+                for (int idx : idxs) {
+                    mu_o += pairs[idx].obj;
+                    mu_c += pairs[idx].cam;
+                }
+                mu_o *= (1.0 / static_cast<double>(k));
+                mu_c *= (1.0 / static_cast<double>(k));
+
+                cv::Matx33d H_cov = cv::Matx33d::zeros();
+                for (int idx : idxs) {
+                    const cv::Vec3d ao = pairs[idx].obj - mu_o;
+                    const cv::Vec3d bc = pairs[idx].cam - mu_c;
+                    H_cov += cv::Matx33d(
+                        ao[0] * bc[0], ao[0] * bc[1], ao[0] * bc[2],
+                        ao[1] * bc[0], ao[1] * bc[1], ao[1] * bc[2],
+                        ao[2] * bc[0], ao[2] * bc[1], ao[2] * bc[2]);
+                }
+                cv::Mat U, S, Vt;
+                cv::SVDecomp(cv::Mat(H_cov), S, U, Vt);
+                cv::Mat Rm = Vt.t() * U.t();
+                if (cv::determinant(Rm) < 0.0) {
+                    cv::Mat V = Vt.t();
+                    V.col(2) *= -1.0;
+                    Rm = V * U.t();
+                }
+                R_out = cv::Matx33d(reinterpret_cast<const double*>(Rm.ptr<double>(0)));
+                t_out = mu_c - R_out * mu_o;
+                return std::isfinite(t_out[0]) && std::isfinite(t_out[1]) && std::isfinite(t_out[2]);
+            };
+
+            const int M = static_cast<int>(pairs.size());
+            std::vector<int> best_inliers;
+            double best_err_sum = 1e9;
+            cv::Matx33d best_R = io_R;
+            cv::Vec3d best_t = io_t;
+
+            for (int it = 0; it < 120; ++it) {
+                const int i0 = (it * 7) % M;
+                const int i1 = (it * 13 + 3) % M;
+                const int i2 = (it * 29 + 5) % M;
+                if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+
+                const double d01_o = cv::norm(pairs[i0].obj - pairs[i1].obj);
+                const double d12_o = cv::norm(pairs[i1].obj - pairs[i2].obj);
+                const double d20_o = cv::norm(pairs[i2].obj - pairs[i0].obj);
+                if (d01_o < 0.008 || d12_o < 0.008 || d20_o < 0.008) continue;
+
+                const double d01_c = cv::norm(pairs[i0].cam - pairs[i1].cam);
+                const double d12_c = cv::norm(pairs[i1].cam - pairs[i2].cam);
+                const double d20_c = cv::norm(pairs[i2].cam - pairs[i0].cam);
+                if (std::abs(d01_o - d01_c) > 0.006 ||
+                    std::abs(d12_o - d12_c) > 0.006 ||
+                    std::abs(d20_o - d20_c) > 0.006) {
+                    continue;
+                }
+
+                cv::Matx33d Rc;
+                cv::Vec3d tc;
+                if (!solveKabsch({i0, i1, i2}, Rc, tc)) continue;
+
+                std::vector<int> inl;
+                double err_sum = 0.0;
+                for (int j = 0; j < M; ++j) {
+                    const double e = cv::norm(Rc * pairs[j].obj + tc - pairs[j].cam);
+                    if (e < 0.006) {
+                        inl.push_back(j);
+                        err_sum += e;
+                    }
+                }
+                if (inl.size() > best_inliers.size() ||
+                    (inl.size() == best_inliers.size() && err_sum < best_err_sum)) {
+                    best_inliers = std::move(inl);
+                    best_err_sum = err_sum;
+                    best_R = Rc;
+                    best_t = tc;
+                }
+            }
+
+            if (best_inliers.size() >= 5 && solveKabsch(best_inliers, best_R, best_t)) {
+                orthonormalizeRotation(best_R);
+                if (cv::norm(best_t - io_t) < 0.16) {
+                    io_R = best_R;
+                    io_t = best_t;
+                    if (out_inliers) *out_inliers = static_cast<int>(best_inliers.size());
+                    return true;
+                }
+            }
+        }
+    }
 
     const cv::Mat K = (cv::Mat_<double>(3, 3) <<
         intr.fx, 0.0, intr.principalX(),
@@ -465,6 +743,10 @@ bool ModelFreeTracker::refineJointIcpAndContour(const cv::Mat& bgr,
     const double cx = intr.principalX();
     const double cy = intr.principalY();
 
+    const cv::Matx33d R_prior = io_R;
+    const cv::Vec3d t_prior = io_t;
+    const cv::Vec3d c_obj = 0.5 * (_bbox_min_obj + _bbox_max_obj);
+
     cv::Matx33d R = io_R;
     cv::Vec3d t = io_t;
     double rmse = 0.0;
@@ -475,7 +757,7 @@ bool ModelFreeTracker::refineJointIcpAndContour(const cv::Mat& bgr,
         cv::Matx<double, 6, 6> H_icp = cv::Matx<double, 6, 6>::zeros();
         cv::Vec<double, 6> b_icp = cv::Vec<double, 6>::all(0.0);
 
-        const cv::Vec3d pivot_cam = t;
+        const cv::Vec3d pivot_cam = R * c_obj + t;
         double sq_sum = 0.0;
         int cnt = 0;
 
@@ -540,10 +822,34 @@ bool ModelFreeTracker::refineJointIcpAndContour(const cv::Mat& bgr,
 
         out_obs = analyzeHessianSchur6x6(H_icp, _obj_diag_m, cnt);
         const double depth_cov = std::clamp(static_cast<double>(cnt) / 180.0, 0.0, 1.0);
-        const double w_m3t = (depth_cov < 0.65) ? 1.5 : 0.45;
+        const double w_m3t = (depth_cov < 0.50) ? 0.35 : 0.10;
 
         cv::Matx<double, 6, 6> H_joint = H_icp + w_m3t * sys_m3t.H;
         cv::Vec<double, 6> b_joint = b_icp + w_m3t * sys_m3t.b;
+
+        // Soft MAP prior pulling unobservable / flat-face degenerate Schur axes toward PyrLK Kabsch prior!
+        const cv::Vec3d dw_pr = so3Log(R_prior * R.t());
+        const cv::Vec3d dt_pr = (t_prior - t) + (R_prior * c_obj - R * c_obj);
+        for (int a = 0; a < 3; ++a) {
+            if (out_obs.rot_obs[a] < 0.18) {
+                const double lam = 1.2 * (0.20 - out_obs.rot_obs[a]) / 0.20 + 0.15;
+                const cv::Vec3d& ax = out_obs.rot_axes[a];
+                const double proj = ax.dot(dw_pr);
+                for (int ri = 0; ri < 3; ++ri) {
+                    b_joint[ri] += lam * ax[ri] * proj;
+                    for (int ci = 0; ci < 3; ++ci) H_joint(ri, ci) += lam * ax[ri] * ax[ci];
+                }
+            }
+            if (out_obs.trans_obs[a] < 0.18) {
+                const double lam = 250.0 * (0.20 - out_obs.trans_obs[a]) / 0.20 + 40.0;
+                const cv::Vec3d& ax = out_obs.trans_axes[a];
+                const double proj = ax.dot(dt_pr);
+                for (int ri = 0; ri < 3; ++ri) {
+                    b_joint[3 + ri] += lam * ax[ri] * proj;
+                    for (int ci = 0; ci < 3; ++ci) H_joint(3 + ri, 3 + ci) += lam * ax[ri] * ax[ci];
+                }
+            }
+        }
 
         // Selective degenerate-subspace Tikhonov damping along weak Schur axes
         for (int k = 0; k < 6; ++k) {
@@ -560,8 +866,9 @@ bool ModelFreeTracker::refineJointIcpAndContour(const cv::Mat& bgr,
         const double tn = cv::norm(dt);
         if (tn > 0.03) dt *= (0.03 / tn);
 
-        R = so3Exp(dw) * R;
-        t = t + dt;
+        const cv::Matx33d dR = so3Exp(dw);
+        R = dR * R;
+        t = pivot_cam + dR * (t - pivot_cam) + dt;
         orthonormalizeRotation(R);
 
         inliers = cnt;
@@ -632,7 +939,7 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
     orthonormalizeRotation(R_pred);
 
     int flow_inliers = 0;
-    const bool ok_flow = trackPyrLKAndPnP(gray, intr, R_pred, t_pred, &flow_inliers);
+    const bool ok_flow = trackPyrLKAndPnP(gray, frame.depth_z16, intr, R_pred, t_pred, &flow_inliers);
 
     // Periodic or drift-correcting f2m anchor check against Object-Centric Landmark Bank
     if (!ok_flow || (_frame_counter % 8 == 0 && _landmark_bank.size() >= 16)) {
@@ -648,7 +955,7 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
             search_roi = cv::Rect(cu - r_px, cv_y - r_px, 2 * r_px, 2 * r_px);
         }
         if (_landmark_bank.relocalizeOrAnchorPose(gray, frame.depth_z16, intr, R_f2m, t_f2m, &f2m_inl, search_roi)) {
-            if (!ok_flow || cv::norm(t_f2m - _t_co) < std::max(0.10, 0.8 * _obj_diag_m)) {
+            if (!ok_flow || (f2m_inl >= 12 && cv::norm(t_f2m - t_pred) < 0.04)) {
                 R_pred = R_f2m;
                 t_pred = t_f2m;
             }
@@ -685,14 +992,19 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
         return ObjectPose{};
     }
 
-    // Observability-gated SE(3) velocity update (zeros velocity along unobservable axes!)
+    // Observability-gated SE(3) velocity update (damped + deadband at rest to eliminate drift!)
     cv::Vec3d raw_vt = t_pred - _t_co;
     cv::Vec3d raw_vw = so3Log(R_pred * _R_co.t());
     if (obs.has_weak_rot_axis) {
         raw_vw -= raw_vw.dot(obs.weak_axis_cam) * obs.weak_axis_cam;
     }
-    _vel_t = 0.55 * _vel_t + 0.35 * raw_vt;
-    _vel_w = 0.50 * _vel_w + 0.30 * raw_vw;
+    if (cv::norm(raw_vt) < 0.002 && cv::norm(raw_vw) < 0.0175) {
+        _vel_t *= 0.2;
+        _vel_w *= 0.2;
+    } else {
+        _vel_t = 0.25 * _vel_t + 0.25 * raw_vt;
+        _vel_w = 0.20 * _vel_w + 0.20 * raw_vw;
+    }
 
     _R_co = R_pred;
     _t_co = t_pred;
@@ -701,8 +1013,9 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
     _last_obs = obs;
     _last_fg_mask = fg_mask;
 
-    // ── Schur Map-Growth Gate & Live Object-Centric TSDF Update ─────────────
-    if (_cfg.enable_live_tsdf && rmse_m <= 0.010 && icp_inliers >= 32) {
+    // ── Strict Schur Map-Growth Gate & Live Object-Centric TSDF Update ───────
+    if (_cfg.enable_live_tsdf && rmse_m <= 0.0055 && icp_inliers >= 40 &&
+        jump_t < 0.025 && jump_r_deg < 10.0) {
         cv::Vec3d view_dir_obj = -(_R_co.t() * _t_co);
         const double vl = cv::norm(view_dir_obj);
         if (vl > 1e-6) view_dir_obj *= (1.0 / vl);
@@ -712,25 +1025,28 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
             const double c = std::clamp(view_dir_obj.dot(vd), -1.0, 1.0);
             min_angle_deg = std::min(min_angle_deg, std::acos(c) * (180.0 / 3.14159265358979323846));
         }
+        const double trans_parallax = cv::norm(_t_co - _prev_fused_t);
 
-        if (min_angle_deg >= _cfg.map_growth_angle_deg || _fused_keyframes < 3) {
+        if (min_angle_deg >= _cfg.map_growth_angle_deg || trans_parallax >= 0.035 || _fused_keyframes < 3) {
             _tsdf.integrateFrame(frame.rgb, frame.depth_z16, fg_mask, intr, _R_co, _t_co);
             if (_cfg.enable_visual_hull && (_fused_keyframes % 3 == 0)) {
                 _tsdf.carveVisualHull(fg_mask, intr, _R_co, _t_co, 4);
             }
             _tsdf.extractSurfaceCloud(_model_pts, _model_normals, &_bbox_min_obj, &_bbox_max_obj, 2);
-            _obj_diag_m = std::max(0.05, cv::norm(_bbox_max_obj - _bbox_min_obj));
+            _obj_diag_m = std::clamp(cv::norm(_bbox_max_obj - _bbox_min_obj), 0.05, 2.6 * _init_obj_radius_m);
 
             if (!gray.empty()) {
                 _landmark_bank.harvestKeypoints(gray, frame.depth_z16, fg_mask, intr, _R_co, _t_co, _frame_counter);
                 _contour_opt.updateAppearanceModel(frame.rgb, fg_mask);
             }
             _fused_view_dirs_obj.push_back(view_dir_obj);
+            _prev_fused_t = _t_co;
             ++_fused_keyframes;
+            ++_mesh_revision;
         }
     }
 
-    if (_flow_pts_2d.size() < 28 && !gray.empty()) {
+    if (_flow_pts_2d.size() < 36 && !gray.empty()) {
         seedOpticalFlowPoints(gray, frame.depth_z16, fg_mask, intr, _R_co, _t_co);
     }
     _prev_gray = gray;

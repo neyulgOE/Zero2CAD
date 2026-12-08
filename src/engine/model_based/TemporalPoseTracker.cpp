@@ -90,6 +90,30 @@ void TemporalPoseTracker::reset() noexcept
     _kpts_3d_cad.clear();
     _color_post_lut.clear();
     _color_model_valid = false;
+    _landmark_bank.clear();
+    _contour_opt.reset();
+    _frozen_reid_pose = ObjectPose{};
+    _occluded_frames = 0;
+    _f2m_locked = false;
+}
+
+void TemporalPoseTracker::enterOccludedMemory() noexcept
+{
+    if (_track_pose.valid) {
+        _frozen_reid_pose = _track_pose;
+    }
+    _state = TrackState::LOST;
+    _confirm_streak = 0;
+    _lost_streak = 0;
+    _weak_frames = 0;
+    _fs_violation_streak = 0;
+    _vel_trans_cam = cv::Vec3d(0.0, 0.0, 0.0);
+    _vel_omega_cam = cv::Vec3d(0.0, 0.0, 0.0);
+    _kpts_2d.clear();
+    _kpts_3d_cad.clear();
+    _prev_gray.release();
+    _occluded_frames = 0;
+    // Intentionally preserve _landmark_bank, _contour_opt, _color_post_lut & _frozen_reid_pose for instant Re-ID!
 }
 
 double TemporalPoseTracker::symmetryAwareRotationDiffDeg(const cv::Matx33d& R_prev,
@@ -307,6 +331,61 @@ void TemporalPoseTracker::buildColorAppearanceModel(const cv::Mat& rgb,
         _color_post_lut.clear();
         _color_model_valid = false;
     }
+    // Also update DLR M3T 2D Region Contour posterior model for shiny/transparent edge locking!
+    _contour_opt.updateAppearanceModel(rgb, clean_fg);
+}
+
+void TemporalPoseTracker::harvestCanonicalLandmarks(const cv::Mat& gray,
+                                                    const cv::Mat& rgb,
+                                                    const cv::Mat& depth_z16,
+                                                    const ObjectPose& pose,
+                                                    const CameraIntrinsics& intr,
+                                                    const PoseRefinerCallbacks& cb)
+{
+    if (_is_floor_standing || gray.empty() || depth_z16.empty() || !pose.valid || !cb.getVisibleCadPoints) {
+        return;
+    }
+    const int w = gray.cols;
+    const int h = gray.rows;
+    const double fx = (intr.fx > 100.0) ? intr.fx : 608.215;
+    const double fy = (intr.fy > 100.0) ? intr.fy : 608.128;
+    const double cx = (intr.ppx > 10.0) ? intr.ppx : ((intr.cx > 10.0) ? intr.cx : 0.5 * w);
+    const double cy = (intr.ppy > 10.0) ? intr.ppy : ((intr.cy > 10.0) ? intr.cy : 0.5 * h);
+
+    std::vector<cv::Vec3d> vis_pts;
+    cb.getVisibleCadPoints(pose, intr, w, h, vis_pts);
+    if (vis_pts.size() < 20) return;
+
+    cv::Mat fg_mask = cv::Mat::zeros(h, w, CV_8UC1);
+    for (const auto& vp : vis_pts) {
+        const cv::Vec3d pc = pose.R * vp + pose.t;
+        if (pc[2] <= 0.10) continue;
+        const int ui = static_cast<int>(std::round(fx * pc[0] / pc[2] + cx));
+        const int vi = static_cast<int>(std::round(fy * pc[1] / pc[2] + cy));
+        if (ui >= 3 && ui < w - 3 && vi >= 3 && vi < h - 3) {
+            cv::circle(fg_mask, cv::Point(ui, vi), 3, cv::Scalar(255), -1);
+        }
+    }
+    if (_color_model_valid && _color_post_lut.size() == 65536 &&
+        !rgb.empty() && rgb.size() == gray.size() && rgb.type() == CV_8UC3) {
+        cv::Rect mbb = cv::boundingRect(fg_mask);
+        if (mbb.width > 6 && mbb.height > 6) {
+            cv::Mat lab_sub;
+            cv::cvtColor(rgb(mbb), lab_sub, cv::COLOR_BGR2Lab);
+            for (int y = 0; y < mbb.height; ++y) {
+                const cv::Vec3b* lrow = lab_sub.ptr<cv::Vec3b>(y);
+                uint8_t* mrow = fg_mask.ptr<uint8_t>(mbb.y + y) + mbb.x;
+                for (int x = 0; x < mbb.width; ++x) {
+                    if (mrow[x] == 0) continue;
+                    const int idx = (((lrow[x][0] >> 4) << 6) | (lrow[x][1] >> 2)) << 6 | (lrow[x][2] >> 2);
+                    if (_color_post_lut[idx] < 96) mrow[x] = 0;
+                }
+            }
+        }
+    }
+    if (cv::countNonZero(fg_mask) < 80) return;
+    _landmark_bank.harvestKeypoints(gray, depth_z16, fg_mask, intr, pose.R, pose.t, _tracked_frames,
+                                    std::clamp(0.025 * _cad_diag_m, 0.003, 0.008));
 }
 
 void TemporalPoseTracker::seedKeypoints2D(const cv::Mat& gray,
@@ -671,6 +750,7 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
     cand.sparse_depth_fallback = (out_local_fg.size() < 250);
 
     bool pnp_used = false;
+    bool f2m_used = false;
     if (!curr_gray.empty() && !_is_floor_standing) {
         cv::Matx33d R_pnp = cand.R;
         cv::Vec3d t_pnp = cand.t;
@@ -682,6 +762,27 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
                 cand.R = R_pnp;
                 cand.t = t_pnp;
                 pnp_used = true;
+            }
+        }
+
+        // 2a-bis. Hybrid f2m Canonical Texture Anchor (eliminates SO(2) rotational drift on printed cups/cans!)
+        if ((!pnp_used || (_tracked_frames % 8 == 0)) && _landmark_bank.size() >= 12) {
+            cv::Matx33d R_f2m = cand.R;
+            cv::Vec3d t_f2m = cand.t;
+            int f2m_inl = 0;
+            const cv::Rect search_roi(x0, y0, roi_w, roi_h);
+            if (_landmark_bank.relocalizeOrAnchorPose(curr_gray, depth_z16, intr, R_f2m, t_f2m, &f2m_inl, search_roi) &&
+                f2m_inl >= 6) {
+                ObjectPose f2m_probe = cand;
+                f2m_probe.R = R_f2m;
+                f2m_probe.t = t_f2m;
+                if (passesPoseJumpGuard(f2m_probe)) {
+                    cand.R = R_f2m;
+                    cand.t = t_f2m;
+                    pnp_used = true;
+                    f2m_used = true;
+                    _f2m_locked = true;
+                }
             }
         }
     }
@@ -722,9 +823,22 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
     }
 
     double sil_cost = 0.0;
-    if (cb.runLocalSilhouette && !_is_floor_standing && !rgb.empty() && eta_depth < 0.65) {
-        sil_cost = cb.runLocalSilhouette(rgb, depth_z16, _floor_plane, _has_floor, cand, intr);
+    if (!_is_floor_standing && !rgb.empty() && eta_depth < 0.72) {
+        // DLR M3T-style differentiable 2D Region Contour lines lock glossy/transparent edges (e.g. CHINSU, clear plastic)
+        if (_contour_opt.hasAppearanceModel() && cb.cad_surface_pts && !cb.cad_surface_pts->empty()) {
+            cv::Matx33d R_m3t = cand.R;
+            cv::Vec3d t_m3t = cand.t;
+            const int valid_lines = _contour_opt.refinePoseContourOnly(rgb, *cb.cad_surface_pts, R_m3t, t_m3t, intr, 3);
+            if (valid_lines >= 12 && cv::norm(t_m3t - cand.t) <= std::max(0.030, 0.18 * diag)) {
+                cand.R = R_m3t;
+                cand.t = t_m3t;
+            }
+        }
+        if (cb.runLocalSilhouette && eta_depth < 0.65) {
+            sil_cost = cb.runLocalSilhouette(rgb, depth_z16, _floor_plane, _has_floor, cand, intr);
+        }
     }
+    (void)f2m_used;
 
     if (cb.finalizeGeometry) {
         cb.finalizeGeometry(cand, intr, w, h);
@@ -741,11 +855,11 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
         return false;
     }
 
-    // Tracking Sanity Watchdog: exit if quality degrades 3 frames in a row
+    // Tracking Sanity Watchdog: transition into OCCLUDED_MEMORY (preserving Re-ID bank!) if quality degrades
     const bool weak_frame = (sil_cost > 6.8) || (cand.inliers_count < 24 && cand.confidence < 0.58f);
     _weak_frames = weak_frame ? (_weak_frames + 1) : 0;
     if (_weak_frames >= 3) {
-        reset();
+        enterOccludedMemory();
         return false;
     }
 
@@ -775,11 +889,17 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
     }
 
     if (_fs_violation_streak >= kFsMaxStreak) {
-        reset();
+        enterOccludedMemory();
         out_pose = ObjectPose{};
         out_pose.valid = false;
         out_pose.method = "watchdog_freespace_reset";
         return false;
+    }
+
+    // Periodically expand Object-Centric 3D Landmark Bank on novel high-confidence views
+    if (!curr_gray.empty() && !_is_floor_standing && (_tracked_frames % 10 == 0) &&
+        cand.confidence >= 0.72f && cand.rmse_m <= 0.009) {
+        harvestCanonicalLandmarks(curr_gray, rgb, depth_z16, cand, intr, cb);
     }
 
     // Re-seed 2D keypoints whenever count drops below 25 or after a weak-axis 360° snap
@@ -899,13 +1019,134 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
     return true;
 }
 
+bool TemporalPoseTracker::tryRelocalizeFromMemory(const cv::Mat& rgb,
+                                                  const cv::Mat& depth_z16,
+                                                  const CameraIntrinsics& intr,
+                                                  const PoseRefinerCallbacks& cb,
+                                                  ObjectPose& out_pose,
+                                                  std::vector<cv::Vec3f>& out_local_fg)
+{
+    out_local_fg.clear();
+    if (!hasOccludedMemory() || rgb.empty() || depth_z16.empty() || _is_floor_standing) {
+        return false;
+    }
+    ++_occluded_frames;
+
+    cv::Mat gray;
+    if (rgb.channels() == 3) cv::cvtColor(rgb, gray, cv::COLOR_BGR2GRAY);
+    else gray = rgb;
+
+    cv::Matx33d R_reloc = _frozen_reid_pose.valid ? _frozen_reid_pose.R : cv::Matx33d::eye();
+    cv::Vec3d t_reloc = _frozen_reid_pose.valid ? _frozen_reid_pose.t : cv::Vec3d(0.0, 0.0, 0.6);
+    int f2m_inl = 0;
+
+    // 1. Fast ROI search near frozen pre-occlusion location first, then full-frame search if object moved!
+    bool matched = false;
+    if (_frozen_reid_pose.valid && _frozen_reid_pose.bbox_2d.width > 12.0f) {
+        const int pad = std::max(80, static_cast<int>(_frozen_reid_pose.bbox_2d.width * 0.9f));
+        const cv::Rect local_roi(
+            static_cast<int>(_frozen_reid_pose.bbox_2d.x) - pad,
+            static_cast<int>(_frozen_reid_pose.bbox_2d.y) - pad,
+            static_cast<int>(_frozen_reid_pose.bbox_2d.width) + 2 * pad,
+            static_cast<int>(_frozen_reid_pose.bbox_2d.height) + 2 * pad);
+        matched = _landmark_bank.relocalizeOrAnchorPose(gray, depth_z16, intr, R_reloc, t_reloc, &f2m_inl, local_roi) &&
+                  (f2m_inl >= 7);
+    }
+    if (!matched && (_occluded_frames % 2 == 1)) {
+        matched = _landmark_bank.relocalizeOrAnchorPose(gray, depth_z16, intr, R_reloc, t_reloc, &f2m_inl) &&
+                  (f2m_inl >= 8);
+    }
+    if (!matched) return false;
+
+    // 2. Extract local 3D foreground inside re-localized CAD OBB & verify with ICP + M3T + Free-Space Gate
+    const int w = depth_z16.cols;
+    const int h = depth_z16.rows;
+    const double fx = (intr.fx > 100.0) ? intr.fx : 608.215;
+    const double fy = (intr.fy > 100.0) ? intr.fy : 608.128;
+    const double cx = (intr.ppx > 10.0) ? intr.ppx : ((intr.cx > 10.0) ? intr.cx : 0.5 * w);
+    const double cy = (intr.ppy > 10.0) ? intr.ppy : ((intr.cy > 10.0) ? intr.cy : 0.5 * h);
+    const double scale = (intr.depth_scale > 0.0) ? intr.depth_scale : 0.001;
+
+    const double pad_m = std::clamp(0.20 * _cad_diag_m, 0.025, 0.060);
+    const cv::Vec3d obb_min = _cad_min - cv::Vec3d(pad_m, pad_m, pad_m);
+    const cv::Vec3d obb_max = _cad_max + cv::Vec3d(pad_m, pad_m, pad_m);
+    const cv::Vec3d c_cam = R_reloc * (0.5 * (_cad_min + _cad_max)) + t_reloc;
+    if (c_cam[2] < 0.14 || c_cam[2] > 2.50) return false;
+
+    const int r_px = std::max(48, static_cast<int>(0.85 * _cad_diag_m * fx / c_cam[2]));
+    const int u_mid = static_cast<int>(c_cam[0] * fx / c_cam[2] + cx);
+    const int v_mid = static_cast<int>(c_cam[1] * fy / c_cam[2] + cy);
+    const int x0 = std::clamp(u_mid - r_px, 0, w - 1);
+    const int x1 = std::clamp(u_mid + r_px, 1, w);
+    const int y0 = std::clamp(v_mid - r_px, 0, h - 1);
+    const int y1 = std::clamp(v_mid + r_px, 1, h);
+
+    const cv::Matx33d R_inv = R_reloc.t();
+    out_local_fg.reserve(1024);
+    for (int v = y0; v < y1; v += 2) {
+        const uint16_t* drow = depth_z16.ptr<uint16_t>(v);
+        for (int u = x0; u < x1; u += 2) {
+            if (drow[u] == 0) continue;
+            const double z = drow[u] * scale;
+            const cv::Vec3d p((u - cx) * z / fx, (v - cy) * z / fy, z);
+            const cv::Vec3d pl = R_inv * (p - t_reloc);
+            if (pl[0] >= obb_min[0] && pl[0] <= obb_max[0] &&
+                pl[1] >= obb_min[1] && pl[1] <= obb_max[1] &&
+                pl[2] >= obb_min[2] && pl[2] <= obb_max[2]) {
+                out_local_fg.emplace_back(static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2]));
+            }
+        }
+    }
+    if (out_local_fg.size() < 24) return false;
+
+    ObjectPose cand = _frozen_reid_pose;
+    cand.valid = true;
+    cand.R = R_reloc;
+    cand.t = t_reloc;
+    cand.method = "P2P_REID_RECOVERY";
+    cand.valid_depth_pts = static_cast<int>(out_local_fg.size());
+
+    IcpObservability6DoF obs;
+    if (cb.runLocalIcp) {
+        cb.runLocalIcp(rgb, depth_z16, out_local_fg, cand, intr, &obs);
+    }
+    if (_contour_opt.hasAppearanceModel() && cb.cad_surface_pts && !cb.cad_surface_pts->empty()) {
+        _contour_opt.refinePoseContourOnly(rgb, *cb.cad_surface_pts, cand.R, cand.t, intr, 3);
+    }
+    if (cb.finalizeGeometry) {
+        cb.finalizeGeometry(cand, intr, w, h);
+    }
+    if (cb.evaluatePose && !cb.evaluatePose(out_local_fg, depth_z16, 0.0, cand, intr)) {
+        return false;
+    }
+    if (cb.computeFreeSpaceViolation && cb.computeFreeSpaceViolation(depth_z16, cand, intr) >= 0.25) {
+        return false;
+    }
+
+    // Instant recovery succeeded! Restore active tracking slot without global search!
+    _state = TrackState::TRACKING;
+    _track_pose = cand;
+    _frozen_reid_pose = cand;
+    _lost_streak = 0;
+    _weak_frames = 0;
+    _fs_violation_streak = 0;
+    _occluded_frames = 0;
+    _vel_trans_cam = cv::Vec3d(0.0, 0.0, 0.0);
+    _vel_omega_cam = cv::Vec3d(0.0, 0.0, 0.0);
+    _f2m_locked = true;
+    seedKeypoints2D(gray, rgb, _track_pose, intr, cb);
+    out_pose = std::move(cand);
+    return true;
+}
+
 void TemporalPoseTracker::updateFromGlobal(ObjectPose& global_pose,
                                            const cv::Mat& rgb,
                                            const cv::Vec4d& floor_plane,
                                            bool floor_detected,
                                            const CameraIntrinsics& intr,
                                            const PoseRefinerCallbacks& cb,
-                                           const cv::Mat& fg_mask_2d)
+                                           const cv::Mat& fg_mask_2d,
+                                           const cv::Mat& depth_z16)
 {
     if (!_enabled) return;
 
@@ -972,12 +1213,17 @@ void TemporalPoseTracker::updateFromGlobal(ObjectPose& global_pose,
             if (!_color_model_valid || !fg_mask_2d.empty()) {
                 buildColorAppearanceModel(rgb, fg_mask_2d, _track_pose, intr, cb);
             }
+            cv::Mat gray;
+            if (rgb.channels() == 3) cv::cvtColor(rgb, gray, cv::COLOR_BGR2GRAY);
+            else gray = rgb;
+            if (!depth_z16.empty()) {
+                harvestCanonicalLandmarks(gray, rgb, depth_z16, _track_pose, intr, cb);
+            }
             if (_kpts_2d.size() < 25) {
-                cv::Mat gray;
-                if (rgb.channels() == 3) cv::cvtColor(rgb, gray, cv::COLOR_BGR2GRAY);
-                else gray = rgb;
                 seedKeypoints2D(gray, rgb, _track_pose, intr, cb);
             }
+            _frozen_reid_pose = _track_pose;
+            _occluded_frames = 0;
         }
     } else if (_state == TrackState::TRACKING || _state == TrackState::HOLD) {
         ++_lost_streak;
@@ -987,8 +1233,7 @@ void TemporalPoseTracker::updateFromGlobal(ObjectPose& global_pose,
             global_pose.confidence = std::max(0.50f, _track_pose.confidence - 0.05f * _lost_streak);
             global_pose.method = "TRACKED/HOLD";
         } else {
-            _state = TrackState::LOST;
-            reset();
+            enterOccludedMemory();
         }
     } else {
         _confirm_streak = 0;

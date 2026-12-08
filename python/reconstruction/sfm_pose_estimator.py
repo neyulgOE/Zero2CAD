@@ -33,6 +33,7 @@ def estimate_handheld_poses_sfm(
     min_matches: int = 20,
     min_registered_ratio: float = 0.60,
     image_dir: Optional[str] = None,
+    object_masks: Optional[List[Optional[np.ndarray]]] = None,
 ) -> Tuple[Optional[List[np.ndarray]], List[int], Dict[str, object]]:
     """Estimate metric 6-DoF c2w poses for Handheld scans using LightGlue + pycolmap GLOMAP.
 
@@ -75,10 +76,24 @@ def estimate_handheld_poses_sfm(
             img_t = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0).to(device)
             feat = extractor.extract(img_t)
             f_cpu = {k: v.detach().cpu() for k, v in feat.items()}
+            if object_masks is not None and idx < len(object_masks) and object_masks[idx] is not None:
+                m_obj = object_masks[idx]
+                kpts_xy = f_cpu["keypoints"][0].numpy()
+                n_kp = int(kpts_xy.shape[0])
+                if n_kp > 0:
+                    xs = np.clip(np.round(kpts_xy[:, 0]).astype(np.int64), 0, m_obj.shape[1] - 1)
+                    ys = np.clip(np.round(kpts_xy[:, 1]).astype(np.int64), 0, m_obj.shape[0] - 1)
+                    keep = torch.from_numpy(m_obj[ys, xs] > 0)
+                    for k, v in list(f_cpu.items()):
+                        if isinstance(v, torch.Tensor) and v.ndim >= 2 and v.shape[1] == n_kp and k != "image_size":
+                            f_cpu[k] = v[:, keep]
             feats_cpu.append(f_cpu)
             desc = f_cpu["descriptors"][0]
-            g = desc.mean(dim=0)
-            g = g / (g.norm() + 1e-8)
+            if desc.shape[0] > 0:
+                g = desc.mean(dim=0)
+                g = g / (g.norm() + 1e-8)
+            else:
+                g = torch.zeros(desc.shape[-1], dtype=desc.dtype)
             global_descs.append(g.numpy())
     t_extract = time.perf_counter() - t_ext0
 
@@ -122,6 +137,8 @@ def estimate_handheld_poses_sfm(
     matched_pairs = []
     with torch.inference_mode():
         for a, b in pairs:
+            if feats_cpu[a]["keypoints"].shape[1] < min_matches or feats_cpu[b]["keypoints"].shape[1] < min_matches:
+                continue
             fa = {k: v.to(device) for k, v in feats_cpu[a].items()}
             fb = {k: v.to(device) for k, v in feats_cpu[b].items()}
             out = matcher({"image0": fa, "image1": fb})

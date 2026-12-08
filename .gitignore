@@ -21,12 +21,16 @@ libs
 libs/
 models
 models/
+weights
+weights/
 CAD_DATA
 CAD_DATA/
 data
 data/
 records
 records/
+output
+output/
 checkpoints
 checkpoints/
 deploy_orange_pi_5b
@@ -39,6 +43,7 @@ debug/
 screenshots
 screenshots/
 *.bag
+*.pt
 *.pth
 *.ckpt
 *.rknn

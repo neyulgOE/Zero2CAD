@@ -1,11 +1,17 @@
+#include "TemporalPoseTracker.h"
 #include "z2c/cad/CADHierarchyBuilder.h"
 #include "z2c/engine/ModelFreeTracker.h"
+#include "z2c/engine/SceneGraphManager.h"
+#include "z2c/engine/SmartKeyframeCollector.h"
 #include "z2c/hal/CanonicalMesh.h"
 #include "z2c/primitives/KissCompatibilityGraph.h"
 #include "z2c/primitives/ObjectTsdfVolume.h"
 #include "z2c/primitives/Schur6D.h"
 
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <random>
 
@@ -26,6 +32,74 @@ static CanonicalMesh makeBoxMesh(double lx, double ly, double lz) {
     m.updateBounds();
     m.computeNormals();
     return m;
+}
+
+static RgbdFrame renderSyntheticTabletopCube(const CameraIntrinsics& intr,
+                                             const cv::Matx33d& R_cube,
+                                             const cv::Vec3d& t_cube) {
+    RgbdFrame f;
+    f.width = static_cast<uint32_t>(intr.width);
+    f.height = static_cast<uint32_t>(intr.height);
+    f.intrinsics = intr;
+    f.depth_scale = 0.001;
+    f.rgb = cv::Mat(intr.height, intr.width, CV_8UC3, cv::Scalar(20, 22, 26));
+    f.depth_z16 = cv::Mat::zeros(intr.height, intr.width, CV_16UC1);
+    cv::Mat zbuf(intr.height, intr.width, CV_64F, cv::Scalar(10.0));
+
+    // Dense stationary colorful tabletop plane at y_cam = +0.045m
+    for (int v = intr.height * 135 / 240; v < intr.height; ++v) {
+        const double dir_y = (v - intr.cy) / intr.fy;
+        if (dir_y <= 1e-4) continue;
+        const double z = 0.045 / dir_y;
+        if (z < 0.14 || z > 0.60) continue;
+        for (int u = 0; u < intr.width; ++u) {
+            const double x = (u - intr.cx) * z / intr.fx;
+            if (std::abs(x) > 0.28) continue;
+            zbuf.at<double>(v, u) = z;
+            f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(z * 1000.0));
+            const uint8_t tx = static_cast<uint8_t>((int((x + 0.3) * 180) ^ int(z * 210)) & 0x5F);
+            f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(45 + tx, 95 + (tx / 2), 65 + (tx % 40));
+        }
+    }
+
+    // Dense textured 6cm cube faces (half = 0.030m, centered at t_cube)
+    auto splatFace = [&](int fixed_axis, double sign) {
+        const double half = 0.030;
+        for (double a = -half; a <= half; a += 0.0006) {
+            for (double b = -half; b <= half; b += 0.0006) {
+                cv::Vec3d po;
+                if (fixed_axis == 2)      po = cv::Vec3d(a, b, sign * half);
+                else if (fixed_axis == 0) po = cv::Vec3d(sign * half, a, b);
+                else                      po = cv::Vec3d(a, sign * half, b);
+                const cv::Vec3d pc = R_cube * po + t_cube;
+                if (pc[2] <= 0.12) continue;
+                const int u = static_cast<int>(std::round(pc[0] * intr.fx / pc[2] + intr.cx));
+                const int v = static_cast<int>(std::round(pc[1] * intr.fy / pc[2] + intr.cy));
+                if (u >= 0 && u < intr.width && v >= 0 && v < intr.height && pc[2] < zbuf.at<double>(v, u)) {
+                    zbuf.at<double>(v, u) = pc[2];
+                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(pc[2] * 1000.0));
+                    const int cx_i = static_cast<int>(std::floor((a + half) / 0.020));
+                    const int cy_i = static_cast<int>(std::floor((b + half) / 0.020));
+                    const uint8_t pat = static_cast<uint8_t>((std::abs(int(a * 900)) ^ std::abs(int(b * 700))) & 0x1F);
+                    const uint8_t cr = ((cx_i + cy_i) % 2 == 0) ? 235 : 55;
+                    const uint8_t cg = (cx_i == 1) ? 225 : 95;
+                    const uint8_t cb = (cy_i == 1) ? 220 : 60;
+                    f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(
+                        static_cast<uint8_t>(std::min(255, cb + pat)),
+                        static_cast<uint8_t>(std::min(255, cg + pat)),
+                        static_cast<uint8_t>(std::min(255, cr - pat)));
+                }
+            }
+        }
+    };
+    for (int ax = 0; ax < 3; ++ax) { splatFace(ax, -1.0); splatFace(ax, 1.0); }
+    return f;
+}
+
+static cv::Matx33d rotY(double deg) {
+    const double rad = deg * 3.14159265358979323846 / 180.0;
+    const double c = std::cos(rad), s = std::sin(rad);
+    return cv::Matx33d(c, 0, s, 0, 1, 0, -s, 0, c);
 }
 
 int main() {
@@ -145,6 +219,831 @@ int main() {
         }
         std::cout << "[PASS] Layer 2: ModelFreeTracker Point2Pose + Live TSDF (mesh_tris="
                   << mesh.triangleCount() << ", latency=" << tracker.lastLatencyMs() << " ms)\n";
+    }
+
+    // 4. In-Hand Skin Rejection + SceneGraphManager Thread-Safe Snapshot + CAD Tracker Occlusion Re-ID
+    {
+        CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+        RgbdFrame f;
+        f.width = 320; f.height = 240; f.intrinsics = intr; f.depth_scale = 0.001;
+        f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(30, 35, 40));
+        f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+
+        // Blue-textured object at x=[110..180], y=[80..160] + adjacent human skin hand at x=[181..225] same Z=500mm!
+        for (int y = 80; y <= 160; ++y) {
+            for (int x = 110; x <= 225; ++x) {
+                f.depth_z16.at<uint16_t>(y, x) = 500;
+                if (x <= 180) {
+                    const uint8_t pat = static_cast<uint8_t>(((x * 37) ^ (y * 53)) & 0x7F);
+                    f.rgb.at<cv::Vec3b>(y, x) = cv::Vec3b(180 + (pat % 60), 90 + (pat % 50), 25 + (pat % 30));
+                } else {
+                    // Typical YCrCb skin tone BGR=(115, 148, 205)
+                    f.rgb.at<cv::Vec3b>(y, x) = cv::Vec3b(115, 148, 205);
+                }
+            }
+        }
+
+        SceneGraphManager mgr;
+        const int id = mgr.spawnModelFreeFromClick(f, cv::Point(145, 120), "cup_in_hand");
+        if (id <= 0) {
+            std::cerr << "[FAIL] SceneGraphManager spawnModelFreeFromClick\n";
+            return 5;
+        }
+        uint64_t rev = 0;
+        bool cov_mode = true;
+        SceneRenderSnapshot snap = mgr.captureRenderSnapshot(true, true, true, rev, cov_mode);
+        if (!snap.has_new_live_mesh || snap.combined_fg_mask.empty()) {
+            std::cerr << "[FAIL] SceneGraphManager thread-safe snapshot\n";
+            return 6;
+        }
+        // Verify skin region at (205, 120) was cleanly rejected despite 0mm depth jump!
+        if (snap.combined_fg_mask.at<uint8_t>(120, 205) != 0) {
+            std::cerr << "[FAIL] In-hand skin pixel leaked into foreground mask\n";
+            return 7;
+        }
+
+        // Verify CAD TemporalPoseTracker f2m Landmark Harvesting & Long-Range Occlusion Re-ID
+        tmcad::TemporalPoseTracker cad_trk;
+        cad_trk.configure(0.14, cv::Vec3d(-0.04, -0.04, -0.04), cv::Vec3d(0.04, 0.04, 0.04), false, {});
+        cad_trk.setEnabled(true);
+
+        tmcad::PoseRefinerCallbacks cb;
+        cb.getVisibleCadPoints = [](const ObjectPose&, const CameraIntrinsics&, int, int, std::vector<cv::Vec3d>& out) {
+            out.clear();
+            for (double y = -0.035; y <= 0.035; y += 0.007) {
+                for (double x = -0.035; x <= 0.035; x += 0.007) {
+                    out.emplace_back(x, y, 0.0);
+                }
+            }
+        };
+        cb.evaluatePose = [](const std::vector<cv::Vec3f>& fg, const cv::Mat&, double, ObjectPose& p, const CameraIntrinsics&) {
+            p.inliers_count = static_cast<int>(fg.size());
+            p.rmse_m = 0.002;
+            p.confidence = 0.88f;
+            return fg.size() >= 20;
+        };
+        cb.finalizeGeometry = [](ObjectPose& p, const CameraIntrinsics&, int, int) {
+            p.bbox_2d = cv::Rect2f(110, 80, 70, 80);
+        };
+
+        ObjectPose init_p;
+        init_p.valid = true;
+        init_p.R = cv::Matx33d::eye();
+        init_p.t = cv::Vec3d(-0.024, 0.0, 0.50);
+        init_p.confidence = 0.90f;
+        init_p.rmse_m = 0.002;
+        init_p.inliers_count = 120;
+        init_p.bbox_2d = cv::Rect2f(110, 80, 70, 80);
+
+        cad_trk.updateFromGlobal(init_p, f.rgb, cv::Vec4d(0, -1, 0, 0), false, intr, cb, snap.combined_fg_mask, f.depth_z16);
+        if (!cad_trk.isTrackingActive() || cad_trk.landmarkCount() < 8) {
+            std::cerr << "[FAIL] CAD TemporalPoseTracker failed to harvest f2m landmarks (cnt=" << cad_trk.landmarkCount() << ")\n";
+            return 8;
+        }
+
+        // Simulate 6 frames of 100% occlusion -> tracker enters LOST with frozen Occlusion Re-ID bank
+        ObjectPose empty_p;
+        for (int m = 0; m < 6; ++m) {
+            ObjectPose tmp = empty_p;
+            cad_trk.updateFromGlobal(tmp, cv::Mat(), cv::Vec4d(0, -1, 0, 0), false, intr, cb);
+        }
+        if (!cad_trk.hasOccludedMemory()) {
+            std::cerr << "[FAIL] CAD TemporalPoseTracker did not preserve Occluded Re-ID memory\n";
+            return 9;
+        }
+
+        // Object reappears -> instant < 2.5 ms Re-ID recovery without global search!
+        ObjectPose rec_p;
+        std::vector<cv::Vec3f> rec_fg;
+        if (!cad_trk.tryRelocalizeFromMemory(f.rgb, f.depth_z16, intr, cb, rec_p, rec_fg) ||
+            !rec_p.valid || cv::norm(rec_p.t - init_p.t) > 0.015) {
+            std::cerr << "[FAIL] CAD TemporalPoseTracker tryRelocalizeFromMemory failed\n";
+            return 10;
+        }
+        std::cout << "[PASS] Layer 2 & 4: In-Hand Skin Guard + Thread-Safe Snapshot + CAD Occlusion Re-ID (landmarks="
+                  << cad_trk.landmarkCount() << ")\n";
+    }
+
+    // 5. Tabletop 6cm Textured Cube: Support-Plane Exclusion + Volumetric Centroid + Shift/Rotate Stability
+    {
+        CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+        auto renderTabletopCube = [&](const cv::Matx33d& R_cube, const cv::Vec3d& t_cube) -> RgbdFrame {
+            return renderSyntheticTabletopCube(intr, R_cube, t_cube);
+        };
+
+        const cv::Vec3d t0(0.0, 0.015, 0.30); // bottom y=0.045m rests cleanly on tabletop y=0.045m
+        const cv::Matx33d R0 = rotY(0.0);
+        RgbdFrame f0 = renderTabletopCube(R0, t0);
+
+        ModelFreeTracker cube_trk(7);
+        // Intentionally drag a loose box overlapping the tabletop below!
+        if (!cube_trk.initFromBox(f0, cv::Rect(118, 96, 86, 86), "rubix")) {
+            std::cerr << "[FAIL] Tabletop cube initFromBox failed\n";
+            return 11;
+        }
+        const ObjectPose p0 = cube_trk.processFrame(f0);
+        if (!p0.valid || p0.t[2] < 0.278) {
+            std::cerr << "[FAIL] Volumetric center Z not pushed into cube interior: z=" << p0.t[2] << "\n";
+            return 12;
+        }
+
+        cv::Vec3d t_curr = t0;
+        cv::Matx33d R_curr = R0;
+        ObjectPose p_last = p0;
+        for (int k = 1; k <= 6; ++k) {
+            t_curr = t0 + cv::Vec3d(0.006 * k, 0.0, -0.004 * k);
+            R_curr = rotY(3.5 * k);
+            RgbdFrame fk = renderTabletopCube(R_curr, t_curr);
+            p_last = cube_trk.processFrame(fk);
+        }
+        const double trans_disp_err_mm = cv::norm((p_last.t - p0.t) - (t_curr - t0)) * 1000.0;
+        const cv::Matx33d R_delta_est = p_last.R * p0.R.t();
+        const cv::Matx33d R_delta_gt = R_curr * R0.t();
+        const cv::Matx33d R_err_m = R_delta_est * R_delta_gt.t();
+        const double tr = std::clamp((R_err_m(0,0) + R_err_m(1,1) + R_err_m(2,2) - 1.0) * 0.5, -1.0, 1.0);
+        const double rot_err_deg = std::acos(tr) * 180.0 / 3.14159265358979323846;
+
+        CanonicalMesh cube_mesh = cube_trk.extractLiveMesh(false);
+        cv::Vec3d m_mn(1e9,1e9,1e9), m_mx(-1e9,-1e9,-1e9);
+        for (const auto& v : cube_mesh.vertices) {
+            for (int a = 0; a < 3; ++a) { m_mn[a] = std::min(m_mn[a], v[a]); m_mx[a] = std::max(m_mx[a], v[a]); }
+        }
+        const double mesh_span = cube_mesh.vertices.empty() ? 0.0 : cv::norm(m_mx - m_mn);
+        if (!p_last.valid || trans_disp_err_mm > 6.5 || rot_err_deg > 6.5 || mesh_span > 0.13) {
+            std::cerr << "[FAIL] Tabletop cube tracking/isolation failed: valid=" << p_last.valid
+                      << " t_err_mm=" << trans_disp_err_mm << " r_err_deg=" << rot_err_deg
+                      << " mesh_span=" << mesh_span << "\n";
+            return 13;
+        }
+        std::cout << "[PASS] Layer 2 Tabletop Cube: center_z=" << p0.t[2]
+                  << "m | t_err=" << trans_disp_err_mm << "mm | r_err=" << rot_err_deg
+                  << "deg | span=" << mesh_span * 1000.0 << "mm\n";
+    }
+
+    // 6. Zero-Click SmartKeyframeCollector: Auto Tabletop/Object Segmentation + Sharpness Gate + 2-Pass Auto-Snap
+    {
+        namespace fs = std::filesystem;
+        const std::string tmp_dir = "/tmp/z2c_smart_collector_test";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+
+        CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+        SmartKeyframeCollector collector;
+        collector.startCapture(1, tmp_dir, intr);
+
+        auto feedSteadyView = [&](double yaw_deg, bool blur) -> SmartFrameStatus {
+            RgbdFrame f = renderSyntheticTabletopCube(intr, rotY(yaw_deg), cv::Vec3d(0.0, 0.015, 0.30));
+            if (blur) {
+                cv::GaussianBlur(f.rgb, f.rgb, cv::Size(21, 21), 8.0);
+            }
+            SmartFrameStatus last_st;
+            for (int k = 0; k < 12; ++k) {
+                last_st = collector.processFrame(f);
+            }
+            return last_st;
+        };
+
+        // Pass 1 view 1 (sharp -> auto-snaps #0, sets rolling sharpness baseline)
+        SmartFrameStatus st1 = feedSteadyView(0.0, false);
+        if (!st1.object_detected || !st1.has_table_plane ||
+            st1.obb_half_extents[0] < 0.022 || st1.obb_half_extents[1] < 0.022 || st1.obb_half_extents[2] < 0.022) {
+            std::cerr << "[FAIL] SmartCollector zero-click detection/OBB invalid: det=" << st1.object_detected
+                      << " table=" << st1.has_table_plane << " ext=" << st1.obb_half_extents << "\n";
+            return 14;
+        }
+        const int after_v1 = collector.passCount(1);
+        // Feeding identical stationary view must NOT snap a duplicate!
+        feedSteadyView(0.0, false);
+        feedSteadyView(0.0, false);
+        if (collector.passCount(1) != after_v1 || after_v1 != 1) {
+            std::cerr << "[FAIL] SmartCollector snapped duplicate on unchanged view: after_v1=" << after_v1
+                      << " now=" << collector.passCount(1) << "\n";
+            return 14;
+        }
+
+        // Feed heavily blurred novel angle -> sharpness gate must reject it
+        feedSteadyView(28.0, true);
+        if (collector.passCount(1) != after_v1) {
+            std::cerr << "[FAIL] SmartCollector accepted a heavily blurred frame!\n";
+            return 15;
+        }
+
+        // Feed sharp rotated Pass 1 views (+25 deg, +55 deg)
+        feedSteadyView(25.0, false);
+        feedSteadyView(55.0, false);
+        if (collector.passCount(1) < 2) {
+            std::cerr << "[FAIL] SmartCollector Pass 1 expected >= 2 snaps, got " << collector.passCount(1) << "\n";
+            return 16;
+        }
+
+        // Switch to Pass 2 (flipped bottom) and feed sharp novel views
+        collector.switchPass(2);
+        feedSteadyView(180.0, false);
+        feedSteadyView(210.0, false);
+        if (collector.passCount(2) < 2 || collector.totalSnapped() < 4) {
+            std::cerr << "[FAIL] SmartCollector Pass 2 snaps failed: p1=" << collector.passCount(1)
+                      << " p2=" << collector.passCount(2) << "\n";
+            return 17;
+        }
+
+        const bool files_ok =
+            fs::exists(fs::path(tmp_dir) / "intrinsics.json") &&
+            fs::exists(fs::path(tmp_dir) / "smart_manifest.json") &&
+            fs::exists(fs::path(tmp_dir) / "rgb" / "000000.png") &&
+            fs::exists(fs::path(tmp_dir) / "depth_raw" / "000000.png") &&
+            fs::exists(fs::path(tmp_dir) / "init_masks" / "000000.png");
+        fs::remove_all(tmp_dir, ec);
+        if (!files_ok) {
+            std::cerr << "[FAIL] SmartCollector manifest or keyframe image files missing on disk!\n";
+            return 18;
+        }
+        std::cout << "[PASS] SmartKeyframeCollector: Zero-Click Table+Cube, Blur & Duplicate Gate PASS | L1="
+                  << collector.passCount(1) << " L2=" << collector.passCount(2) << "\n";
+    }
+
+    // 7. SmartKeyframeCollector Fixed-Camera Rotation (Solid Faces, Monochrome 3D Shape, Forearm Guard & Real Scans)
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+
+        auto renderBoxWithOptionals = [&](const cv::Matx33d& R_box,
+                                          const cv::Vec3d& extents,
+                                          const cv::Vec3b& solid_bgr,
+                                          bool with_arm) -> RgbdFrame {
+            RgbdFrame f;
+            f.width = 320; f.height = 240; f.intrinsics = intr; f.depth_scale = 0.001;
+            f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(22, 24, 28));
+            f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+            cv::Mat zbuf(240, 320, CV_64F, cv::Scalar(10.0));
+
+            // Stationary textured desk at y_cam = +0.045m
+            for (int v = 135; v < 240; ++v) {
+                const double dir_y = (v - intr.cy) / intr.fy;
+                if (dir_y <= 1e-4) continue;
+                const double z = 0.045 / dir_y;
+                if (z < 0.14 || z > 0.65) continue;
+                for (int u = 0; u < 320; ++u) {
+                    const double x = (u - intr.cx) * z / intr.fx;
+                    if (std::abs(x) > 0.28) continue;
+                    zbuf.at<double>(v, u) = z;
+                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(z * 1000.0));
+                    const uint8_t tx = static_cast<uint8_t>((int((x + 0.3) * 180) ^ int(z * 210)) & 0x5F);
+                    f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(45 + tx, 95 + (tx / 2), 65 + (tx % 40));
+                }
+            }
+
+            const cv::Vec3d t_box(0.0, 0.045 - extents[1], 0.28);
+            auto splat = [&](int fixed_axis, double sign) {
+                for (double a = -1.0; a <= 1.0; a += 0.025) {
+                    for (double b = -1.0; b <= 1.0; b += 0.025) {
+                        cv::Vec3d po(a * extents[0], b * extents[1], sign * extents[2]);
+                        if (fixed_axis == 0) po = cv::Vec3d(sign * extents[0], a * extents[1], b * extents[2]);
+                        else if (fixed_axis == 1) po = cv::Vec3d(a * extents[0], sign * extents[1], b * extents[2]);
+                        const cv::Vec3d pc = R_box * po + t_box;
+                        if (pc[2] <= 0.12) continue;
+                        const int u = static_cast<int>(std::round(pc[0] * intr.fx / pc[2] + intr.cx));
+                        const int v = static_cast<int>(std::round(pc[1] * intr.fy / pc[2] + intr.cy));
+                        if (u >= 0 && u < 320 && v >= 0 && v < 240 && pc[2] < zbuf.at<double>(v, u)) {
+                            zbuf.at<double>(v, u) = pc[2];
+                            f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(pc[2] * 1000.0));
+                            f.rgb.at<cv::Vec3b>(v, u) = solid_bgr;
+                        }
+                    }
+                }
+            };
+            for (int ax = 0; ax < 3; ++ax) { splat(ax, -1.0); splat(ax, 1.0); }
+
+            if (with_arm) {
+                // Foreground forearm reaching from top-left border down to touch top of object at Z=0.25m
+                for (int y = 0; y <= 135; ++y) {
+                    const int x_max = std::min(210, 80 + y);
+                    for (int x = 0; x <= x_max; ++x) {
+                        const double z = 0.250;
+                        if (z < zbuf.at<double>(y, x)) {
+                            zbuf.at<double>(y, x) = z;
+                            f.depth_z16.at<uint16_t>(y, x) = static_cast<uint16_t>(std::round(z * 1000.0));
+                            f.rgb.at<cv::Vec3b>(y, x) = cv::Vec3b(120, 150, 195);
+                        }
+                    }
+                }
+            }
+            return f;
+        };
+
+        // 7a. Fixed-camera solid-color face turns (White -> Green -> Red -> Orange, stationary desk, zero corners)
+        {
+            const std::string d7a = "/tmp/z2c_test_solid";
+            fs::remove_all(d7a, ec);
+            SmartKeyframeCollector col;
+            col.startCapture(1, d7a, intr);
+            const std::vector<cv::Vec3b> cols = {
+                {232, 232, 232}, {45, 200, 75}, {35, 45, 220}, {35, 130, 235}
+            };
+            for (const auto& bgr : cols) {
+                RgbdFrame f = renderBoxWithOptionals(rotY(0.0), cv::Vec3d(0.028, 0.028, 0.028), bgr, false);
+                for (int k = 0; k < 8; ++k) col.processFrame(f);
+            }
+            const int got = col.passCount(1);
+            fs::remove_all(d7a, ec);
+            if (got != 4) {
+                std::cerr << "[FAIL] Solid-color fixed-camera rotation expected 4 snaps, got " << got << "\n";
+                return 19;
+            }
+        }
+
+        // 7b. Monochrome matte-gray asymmetric box rotated 0 -> 38 -> 78 deg (stationary desk, 0 texture!)
+        //     + 7c. Forearm occlusion touching top of cube must NOT hijack table & must block snap until hand leaves
+        {
+            const std::string d7b = "/tmp/z2c_test_mono";
+            fs::remove_all(d7b, ec);
+            SmartKeyframeCollector col;
+            col.startCapture(1, d7b, intr);
+            const cv::Vec3d asym_ext(0.017, 0.028, 0.036);
+            const cv::Vec3b matte_gray(150, 150, 150);
+
+            for (double yaw : {0.0, 38.0, 78.0}) {
+                RgbdFrame f = renderBoxWithOptionals(rotY(yaw), asym_ext, matte_gray, false);
+                for (int k = 0; k < 8; ++k) col.processFrame(f);
+            }
+            const int mono_snaps = col.passCount(1);
+            if (mono_snaps < 3) {
+                fs::remove_all(d7b, ec);
+                std::cerr << "[FAIL] Monochrome 3D rotation expected >=3 snaps, got " << mono_snaps << "\n";
+                return 20;
+            }
+
+            // Forearm reaches in to grab/flip the cube at a new angle (RGB changed to orange too!)
+            SmartFrameStatus arm_st;
+            RgbdFrame f_arm = renderBoxWithOptionals(rotY(115.0), asym_ext, cv::Vec3b(35, 130, 235), true);
+            for (int k = 0; k < 8; ++k) arm_st = col.processFrame(f_arm);
+            if (!arm_st.has_table_plane || arm_st.plane_abcd[1] > -0.5 || !arm_st.hand_detected ||
+                col.passCount(1) != mono_snaps) {
+                fs::remove_all(d7b, ec);
+                std::cerr << "[FAIL] Forearm guard failed: table=" << arm_st.has_table_plane
+                          << " ny=" << arm_st.plane_abcd[1] << " hand=" << arm_st.hand_detected
+                          << " snaps=" << col.passCount(1) << " vs " << mono_snaps << "\n";
+                return 21;
+            }
+
+            // Hand withdraws after flipping -> snaps immediately!
+            RgbdFrame f_clean = renderBoxWithOptionals(rotY(115.0), asym_ext, cv::Vec3b(35, 130, 235), false);
+            for (int k = 0; k < 8; ++k) col.processFrame(f_clean);
+            const int after_release = col.passCount(1);
+            fs::remove_all(d7b, ec);
+            if (after_release <= mono_snaps) {
+                std::cerr << "[FAIL] Failed to snap after forearm withdrawal (" << after_release << ")\n";
+                return 22;
+            }
+        }
+
+        // 7d. Replay real recorded RealSense keyframes from user's sessions (if present on disk)
+        const std::string real_s1 = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/vat_quet_moi/session_20261206_170404";
+        const std::string real_s2 = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/vat_quet_moi/session_20261206_170418";
+        if (fs::exists(fs::path(real_s1) / "rgb/000001.png") && fs::exists(fs::path(real_s2) / "rgb/000008.png")) {
+            CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
+            auto loadRgbd = [&](const std::string& dir, const std::string& fn) -> RgbdFrame {
+                RgbdFrame f;
+                f.rgb = cv::imread((fs::path(dir) / "rgb" / fn).string(), cv::IMREAD_COLOR);
+                f.depth_z16 = cv::imread((fs::path(dir) / "depth_raw" / fn).string(), cv::IMREAD_UNCHANGED);
+                f.width = static_cast<uint32_t>(f.rgb.cols);
+                f.height = static_cast<uint32_t>(f.rgb.rows);
+                f.intrinsics = rs_intr;
+                f.depth_scale = 0.001;
+                return f;
+            };
+
+            const std::string d7r = "/tmp/z2c_test_real";
+            fs::remove_all(d7r, ec);
+            SmartKeyframeCollector col1;
+            col1.startCapture(1, d7r, rs_intr);
+            SmartFrameStatus r1_st;
+            for (const std::string& fn : {"000000.png", "000001.png"}) {
+                RgbdFrame rf = loadRgbd(real_s1, fn);
+                for (int k = 0; k < 8; ++k) r1_st = col1.processFrame(rf);
+                std::cout << "  [real_s1 " << fn << "] det=" << r1_st.object_detected
+                          << " tbl=" << r1_st.has_table_plane << " ny=" << r1_st.plane_abcd[1]
+                          << " hand=" << r1_st.hand_detected << " lift=" << r1_st.lifted_in_hand
+                          << " nov=" << r1_st.novelty_score << " reason=" << r1_st.gate_reason << "\n";
+            }
+            const int s1_got = col1.passCount(1);
+            fs::remove_all(d7r, ec);
+            if (s1_got != 2) {
+                std::cerr << "[FAIL] Real session_20261206_170404 (White->Green) expected 2 snaps, got " << s1_got << "\n";
+                return 23;
+            }
+
+            SmartKeyframeCollector col2;
+            col2.startCapture(1, d7r, rs_intr);
+            for (const std::string& fn : {"000000.png", "000001.png", "000002.png", "000005.png", "000008.png"}) {
+                RgbdFrame rf = loadRgbd(real_s2, fn);
+                for (int k = 0; k < 8; ++k) col2.processFrame(rf);
+            }
+            const int s2_clean_got = col2.passCount(1);
+            SmartFrameStatus hand_f3 = col2.processFrame(loadRgbd(real_s2, "000003.png"));
+            for (int k = 0; k < 7; ++k) hand_f3 = col2.processFrame(loadRgbd(real_s2, "000003.png"));
+            const int s2_after_hand = col2.passCount(1);
+            fs::remove_all(d7r, ec);
+            if (s2_clean_got < 4 || !hand_f3.has_table_plane || hand_f3.plane_abcd[1] > -0.5 ||
+                !hand_f3.hand_detected || s2_after_hand != s2_clean_got) {
+                std::cerr << "[FAIL] Real session_20261206_170418 replay check: clean=" << s2_clean_got
+                          << " f3_table=" << hand_f3.has_table_plane << " f3_ny=" << hand_f3.plane_abcd[1]
+                          << " f3_hand=" << hand_f3.hand_detected << " after_hand=" << s2_after_hand << "\n";
+                return 24;
+            }
+        }
+        std::cout << "[PASS] SmartKeyframeCollector Rotation & Occlusion Guards (Solid/Mono/Arm/RealReplay)\n";
+    }
+
+    // 8. Axisymmetric Low-Texture Hollow Paper Cup: axisymmetric detection + co-rotating coaster auto-snap
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const std::string d8 = "/tmp/z2c_test_cup_coaster";
+        fs::remove_all(d8, ec);
+
+        CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+        SmartKeyframeCollector col;
+        col.startCapture(1, d8, intr);
+
+        // Build tilted tabletop with a rotating textured coaster disk under a plain white tapered hollow cup
+        const cv::Vec3d t_cup(0.0, 0.020, 0.34);
+        const cv::Vec3d n_tbl(0.0, -0.78, -0.625);
+        const cv::Vec3d u_tbl(1.0, 0.0, 0.0);
+        const cv::Vec3d v_tbl = n_tbl.cross(u_tbl) / cv::norm(n_tbl.cross(u_tbl));
+        const cv::Vec3d n_unit = n_tbl / cv::norm(n_tbl);
+
+        auto renderTableCupWithCoaster = [&](double coaster_deg) -> RgbdFrame {
+            RgbdFrame f;
+            f.width = 320; f.height = 240; f.intrinsics = intr; f.depth_scale = 0.001;
+            f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(24, 26, 30));
+            f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+            cv::Mat zbuf(240, 320, CV_64F, cv::Scalar(10.0));
+
+            const double d_plane = -n_unit.dot(t_cup);
+            const double ca = std::cos(coaster_deg * 3.14159265358979323846 / 180.0);
+            const double sa = std::sin(coaster_deg * 3.14159265358979323846 / 180.0);
+            for (int v = 0; v < 240; ++v) {
+                for (int u = 0; u < 320; ++u) {
+                    const cv::Vec3d ray((u - intr.cx) / intr.fx, (v - intr.cy) / intr.fy, 1.0);
+                    const double denom = n_unit.dot(ray);
+                    if (denom >= -0.05) continue;
+                    const double t = -d_plane / denom;
+                    if (t < 0.14 || t > 0.72) continue;
+                    const cv::Vec3d p = ray * t;
+                    const cv::Vec3d rel = p - t_cup;
+                    const double lx = rel.dot(u_tbl);
+                    const double ly = rel.dot(v_tbl);
+                    const double r = std::hypot(lx, ly);
+                    zbuf.at<double>(v, u) = t;
+                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(t * 1000.0));
+                    if (r <= 0.088) {
+                        // Co-rotating anti-aliased printed-cardboard coaster texture
+                        const double rx = ca * lx - sa * ly;
+                        const double ry = sa * lx + ca * ly;
+                        const double ang = std::atan2(ry, rx);
+                        const double val1 = std::sin(rx * 170.0) * std::cos(ry * 150.0) +
+                                            0.6 * std::sin((rx + 0.5 * ry) * 290.0);
+                        const bool wedge = (ang > -0.4 && ang < 0.9) || (ang > 1.7 && ang < 2.5);
+                        const uint8_t cr = static_cast<uint8_t>(std::clamp(130.0 + 95.0 * val1 + (wedge ? 35.0 : -35.0), 20.0, 245.0));
+                        const uint8_t cg = static_cast<uint8_t>(std::clamp(120.0 + 90.0 * std::sin(rx * 210.0 - ry * 190.0), 20.0, 245.0));
+                        const uint8_t cb = static_cast<uint8_t>(std::clamp(115.0 + 85.0 * std::cos(rx * 130.0 + ry * 240.0), 20.0, 245.0));
+                        f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(cb, cg, cr);
+                    } else {
+                        // Stationary outer desk with subtle wood pattern
+                        const uint8_t wd = static_cast<uint8_t>(65 + ((int(std::floor((lx + 0.4) * 50)) ^ int(std::floor((ly + 0.4) * 50))) & 1) * 45);
+                        f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(wd - 15, wd, wd + 10);
+                    }
+                }
+            }
+
+            // Plain white tapered paper cup sitting on t_cup (R=27.5mm..39mm, H=91mm)
+            auto splatCupPoint = [&](double rad, double ang, double h, const cv::Vec3b& col) {
+                const cv::Vec3d p = t_cup + u_tbl * (rad * std::cos(ang)) + v_tbl * (rad * std::sin(ang)) + n_unit * h;
+                if (p[2] <= 0.12) return;
+                const int u = static_cast<int>(std::round(p[0] * intr.fx / p[2] + intr.cx));
+                const int v = static_cast<int>(std::round(p[1] * intr.fy / p[2] + intr.cy));
+                if (u >= 0 && u < 320 && v >= 0 && v < 240 && p[2] < zbuf.at<double>(v, u)) {
+                    zbuf.at<double>(v, u) = p[2];
+                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(p[2] * 1000.0));
+                    f.rgb.at<cv::Vec3b>(v, u) = col;
+                }
+            };
+            for (int ih = 0; ih <= 160; ++ih) {
+                const double h = 0.091 * (ih / 160.0);
+                const double r_out = 0.0275 + (0.0390 - 0.0275) * (h / 0.091);
+                const double shade = 225.0 - 10.0 * (ih / 160.0);
+                for (int ia = 0; ia < 480; ++ia) {
+                    const double ang = 2.0 * 3.14159265358979323846 * ia / 480.0;
+                    const double lam = std::max(0.55, 0.85 - 0.30 * std::sin(ang));
+                    const uint8_t g = static_cast<uint8_t>(std::clamp(shade * lam, 120.0, 245.0));
+                    splatCupPoint(r_out, ang, h, cv::Vec3b(g - 8, g - 2, g));
+                    if (h >= 0.008) {
+                        splatCupPoint(r_out - 0.0012, ang, h, cv::Vec3b(g - 28, g - 22, g - 20));
+                    }
+                }
+            }
+            for (int ir = 0; ir <= 24; ++ir) {
+                const double rr = 0.0265 * (ir / 24.0);
+                for (int ia = 0; ia < 120; ++ia) {
+                    const double ang = 2.0 * 3.14159265358979323846 * ia / 120.0;
+                    splatCupPoint(rr, ang, 0.0065, cv::Vec3b(190, 196, 200));
+                }
+            }
+            return f;
+        };
+
+        SmartFrameStatus st_cup0;
+        RgbdFrame f0 = renderTableCupWithCoaster(0.0);
+        for (int k = 0; k < 8; ++k) st_cup0 = col.processFrame(f0);
+        // Repeat exact same 0-deg view -> should NOT duplicate snap and MUST report axisymmetric_low_texture
+        SmartFrameStatus st_cup_rep;
+        for (int k = 0; k < 8; ++k) st_cup_rep = col.processFrame(f0);
+        if (!st_cup_rep.axisymmetric_low_texture || col.passCount(1) != 1) {
+            fs::remove_all(d8, ec);
+            std::cerr << "[FAIL] Axisymmetric cup test failed: axisym=" << st_cup_rep.axisymmetric_low_texture
+                      << " snaps=" << col.passCount(1)
+                      << " det=" << st_cup_rep.object_detected << " tbl=" << st_cup_rep.has_table_plane
+                      << " lift=" << st_cup_rep.lifted_in_hand << " ext=" << st_cup_rep.obb_half_extents
+                      << " reason=" << st_cup_rep.gate_reason << "\n";
+            return 25;
+        }
+
+        // Rotate textured coaster 25 deg and 55 deg under stationary cup & outer desk -> MUST auto-snap!
+        for (double cdeg : {25.0, 55.0}) {
+            RgbdFrame fc = renderTableCupWithCoaster(cdeg);
+            for (int k = 0; k < 8; ++k) col.processFrame(fc);
+        }
+        const int cup_snaps = col.passCount(1);
+        fs::remove_all(d8, ec);
+        if (cup_snaps < 3) {
+            std::cerr << "[FAIL] Co-rotating coaster ring failed to trigger auto-snap: expected >=3, got " << cup_snaps << "\n";
+            return 26;
+        }
+        std::cout << "[PASS] Axisymmetric Low-Texture Cup & Coaster Ring Auto-Snap | axisym=1 snaps=" << cup_snaps << "\n";
+    }
+
+    // 9. Strict Auto-Snap Stability, Static ORB Veto, Top Hand-Swelling Veto, Manual Mode Readiness & Undo
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const std::string d9 = "/tmp/z2c_test_strict_readiness";
+        fs::remove_all(d9, ec);
+
+        CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+        SmartKeyframeCollector col;
+        col.startCapture(1, d9, intr);
+
+        auto renderTexturedTableCube = [&](double yaw_deg, double extra_top_m, uint8_t tint_shift) -> RgbdFrame {
+            RgbdFrame f;
+            f.width = 320; f.height = 240; f.intrinsics = intr; f.depth_scale = 0.001;
+            f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(24, 26, 30));
+            f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+            cv::Mat zbuf(240, 320, CV_64F, cv::Scalar(10.0));
+
+            for (int v = 130; v < 240; ++v) {
+                const double dir_y = (v - intr.cy) / intr.fy;
+                if (dir_y <= 1e-4) continue;
+                const double z = 0.048 / dir_y;
+                if (z < 0.14 || z > 0.65) continue;
+                for (int u = 0; u < 320; ++u) {
+                    const double x = (u - intr.cx) * z / intr.fx;
+                    if (std::abs(x) > 0.28) continue;
+                    zbuf.at<double>(v, u) = z;
+                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(z * 1000.0));
+                    const uint8_t tx = static_cast<uint8_t>((int((x + 0.4) * 160) ^ int(z * 190)) & 0x3F);
+                    f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(45 + tx, 85 + (tx / 2), 65 + (tx % 32));
+                }
+            }
+
+            const cv::Matx33d Rb = rotY(yaw_deg);
+            const cv::Vec3d t_b(0.0, 0.048 - 0.032, 0.28);
+            const cv::Vec3d ext(0.032, 0.032, 0.032);
+            static constexpr int kFaceBase[6][3] = {
+                {195, 70, 55},   // -X: blue
+                {55, 195, 70},   // +X: green
+                {70, 185, 195},  // -Y: yellow-cyan
+                {195, 195, 195}, // +Y: light gray
+                {45, 75, 205},   // -Z: red
+                {40, 145, 210},  // +Z: orange
+            };
+            for (int ax = 0; ax < 3; ++ax) {
+                for (double sgn : {-1.0, 1.0}) {
+                    const int fid = ax * 2 + (sgn > 0.0 ? 1 : 0);
+                    for (double a = -1.0; a <= 1.0; a += 0.013) {
+                        for (double b = -1.0; b <= 1.0; b += 0.013) {
+                            cv::Vec3d po(a * ext[0], b * ext[1], sgn * ext[2]);
+                            if (ax == 0) po = cv::Vec3d(sgn * ext[0], a * ext[1], b * ext[2]);
+                            else if (ax == 1) po = cv::Vec3d(a * ext[0], sgn * ext[1], b * ext[2]);
+                            const cv::Vec3d pc = Rb * po + t_b;
+                            if (pc[2] <= 0.12) continue;
+                            const int u = static_cast<int>(std::round(pc[0] * intr.fx / pc[2] + intr.cx));
+                            const int v = static_cast<int>(std::round(pc[1] * intr.fy / pc[2] + intr.cy));
+                            if (u >= 0 && u < 320 && v >= 0 && v < 240 && pc[2] < zbuf.at<double>(v, u)) {
+                                zbuf.at<double>(v, u) = pc[2];
+                                f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(pc[2] * 1000.0));
+                                const double fmod = 0.5 + 0.25 * (fid & 1);
+                                const int pat = (((int(std::floor((a + 1.0) * 4.5)) + fid) ^ int(std::floor((b + 1.0) * 4.5))) & 1) ? 24 : -24;
+                                const int cb = std::clamp(int(kFaceBase[fid][0] + 40 * std::sin(a * 7.0 * fmod) * std::cos(b * 8.0)) + pat + tint_shift, 20, 245);
+                                const int cg = std::clamp(int(kFaceBase[fid][1] + 40 * std::cos(a * 9.0 + fid)) + pat + tint_shift, 20, 245);
+                                const int cr = std::clamp(int(kFaceBase[fid][2] + 40 * std::sin(b * 8.0 + 2 * fid)) + pat + tint_shift, 20, 245);
+                                f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(static_cast<uint8_t>(cb), static_cast<uint8_t>(cg), static_cast<uint8_t>(cr));
+                            }
+                        }
+                    }
+                }
+            }
+            if (extra_top_m > 0.005) {
+                // Detached hand palm hovering directly onto the top of the cube without touching image border
+                const double y_top = 0.048 - 2.0 * ext[1] - extra_top_m;
+                for (double xw = -0.025; xw <= 0.025; xw += 0.00045) {
+                    for (double yh = y_top; yh <= 0.048 - 2.0 * ext[1] + 0.004; yh += 0.00045) {
+                        const double z = 0.265;
+                        const int u = static_cast<int>(std::round(xw * intr.fx / z + intr.cx));
+                        const int v = static_cast<int>(std::round(yh * intr.fy / z + intr.cy));
+                        if (u >= 0 && u < 320 && v >= 0 && v < 240 && z < zbuf.at<double>(v, u)) {
+                            zbuf.at<double>(v, u) = z;
+                            f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(z * 1000.0));
+                            f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(135, 165, 210);
+                        }
+                    }
+                }
+            }
+            return f;
+        };
+
+        auto feedN = [&](const RgbdFrame& f, int n) {
+            SmartFrameStatus s;
+            for (int k = 0; k < n; ++k) s = col.processFrame(f);
+            return s;
+        };
+
+        // 9a. Initial snap + micro-jitter (< 6 deg rotation + brightness shift) must NOT snap duplicate!
+        SmartFrameStatus st0 = feedN(renderTexturedTableCube(0.0, 0.0, 0), 10);
+        SmartFrameStatus st_jit;
+        std::string jit_log;
+        RgbdFrame f_jit = renderTexturedTableCube(5.0, 0.0, 18);
+        for (int k = 0; k < 10; ++k) {
+            st_jit = col.processFrame(f_jit);
+            if (st_jit.just_snapped) {
+                jit_log = "k=" + std::to_string(k) + " nov=" + std::to_string(st_jit.novelty_score)
+                        + " reason=" + st_jit.gate_reason + " sharp=" + std::to_string(st_jit.sharpness);
+            }
+        }
+        if (col.passCount(1) != 1 || st_jit.distinct_views_p1 != 1) {
+            fs::remove_all(d9, ec);
+            std::cerr << "[FAIL] Suite 9a micro-jitter leaked duplicate snap: p1=" << col.passCount(1)
+                      << " distinct=" << st_jit.distinct_views_p1 << " " << jit_log << "\n";
+            return 27;
+        }
+
+        // 9b. Detached top hand-swelling (>28% taller than ref) must block auto-snap!
+        SmartFrameStatus st_palm = feedN(renderTexturedTableCube(35.0, 0.042, 0), 10);
+        if (col.passCount(1) != 1 || !st_palm.hand_detected) {
+            fs::remove_all(d9, ec);
+            std::cerr << "[FAIL] Suite 9b hand-swelling guard failed: p1=" << col.passCount(1)
+                      << " hand=" << st_palm.hand_detected << " reason=" << st_palm.gate_reason << "\n";
+            return 28;
+        }
+
+        // 9c. Manual spam on identical 0-deg angle must save files when user asks, yet NOT inflate readiness!
+        col.pauseCapture();
+        for (int s = 0; s < 4; ++s) {
+            col.requestManualSnap();
+            st_jit = col.processFrame(renderTexturedTableCube(0.0, 0.0, 0));
+        }
+        if (col.totalSnapped() != 5 || st_jit.distinct_views_p1 != 1 || st_jit.ready_to_build) {
+            fs::remove_all(d9, ec);
+            std::cerr << "[FAIL] Suite 9c manual duplicate spam spoofed readiness: total=" << col.totalSnapped()
+                      << " distinct=" << st_jit.distinct_views_p1 << " ready=" << st_jit.ready_to_build << "\n";
+            return 29;
+        }
+
+        // 9d. Undo removes last 4 manual duplicates cleanly back down to 1 snap!
+        for (int u = 0; u < 4; ++u) {
+            if (!col.undoLastSnap()) {
+                fs::remove_all(d9, ec);
+                std::cerr << "[FAIL] Suite 9d undoLastSnap returned false\n";
+                return 30;
+            }
+        }
+        if (col.totalSnapped() != 1 || fs::exists(fs::path(d9) / "rgb" / "000004.png")) {
+            fs::remove_all(d9, ec);
+            std::cerr << "[FAIL] Suite 9d undo did not clean files/counts: total=" << col.totalSnapped() << "\n";
+            return 31;
+        }
+
+        // 9e. Full multi-angle rotation reaches ready_to_build == true
+        col.startCapture(1, d9, intr);
+        for (double a : {45.0, 95.0, 145.0, 200.0, 260.0}) {
+            feedN(renderTexturedTableCube(a, 0.0, 0), 10);
+        }
+        col.switchPass(2);
+        col.startCapture(2, d9, intr);
+        SmartFrameStatus st_done;
+        for (double a : {180.0, 235.0}) {
+            st_done = feedN(renderTexturedTableCube(a, 0.0, 0), 10);
+        }
+        fs::remove_all(d9, ec);
+        if (!st_done.ready_to_build || st_done.readiness_pct < 75 || st_done.distinct_views_p1 < 5 || st_done.distinct_views_p2 < 2) {
+            std::cerr << "[FAIL] Suite 9e multi-angle readiness failed: ready=" << st_done.ready_to_build
+                      << " pct=" << st_done.readiness_pct << " d1=" << st_done.distinct_views_p1
+                      << " d2=" << st_done.distinct_views_p2 << "\n";
+            return 32;
+        }
+
+        // 9f. Real session_20261207_140612 (Hokori mug) replay: reject static duplicates 01..05 & hand-clamped 08, 13!
+        const std::string mug_dir = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140612";
+        if (fs::exists(fs::path(mug_dir) / "rgb/000000.png") && fs::exists(fs::path(mug_dir) / "rgb/000015.png")) {
+            const std::string d9m = "/tmp/z2c_test_mug_replay";
+            fs::remove_all(d9m, ec);
+            CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
+            SmartKeyframeCollector col_m;
+            col_m.startCapture(1, d9m, rs_intr);
+            int accepted_ids[28] = {0};
+            for (int idx = 0; idx < 18; ++idx) {
+                char fn[32];
+                std::snprintf(fn, sizeof(fn), "%06d.png", idx);
+                RgbdFrame rf;
+                rf.rgb = cv::imread((fs::path(mug_dir) / "rgb" / fn).string(), cv::IMREAD_COLOR);
+                rf.depth_z16 = cv::imread((fs::path(mug_dir) / "depth_raw" / fn).string(), cv::IMREAD_UNCHANGED);
+                rf.width = static_cast<uint32_t>(rf.rgb.cols);
+                rf.height = static_cast<uint32_t>(rf.rgb.rows);
+                rf.intrinsics = rs_intr;
+                rf.depth_scale = 0.001;
+                for (int k = 0; k < 10; ++k) {
+                    const SmartFrameStatus s_m = col_m.processFrame(rf);
+                    if (s_m.just_snapped) accepted_ids[idx] = 1;
+                }
+            }
+            const int mug_p1 = col_m.passCount(1);
+            fs::remove_all(d9m, ec);
+            if (mug_p1 >= 10 || accepted_ids[1] || accepted_ids[2] || accepted_ids[3] ||
+                accepted_ids[4] || accepted_ids[5] || accepted_ids[8] || accepted_ids[13]) {
+                std::cerr << "[FAIL] Suite 9f 140612 mug replay let duplicate/hand frames through: p1=" << mug_p1
+                          << " a1=" << accepted_ids[1] << " a5=" << accepted_ids[5]
+                          << " a8=" << accepted_ids[8] << " a13=" << accepted_ids[13] << "\n";
+                return 33;
+            }
+            std::cout << "[PASS] Suite 9f Real 140612 Mug Replay: rejected 01..05 duplicates & 08/13 arm grabs (kept "
+                      << mug_p1 << " clean L1 views)\n";
+        }
+
+        // 9g. Real paper_cup session_20261207_160504 replay: ignore moving colleagues behind desk & detect axisymmetric cup;
+        // also verify manual snap blocks tabletop hand occlusion (160236/000001.png) with manual_rejected=true!
+        const std::string cup_dir = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/paper_cup/session_20261207_160504";
+        const std::string cup_hand_rgb = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/paper_cup/session_20261207_160236/rgb/000001.png";
+        const std::string cup_hand_dep = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/paper_cup/session_20261207_160236/depth_raw/000001.png";
+        if (fs::exists(fs::path(cup_dir) / "rgb/000000.png") && fs::exists(fs::path(cup_dir) / "rgb/000015.png")) {
+            const std::string d9c = "/tmp/z2c_test_papercup_replay";
+            fs::remove_all(d9c, ec);
+            CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
+            SmartKeyframeCollector col_pc;
+            col_pc.startCapture(1, d9c, rs_intr);
+            SmartFrameStatus s_pc;
+            for (int idx = 0; idx < 16; ++idx) {
+                char fn[32];
+                std::snprintf(fn, sizeof(fn), "%06d.png", idx);
+                RgbdFrame rf;
+                rf.rgb = cv::imread((fs::path(cup_dir) / "rgb" / fn).string(), cv::IMREAD_COLOR);
+                rf.depth_z16 = cv::imread((fs::path(cup_dir) / "depth_raw" / fn).string(), cv::IMREAD_UNCHANGED);
+                rf.width = static_cast<uint32_t>(rf.rgb.cols);
+                rf.height = static_cast<uint32_t>(rf.rgb.rows);
+                rf.intrinsics = rs_intr;
+                rf.depth_scale = 0.001;
+                for (int k = 0; k < 10; ++k) {
+                    s_pc = col_pc.processFrame(rf);
+                }
+            }
+            const int cup_p1 = col_pc.passCount(1);
+            if (!s_pc.axisymmetric_low_texture || cup_p1 != 1) {
+                fs::remove_all(d9c, ec);
+                std::cerr << "[FAIL] Suite 9g real paper_cup 160504 replay: axisym=" << s_pc.axisymmetric_low_texture
+                          << " p1=" << cup_p1 << " (expected axisym=1, p1=1)\n";
+                return 34;
+            }
+            if (fs::exists(cup_hand_rgb) && fs::exists(cup_hand_dep)) {
+                RgbdFrame rf_h;
+                rf_h.rgb = cv::imread(cup_hand_rgb, cv::IMREAD_COLOR);
+                rf_h.depth_z16 = cv::imread(cup_hand_dep, cv::IMREAD_UNCHANGED);
+                rf_h.width = static_cast<uint32_t>(rf_h.rgb.cols);
+                rf_h.height = static_cast<uint32_t>(rf_h.rgb.rows);
+                rf_h.intrinsics = rs_intr;
+                rf_h.depth_scale = 0.001;
+                col_pc.pauseCapture();
+                col_pc.requestManualSnap();
+                const SmartFrameStatus st_hand = col_pc.processFrame(rf_h);
+                if (!st_hand.manual_rejected || col_pc.passCount(1) != 1) {
+                    fs::remove_all(d9c, ec);
+                    std::cerr << "[FAIL] Suite 9g manual hand-blocking check failed: rejected="
+                              << st_hand.manual_rejected << " p1=" << col_pc.passCount(1) << "\n";
+                    return 35;
+                }
+            }
+            fs::remove_all(d9c, ec);
+            std::cout << "[PASS] Suite 9g Real Paper Cup 160504 Replay: axisym=1, stopped background duplicate burst (p1=1) & blocked manual hand snap\n";
+        }
+        std::cout << "[PASS] Strict Auto-Snap Stability, Static ORB Veto, Readiness & Undo Suite\n";
     }
 
     std::cout << "=== ALL ZERO2CAD TESTS PASSED ===\n";

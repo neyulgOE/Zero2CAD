@@ -77,6 +77,8 @@ private:
     double _half_extent_m = 0.128;
     double _trunc_dist_m = 0.008;
     uint8_t _global_octant_mask = 0;
+    int _act_min_x = 128, _act_min_y = 128, _act_min_z = 128;
+    int _act_max_x = -1,  _act_max_y = -1,  _act_max_z = -1;
     std::vector<Voxel> _voxels;
 };
 

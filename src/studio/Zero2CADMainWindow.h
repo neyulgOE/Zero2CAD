@@ -5,11 +5,13 @@
 #include "UnifiedViewport3D.h"
 #include "z2c/cad/CADHierarchyBuilder.h"
 #include "z2c/engine/SceneGraphManager.h"
+#include "z2c/engine/SmartKeyframeCollector.h"
 #include "z2c/hal/ISensorSource.h"
 #include "z2c/hal/MuJoCoSimSource.h"
 
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QColor>
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QLabel>
@@ -61,6 +63,7 @@ protected:
 private slots:
     void switchWorkspace(int mode_id);
     void onQuickDemoClicked();
+    void closeActiveSource();
     void onSourceComboActivated(int index);
     void onPlayPauseClicked();
     void onRecordToggled();
@@ -80,9 +83,18 @@ private slots:
     void onCanvasBoxSelected(const QRect& img_rect);
     void onCanvasRoiChanged(bool active);
 
-    // Workspace ①: Scan & Offline Reconstruction & 6-Step Postprocess
-    void onFinishLiveScanClicked();
+    // Workspace ①: Smart Keyframe Scanner, Offline Reconstruction & 6-Step Postprocess
+    void onSmartStartOrPauseClicked();
+    void onSmartManualSnapClicked();
+    void onSmartSnapModeChanged(int index);
+    void onSmartUndoLastSnapClicked();
+    void onSmartSwitchPass2Clicked();
+    void onSmartBuildMeshClicked();
+    void onSmartResetClicked();
     void onRunOfflineReconstructClicked();
+    void onOfflineMeshListClicked(QListWidgetItem* item);
+    void onOpenScanMeshClicked();
+    void onClearViewportMeshClicked();
     void onRunCadPostprocessClicked();
 
     // Workspace ②: CAD Prep, Real GPU Training, Verification & RKNN
@@ -109,35 +121,46 @@ private:
 
     void populateSourcesCombo();
     void populateOfflineRecordsCombo();
-    void populateCadFilesList();
+    void populateOfflineMeshesList(const QString& select_path = QString());
+    void populateCadFilesList(const QString& select_path = QString());
     void populateOnnxModelsList(const QString& select_path = QString());
 
     bool openSourceSpec(const QString& spec);
     bool openStaticRgbdDialog();
     bool startMuJoCoVirtualSim();
     QString findMatchingCadMeshForActiveModel() const;
-    bool loadOnnxModelByPath(const QString& path);
+    void requestAsyncModelLoad(const QString& path);
+    void requestAsyncTrackerReset();
 
-    // Async Latest-Frame Worker + Synchronous Stepper Execution
+    // Async Latest-Frame Worker (ALL inference runs off-UI-thread so GUI stays 60 FPS!)
     void startInferWorker();
     void stopInferWorker();
-    void submitAsyncInference(const RgbdFrame& frame);
-    void runSynchronousInferenceOnCurrentFrame(bool single_shot = false);
+    void submitAsyncInference(const RgbdFrame& frame, bool single_shot = false, bool force_override = false);
+    void runAsynccrystallizeOnMesh(const QString& input_ply, bool switch_to_train_after);
 
     void refreshDisplayViews();
     void updateTelemetryReadouts(const std::vector<ObjectPose>& poses, double latency_ms);
     void appendLog(const QString& msg);
     QString resolveProjectRoot() const;
     QString resolvePythonBin() const;
+    QString outputSubdir(const QString& rel) const;
+    void ensureOutputDirectories() const;
+    void setActiveSourceBadge(const QString& text, const QColor& accent);
+    void updateLiveRecordingIndicator(bool force = false);
 
-    WorkspaceMode _mode = ModeRun6DoF;
+    WorkspaceMode _mode = ModeScan3D;
     SourceKind _source_kind = SourceKind::None;
     std::unique_ptr<ISensorSource> _sensor;
     MuJoCoSimSource* _mujoco_ptr = nullptr; // Non-owning convenience pointer when _source_kind == MuJoCoSim
     AsyncRingRecorder _recorder;
     SceneGraphManager _scene_mgr;
+    SmartKeyframeCollector _smart_scanner;
+    SmartFrameStatus _latest_smart_status;
+    SceneRenderSnapshot _render_snap;
 
     RgbdFrame _latest_frame;
+    uint64_t _latest_frame_seq = 0;
+    uint64_t _last_depth_vis_seq = 0;
     std::vector<ObjectPose> _latest_poses;
     double _latest_latency_ms = 0.0;
     bool _latest_has_gt = false;
@@ -147,9 +170,16 @@ private:
     QTimer* _stream_timer = nullptr;
     bool _paused = false;
     int _tick_count = 0;
+    bool _need_cloud_autocenter = true;
+    QString _saved_source_badge = "CHƯA MỞ NGUỒN";
+    QColor _saved_source_accent = QColor(71, 85, 105);
+    int _last_rec_badge_frames = -1;
 
     // Bag / Dataset Stepper State
     bool _bag_auto_play = false;
+    bool _bag_at_eof = false;
+    bool _demo_active = false;
+    bool _auto_paused_by_train_tab = false;
     int _bag_frame_idx = 0;
     double _bag_lat_sum = 0.0;
     double _bag_lat_min = 9999.0;
@@ -163,17 +193,37 @@ private:
     bool _infer_stop = false;
     bool _infer_has_job = false;
     std::atomic<bool> _infer_busy{false};
+    std::atomic<uint64_t> _session_epoch{1};
     RgbdFrame _infer_job_frame;
     cv::Rect _infer_job_roi;
     bool _infer_job_run_cad = true;
+    bool _infer_job_single_shot = false;
+    bool _infer_job_want_fg_mask = false;
+    bool _infer_job_want_live_mesh = false;
+    bool _infer_job_cov_color = true;
+    bool _infer_job_use_smart_scan = false;
+    bool _infer_job_is_bag_step = false;
+    bool _smart_use_roi_hint = false;
+    uint64_t _infer_job_epoch = 1;
+    bool _has_pending_onnx = false;
+    QString _pending_onnx_path;
+    bool _has_pending_flags = false;
+    bool _pending_multi_inst = false;
+    bool _pending_temporal = true;
+    bool _pending_reset_track = false;
+    std::atomic<uint64_t> _worker_seen_mesh_rev{0};
+    bool _worker_seen_cov_mode = true;
 
     // Active Background Python Subprocesses
     QProcess* _offline_recon_proc = nullptr;
+    QProcess* _smart_build_proc = nullptr;
     QProcess* _train_proc = nullptr;
 
     // ─── Top Navigation & Media Header ──────────────────────────────────────
+    QPushButton* _btn_demo = nullptr;
     QButtonGroup* _ws_btn_group = nullptr;
     QComboBox* _combo_sources = nullptr;
+    QPushButton* _btn_stop_source = nullptr;
     QPushButton* _btn_play_pause = nullptr;
     QPushButton* _btn_record = nullptr;
     QPushButton* _btn_snapshot = nullptr;
@@ -201,11 +251,23 @@ private:
     // ─── Right Contextual Stack (4 Clean Pages) ─────────────────────────────
     QStackedWidget* _right_stack = nullptr;
 
-    // Page ①: Scan & Reconstruct & 6-Step Postprocess
+    // Page ①: Smart Scanner, Offline SfM & 6-Step Postprocess
     QTabWidget* _scan_tabs = nullptr;
     QLineEdit* _edit_live_scan_name = nullptr;
+    QComboBox* _combo_snap_mode = nullptr;
+    QLabel* _lbl_live_frame_quality = nullptr;
     QProgressBar* _bar_live_cov = nullptr;
     QLabel* _lbl_live_scan_hint = nullptr;
+    QPushButton* _btn_smart_pass1 = nullptr;
+    QPushButton* _btn_smart_snap = nullptr;
+    QPushButton* _btn_smart_undo = nullptr;
+    QPushButton* _btn_smart_pass2 = nullptr;
+    QPushButton* _btn_smart_build = nullptr;
+    QProgressBar* _bar_smart_build = nullptr;
+    QLabel* _lbl_saved_mesh_path = nullptr;
+    QPushButton* _btn_open_mesh_dir = nullptr;
+    QPushButton* _btn_save_mesh_copy = nullptr;
+    QString _smart_session_name;
 
     QComboBox* _combo_offline_records = nullptr;
     QComboBox* _combo_offline_mode = nullptr;
@@ -213,6 +275,7 @@ private:
     QCheckBox* _chk_offline_promptda = nullptr;
     QPushButton* _btn_offline_run = nullptr;
     QProgressBar* _bar_offline_prog = nullptr;
+    QListWidget* _list_offline_meshes = nullptr;
 
     QPushButton* _btn_postprocess_cad = nullptr;
     QCheckBox* _chk_pp_bilateral = nullptr;
@@ -221,6 +284,7 @@ private:
     QCheckBox* _chk_pp_solidify = nullptr;
     QCheckBox* _chk_pp_sharpen = nullptr;
     QCheckBox* _chk_pp_align_mm = nullptr;
+    QCheckBox* _chk_pp_crystallize = nullptr;
 
     // Page ②: CAD Prep & Real GPU Training
     QListWidget* _list_cad = nullptr;

@@ -133,6 +133,83 @@ void SceneGraphManager::clearModelFreeObjects() {
     _free_trackers.clear();
 }
 
+bool SceneGraphManager::hasActiveModelFreeObject() const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    return !_free_trackers.empty();
+}
+
+CanonicalMesh SceneGraphManager::extractActiveModelFreeLiveMesh(bool color_by_coverage) const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    if (_free_trackers.empty()) return CanonicalMesh{};
+    return _free_trackers.back()->extractLiveMesh(color_by_coverage);
+}
+
+CanonicalMesh SceneGraphManager::crystallizeActiveModelFreeMesh() const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    if (_free_trackers.empty()) return CanonicalMesh{};
+    return _free_trackers.back()->crystallizeToCanonicalMesh();
+}
+
+SceneRenderSnapshot SceneGraphManager::captureRenderSnapshot(bool include_fg_mask,
+                                                             bool include_live_mesh,
+                                                             bool color_by_coverage,
+                                                             uint64_t& io_last_mesh_rev,
+                                                             bool& io_last_cov_mode) const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    SceneRenderSnapshot snap;
+    snap.cad_initialized = _cad_estimator.isInitialized();
+    if (snap.cad_initialized) {
+        snap.cad_model_name = _cad_estimator.modelName();
+        snap.cad_is_floor_standing = _cad_estimator.isFloorStanding();
+        snap.cad_bounding_diag_m = _cad_estimator.realBoundingDiagM();
+        snap.cad_min = _cad_estimator.cadMin();
+        snap.cad_max = _cad_estimator.cadMax();
+        snap.cad_edges = _cad_estimator.cadFeatureEdges();
+        snap.cad_surface_pts = _cad_estimator.cadSurfacePts();
+        snap.last_valid_depth_pts = _cad_estimator.lastValidDepthPts();
+    }
+
+    snap.free_entities.reserve(_free_trackers.size());
+    for (const auto& ft : _free_trackers) {
+        FreeEntitySnapshot fe;
+        fe.instance_id = ft->instanceId();
+        fe.bbox_min = ft->bboxMinObj();
+        fe.bbox_max = ft->bboxMaxObj();
+        fe.state = ft->state();
+        fe.fused_keyframes = ft->fusedKeyframesCount();
+        fe.coverage_ratio = ft->surfaceCoverageRatio();
+        fe.mesh_revision = ft->meshRevision();
+        snap.free_entities.push_back(fe);
+
+        if (include_fg_mask) {
+            const cv::Mat& fg = ft->lastForegroundMask();
+            if (!fg.empty()) {
+                if (snap.combined_fg_mask.empty()) {
+                    snap.combined_fg_mask = fg.clone();
+                } else if (snap.combined_fg_mask.size() == fg.size()) {
+                    cv::bitwise_or(snap.combined_fg_mask, fg, snap.combined_fg_mask);
+                }
+            }
+        }
+    }
+
+    if (!_free_trackers.empty()) {
+        snap.has_active_free = true;
+        snap.active_free = snap.free_entities.back();
+        const auto& aft = _free_trackers.back();
+        if (include_live_mesh &&
+            (aft->meshRevision() != io_last_mesh_rev || color_by_coverage != io_last_cov_mode)) {
+            snap.live_mesh = aft->extractLiveMesh(color_by_coverage);
+            snap.has_new_live_mesh = !snap.live_mesh.empty();
+            io_last_mesh_rev = aft->meshRevision();
+            io_last_cov_mode = color_by_coverage;
+        }
+    } else {
+        io_last_mesh_rev = 0;
+    }
+    return snap;
+}
+
 std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
                                                         bool run_cad_branch,
                                                         const cv::Rect& roi_hint,

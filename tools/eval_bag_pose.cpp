@@ -29,9 +29,93 @@ static double percentileOf(std::vector<double> v, double p) {
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--static") {
+        if (argc < 11) {
+            std::cerr << "Usage: " << argv[0]
+                      << " --static <rgb_path> <depth_path> <fx> <fy> <cx> <cy> <depth_scale_m> <onnx_path> <out_dir> [--multi]\n";
+            return 1;
+        }
+        const std::string rgb_path = argv[2];
+        const std::string depth_path = argv[3];
+        const double fx = std::stod(argv[4]);
+        const double fy = std::stod(argv[5]);
+        const double cx = std::stod(argv[6]);
+        const double cy = std::stod(argv[7]);
+        const double depth_scale_m = std::stod(argv[8]);
+        const std::string onnx_path = argv[9];
+        const std::string out_dir = argv[10];
+        bool multi_mode = false;
+        for (int i = 11; i < argc; ++i) {
+            if (std::string(argv[i]) == "--multi") multi_mode = true;
+        }
+
+        cv::Mat rgb = cv::imread(rgb_path, cv::IMREAD_COLOR);
+        cv::Mat depth = cv::imread(depth_path, cv::IMREAD_UNCHANGED);
+        if (rgb.empty() || depth.empty() || depth.type() != CV_16UC1) {
+            std::cerr << "[eval_bag_pose --static] Failed to load valid RGB/16-bit depth image.\n";
+            return 2;
+        }
+
+        fs::create_directories(out_dir);
+        tmcad::UniversalPoseEstimator estimator;
+        if (!estimator.loadModelOnnx(onnx_path)) {
+            std::cerr << "[eval_bag_pose --static] Failed to load ONNX: " << onnx_path << "\n";
+            return 3;
+        }
+        estimator.setMultiInstanceMode(multi_mode, 4);
+        estimator.setTemporalTrackingEnabled(false);
+
+        CameraIntrinsics intr(rgb.cols, rgb.rows, fx, fy, cx, cy, depth_scale_m);
+        intr.glass_offset_x_m = 0.0;
+        auto poses = estimator.estimateMultiObjects(rgb, depth, intr);
+        const double diag_m = estimator.realBoundingDiagM();
+        const bool floor_mode = estimator.isFloorStanding();
+        poses.erase(std::remove_if(poses.begin(), poses.end(), [&](const tmcad::ObjectPose& p) {
+            return !tmcad::DetectionAcceptancePolicy::isAccepted(p, diag_m, floor_mode, false);
+        }), poses.end());
+
+        cv::Mat vis = rgb.clone();
+        estimator.drawMultiOverlay(vis, poses, intr);
+        cv::imwrite((fs::path(out_dir) / "static_overlay.jpg").string(), vis);
+
+        std::ofstream js((fs::path(out_dir) / "static_eval.json").string());
+        js << "{\n  \"latency_ms\": " << std::fixed << std::setprecision(2) << estimator.lastTotalLatencyMs()
+           << ",\n  \"accepted_count\": " << poses.size() << ",\n  \"poses\": [\n";
+        for (size_t k = 0; k < poses.size(); ++k) {
+            const auto& p = poses[k];
+            const float sil = estimator.computeMaskSilhouetteIoU(p, estimator.lastFgMask2D(), intr);
+            js << "    {\"idx\": " << k
+               << ", \"confidence\": " << std::setprecision(4) << p.confidence
+               << ", \"rmse_mm\": " << std::setprecision(2) << (p.rmse_m * 1000.0)
+               << ", \"inlier_ratio\": " << std::setprecision(4) << p.inlier_ratio
+               << ", \"sil_iou\": " << sil
+               << ", \"t_m\": [" << std::setprecision(6) << p.t[0] << ", " << p.t[1] << ", " << p.t[2] << "]"
+               << ", \"R\": ["
+               << p.R(0,0) << ", " << p.R(0,1) << ", " << p.R(0,2) << ", "
+               << p.R(1,0) << ", " << p.R(1,1) << ", " << p.R(1,2) << ", "
+               << p.R(2,0) << ", " << p.R(2,1) << ", " << p.R(2,2) << "]"
+               << "}" << (k + 1 < poses.size() ? "," : "") << "\n";
+        }
+        js << "  ]\n}\n";
+
+        std::cout << "[Zero2CAD eval_bag_pose --static] Accepted: " << poses.size()
+                  << " | Latency: " << std::fixed << std::setprecision(1) << estimator.lastTotalLatencyMs() << " ms\n";
+        for (size_t k = 0; k < poses.size(); ++k) {
+            const auto& p = poses[k];
+            const float sil = estimator.computeMaskSilhouetteIoU(p, estimator.lastFgMask2D(), intr);
+            std::cout << "  #" << k << " conf=" << std::setprecision(3) << p.confidence
+                      << " rmse=" << std::setprecision(2) << (p.rmse_m * 1000.0) << " mm"
+                      << " sil_iou=" << std::setprecision(3) << sil
+                      << " t_mm=[" << std::setprecision(1) << p.t[0]*1000.0 << ", " << p.t[1]*1000.0 << ", " << p.t[2]*1000.0 << "]\n";
+        }
+        return 0;
+    }
+
     if (argc < 4) {
         std::cerr << "Usage: " << argv[0]
-                  << " <bag_path> <onnx_path> <out_dir> [--max-frames N] [--multi] [--temporal] [--no-overlays]\n";
+                  << " <bag_path> <onnx_path> <out_dir> [--max-frames N] [--multi] [--temporal] [--no-overlays]\n"
+                  << "   or: " << argv[0]
+                  << " --static <rgb_path> <depth_path> <fx> <fy> <cx> <cy> <depth_scale_m> <onnx_path> <out_dir> [--multi]\n";
         return 1;
     }
 

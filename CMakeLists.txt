@@ -18,23 +18,49 @@ find_package(realsense2 REQUIRED)
 find_package(OpenMP QUIET)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
-# Locate ONNX Runtime
-set(ORT_INC_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/include")
-set(ORT_LINK_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../TMCAD/libs/onnxruntime/include")
-    list(APPEND ORT_INC_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../TMCAD/libs/onnxruntime/include")
-    list(APPEND ORT_LINK_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../TMCAD/libs/onnxruntime")
+# Prefer workspace .venv_v2 python if present for locating CUDA ONNX Runtime & cuDNN
+set(_Z2C_ORT_PY "${Python3_EXECUTABLE}")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.venv_v2/bin/python3")
+    set(_Z2C_ORT_PY "${CMAKE_CURRENT_SOURCE_DIR}/.venv_v2/bin/python3")
 endif()
-if(Python3_EXECUTABLE)
+
+set(ORT_PY_CAPI "")
+set(Z2C_CUDNN_LIB_DIR "")
+if(_Z2C_ORT_PY)
     execute_process(
-        COMMAND "${Python3_EXECUTABLE}" -c "import onnxruntime, os; print(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi'))"
+        COMMAND "${_Z2C_ORT_PY}" -c "import onnxruntime, os; print(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi'))"
         OUTPUT_VARIABLE ORT_PY_CAPI
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
     )
-    if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}")
-        list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
-    endif()
+    execute_process(
+        COMMAND "${_Z2C_ORT_PY}" -c "import nvidia.cudnn, os; print(os.path.join(os.path.dirname(nvidia.cudnn.__file__), 'lib'))"
+        OUTPUT_VARIABLE Z2C_CUDNN_LIB_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+endif()
+
+# Locate ONNX Runtime (prefer CUDA-enabled Python capi dir first if present!)
+set(ORT_INC_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/include")
+set(ORT_LINK_DIRS "")
+if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}/libonnxruntime_providers_cuda.so")
+    list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
+    message(STATUS "Zero2CAD: Found CUDA ONNX Runtime CAPI at ${ORT_PY_CAPI}")
+endif()
+list(APPEND ORT_LINK_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../TMCAD/libs/onnxruntime/include")
+    list(APPEND ORT_INC_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../TMCAD/libs/onnxruntime/include")
+    list(APPEND ORT_LINK_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/../TMCAD/libs/onnxruntime")
+endif()
+if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}" AND NOT EXISTS "${ORT_PY_CAPI}/libonnxruntime_providers_cuda.so")
+    list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
+endif()
+if(Z2C_CUDNN_LIB_DIR AND EXISTS "${Z2C_CUDNN_LIB_DIR}")
+    list(APPEND ORT_LINK_DIRS "${Z2C_CUDNN_LIB_DIR}")
+endif()
+if(EXISTS "/usr/local/cuda-12.8/lib64")
+    list(APPEND ORT_LINK_DIRS "/usr/local/cuda-12.8/lib64")
 endif()
 
 # Locate MuJoCo SDK (local symlink libs/mujoco or ../TMCAD/libs/mujoco)
@@ -95,6 +121,7 @@ add_library(z2c_engine STATIC
     src/engine/model_based/TemporalPoseTracker.cpp
     src/engine/model_based/UniversalPoseEstimator.cpp
     src/engine/model_free/ModelFreeTracker.cpp
+    src/engine/model_free/SmartKeyframeCollector.cpp
     src/engine/SceneGraphManager.cpp
 )
 target_include_directories(z2c_engine PUBLIC
@@ -119,6 +146,7 @@ z2c_apply_simd(z2c_cad)
 add_executable(eval_bag_pose tools/eval_bag_pose.cpp)
 target_link_libraries(eval_bag_pose PRIVATE z2c_engine)
 set_target_properties(eval_bag_pose PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}" INSTALL_RPATH "${Z2C_RUNTIME_RPATH}")
+target_link_options(eval_bag_pose PRIVATE "-Wl,--disable-new-dtags")
 z2c_apply_simd(eval_bag_pose)
 
 # ─── Automated Unit & Architecture Tests ─────────────────────────────────────
@@ -126,7 +154,8 @@ if(Z2C_BUILD_TESTS)
     enable_testing()
     add_executable(z2c_unit_tests tests/z2c_unit_tests.cpp)
     target_link_libraries(z2c_unit_tests PRIVATE z2c_engine z2c_cad)
-    set_target_properties(z2c_unit_tests PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}")
+    set_target_properties(z2c_unit_tests PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}" INSTALL_RPATH "${Z2C_RUNTIME_RPATH}")
+    target_link_options(z2c_unit_tests PRIVATE "-Wl,--disable-new-dtags")
     add_test(NAME z2c_unit_tests COMMAND z2c_unit_tests)
 endif()
 
@@ -156,6 +185,7 @@ if(Z2C_BUILD_STUDIO_GUI)
         Qt5::OpenGL
         OpenGL::GL
     )
-    set_target_properties(Zero2CADStudio PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}" INSTALL_RPATH "${Z2C_RUNTIME_RPATH}")
+        set_target_properties(Zero2CADStudio PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}" INSTALL_RPATH "${Z2C_RUNTIME_RPATH}")
+    target_link_options(Zero2CADStudio PRIVATE "-Wl,--disable-new-dtags")
     z2c_apply_simd(Zero2CADStudio)
 endif()

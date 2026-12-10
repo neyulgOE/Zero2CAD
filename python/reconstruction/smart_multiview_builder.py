@@ -2221,14 +2221,17 @@ def _analyze_single_frame_axisymmetry(
         "tilt_deg": 90.0,
         "mask_px": 0,
         "kf_data": None,
+        "reject": "",
     }
     m_i = masks[i]
     if m_i is None:
+        info["reject"] = "no_mask"
         return info
     m_u8 = (m_i > 0).astype(np.uint8)
     mask_px = int(np.count_nonzero(m_u8))
     info["mask_px"] = mask_px
     if mask_px < 300 or not metas[i].get("has_table", False):
+        info["reject"] = "small_mask" if mask_px < 300 else "no_table"
         return info
 
     pl = np.asarray(metas[i]["plane_abcd"], dtype=np.float64)
@@ -2247,7 +2250,9 @@ def _analyze_single_frame_axisymmetry(
     nrm_cam = _compute_cam_normal_map_smooth(depth_np[i], m_u8, fx, fy, cx, cy, depth_scale)
     z_m = depth_np[i].astype(np.float32) / float(depth_scale)
     valid = (m_u8 > 0) & (z_m >= 0.10) & (z_m <= 1.10) & (np.linalg.norm(nrm_cam, axis=-1) > 0.5)
+    info["depth_hole_frac"] = round(float(np.mean(z_m[m_u8 > 0] <= 0.08)), 3)
     if int(np.count_nonzero(valid)) < 120:
+        info["reject"] = "few_depth_px"
         return info
 
     ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(n_tbl[0]) < 0.8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
@@ -2285,15 +2290,18 @@ def _analyze_single_frame_axisymmetry(
     is_upright = (tilt_deg <= 13.5) and (hand_ratio < 0.02)
     info["is_upright_table"] = is_upright
     if colorful_flag or not is_upright:
+        info["reject"] = "colorful" if colorful_flag else f"not_upright(tilt={tilt_deg:.1f},hand={hand_ratio:.3f})"
         return info
 
     H_i = float(np.percentile(pts_t[:, 2], 99.9))
     if H_i < 0.020 or H_i > 0.40:
+        info["reject"] = f"height({H_i*1000:.1f}mm)"
         return info
 
     n_xy_len = np.hypot(nrm_t[:, 0], nrm_t[:, 1])
     side = is_core & (pts_t[:, 2] >= 0.14 * H_i) & (pts_t[:, 2] <= 0.86 * H_i) & (n_xy_len >= 0.55)
     if int(np.count_nonzero(side)) < 80:
+        info["reject"] = "few_side_pts"
         return info
 
     p_s = pts_t[side, :2]
@@ -2305,6 +2313,7 @@ def _analyze_single_frame_axisymmetry(
     eigs = np.linalg.eigvalsh(T_cov)
     eig_ratio = float(eigs.min()) / max(1e-9, float(eigs.max()))
     if eig_ratio < 0.075:
+        info["reject"] = f"eig_ratio({eig_ratio:.3f})"
         return info
 
     w_h = np.ones(len(t_k), dtype=np.float64)
@@ -2328,12 +2337,14 @@ def _analyze_single_frame_axisymmetry(
     r_sc = np.hypot(p_sc[:, 0], p_sc[:, 1])
     r_med_s = float(np.median(r_sc))
     if r_med_s < 0.010 or r_med_s > 0.16:
+        info["reject"] = f"radius({r_med_s*1000:.1f}mm)"
         return info
 
     rad_dot = pts_t[:, 0] * nrm_t[:, 0] + pts_t[:, 1] * nrm_t[:, 1]
     r_all = np.hypot(pts_t[:, 0], pts_t[:, 1])
     outer_sw = (rad_dot > 0.0) & (n_xy_len >= 0.45) & (pts_t[:, 2] >= 0.10 * H_i) & (pts_t[:, 2] <= 0.92 * H_i)
     if int(np.count_nonzero(outer_sw)) < 80:
+        info["reject"] = "few_outer_pts"
         return info
 
     r_out = r_all[outer_sw]
@@ -2367,21 +2378,27 @@ def _analyze_single_frame_axisymmetry(
         info["has_handle_protrusion"] = True
 
     if float(np.median(d_perp)) > max(0.0046, 0.16 * r_med_s):
+        info["reject"] = f"axis_resid_med({np.median(d_perp)*1000:.1f}mm)"
         return info
     if float(np.mean(d_perp <= max(0.0052, 0.18 * r_med_s))) < 0.50:
+        info["reject"] = "axis_inlier_frac"
         return info
     if pop_bins < 4:
+        info["reject"] = f"pop_bins({pop_bins})"
         return info
     if max_std > max(0.0026, 0.065 * r_med_o) or max_p98_diff > max(0.0056, 0.14 * r_med_o):
+        info["reject"] = f"ring_spread(std={max_std*1000:.1f},p98={max_p98_diff*1000:.1f}mm,r={r_med_o*1000:.1f})"
         return info
     coef_rz = np.polyfit(z_out, r_out, 1)
     cone_rmse = float(np.sqrt(np.mean((r_out - np.polyval(coef_rz, z_out)) ** 2)))
     if cone_rmse > max(0.0030, 0.090 * r_med_o):
+        info["reject"] = f"cone_rmse({cone_rmse*1000:.1f}mm)"
         return info
 
     bgr_sw = bgr_v[outer_sw]
     lab_sw = cv2.cvtColor(bgr_sw.reshape(-1, 1, 3), cv2.COLOR_BGR2Lab).reshape(-1, 3).astype(np.float32)
     if float(np.max(np.std(lab_sw[:, 1:3], axis=0))) > 7.0:
+        info["reject"] = "chroma_std"
         return info
 
     info["is_axisym"] = True
@@ -2502,6 +2519,115 @@ def _revolve_closed_profile_mesh(prof_arr: np.ndarray, n_seg: int = 96) -> Optio
         mesh.triangles = o3d.utility.Vector3iVector(tt[:, [0, 2, 1]])
     mesh.compute_vertex_normals()
     return mesh
+
+
+def _protrusion_profile_y(bw_ext: np.ndarray, res_2d: float, half_thick_y: float) -> np.ndarray:
+    """Half-thickness field y(x, z) of a handle/protrusion from its 2D (x, z) occupancy (elliptical bevel)."""
+    bw_clean = cv2.morphologyEx(bw_ext.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    dt_in = cv2.distanceTransform(bw_clean, cv2.DIST_L2, 5).astype(np.float64) * float(res_2d)
+    dt_in = cv2.GaussianBlur(dt_in.astype(np.float32), (5, 5), 1.0).astype(np.float64)
+    bevel_r = min(float(half_thick_y), 0.0045)
+    return float(half_thick_y) * np.sqrt(np.clip(dt_in / max(1e-6, bevel_r), 0.0, 1.0))
+
+
+def _union_body_and_protrusion_sdf(
+    body: o3d.geometry.TriangleMesh,
+    profile_y: np.ndarray,
+    xs_2d: np.ndarray,
+    zs_2d: np.ndarray,
+    color_source: o3d.geometry.TriangleMesh,
+    voxel: float = 0.0008,
+    max_tris: int = 70000,
+) -> Optional[o3d.geometry.TriangleMesh]:
+    """Watertight boolean union of a closed revolved body and a bevelled planar protrusion via SDF min + marching cubes.
+
+    Concatenating the two meshes (old behaviour) leaves two intersecting shells, which is not a valid solid.
+    Returns None when the inputs do not allow a clean union (caller keeps the old result).
+    """
+    try:
+        import pyvista as pv
+    except Exception:
+        return None
+    if not (body.is_edge_manifold(allow_boundary_edges=False) and body.is_vertex_manifold()):
+        return None
+    vb = np.asarray(body.vertices)
+    has_h = profile_y > 1e-4
+    if not np.any(has_h):
+        return None
+    zi, xi = np.nonzero(has_h)
+    y_max = float(profile_y.max())
+    lo = np.minimum(vb.min(axis=0), [xs_2d[xi.min()], -y_max, zs_2d[zi.min()]]) - 3 * voxel
+    hi = np.maximum(vb.max(axis=0), [xs_2d[xi.max()], y_max, zs_2d[zi.max()]]) + 3 * voxel
+    dims = np.ceil((hi - lo) / voxel).astype(int) + 1
+    if int(np.prod(dims)) > 14_000_000:
+        voxel = float(voxel * (np.prod(dims) / 14_000_000.0) ** (1.0 / 3.0))
+        dims = np.ceil((hi - lo) / voxel).astype(int) + 1
+    gx = lo[0] + np.arange(dims[0]) * voxel
+    gy = lo[1] + np.arange(dims[1]) * voxel
+    gz = lo[2] + np.arange(dims[2]) * voxel
+    # VTK ImageData point order: x fastest, then y, then z
+    Z, Y, X = np.meshgrid(gz, gy, gx, indexing="ij")
+    pts = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()]).astype(np.float32)
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(body))
+    sdf_b = np.empty(len(pts), dtype=np.float32)
+    for st in range(0, len(pts), 2_000_000):
+        en = min(len(pts), st + 2_000_000)
+        sdf_b[st:en] = scene.compute_signed_distance(o3d.core.Tensor(pts[st:en])).numpy()
+
+    # Protrusion: inside where |y| < profile_y(x, z); bilinear lookup on the 2D grid, empty outside it
+    res_x = float(xs_2d[1] - xs_2d[0]) if len(xs_2d) > 1 else voxel
+    res_z = float(zs_2d[1] - zs_2d[0]) if len(zs_2d) > 1 else voxel
+    fx_i = (pts[:, 0] - xs_2d[0]) / res_x
+    fz_i = (pts[:, 2] - zs_2d[0]) / res_z
+    from scipy.ndimage import map_coordinates as _map_coords
+    py = _map_coords(profile_y.astype(np.float32), np.vstack([fz_i, fx_i]), order=1, mode="constant", cval=0.0)
+    sdf_h = np.where(py > 1e-5, np.abs(pts[:, 1]) - py, voxel * 4.0).astype(np.float32)
+    sdf = np.minimum(sdf_b, sdf_h)
+    # Keep grid values away from exactly zero: MC vertices landing on grid nodes create zero-area slivers
+    # that later show up as spurious self-intersections.
+    eps_sdf = np.float32(0.02 * voxel)
+    near0 = np.abs(sdf) < eps_sdf
+    sdf[near0] = np.where(sdf[near0] >= 0.0, eps_sdf, -eps_sdf)
+
+    grid = pv.ImageData(dimensions=tuple(int(d) for d in dims), spacing=(voxel, voxel, voxel), origin=tuple(lo))
+    grid.point_data["sdf"] = sdf
+    surf = grid.contour([0.0], scalars="sdf").triangulate().clean()
+    if surf.n_cells == 0:
+        return None
+    faces = surf.faces.reshape(-1, 4)[:, 1:]
+    out = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(np.asarray(surf.points, dtype=np.float64)),
+                                    o3d.utility.Vector3iVector(faces.astype(np.int32)))
+    out.remove_degenerate_triangles()
+    out.remove_duplicated_triangles()
+    out.remove_unreferenced_vertices()
+    labels, counts, _ = out.cluster_connected_triangles()
+    if len(counts) > 1:
+        out.remove_triangles_by_mask(np.asarray(labels) != int(np.argmax(counts)))
+        out.remove_unreferenced_vertices()
+    if max_tris and len(out.triangles) > max_tris:
+        dec = out.simplify_quadric_decimation(max_tris)
+        dec.remove_degenerate_triangles()
+        dec.remove_unreferenced_vertices()
+        if dec.is_edge_manifold(allow_boundary_edges=False) and dec.is_vertex_manifold():
+            out = dec
+    # Marching cubes on an SDF yields a closed, non-self-intersecting surface; only the cheap topology
+    # checks are needed here (Open3D's is_watertight() also runs an O(n^2)-ish self-intersection test).
+    if not (out.is_edge_manifold(allow_boundary_edges=False) and out.is_vertex_manifold()):
+        return None
+    # Orient outward
+    vo, to = np.asarray(out.vertices), np.asarray(out.triangles)
+    if float(np.sum(vo[to[:, 0]] * np.cross(vo[to[:, 1]] - vo[to[:, 0]], vo[to[:, 2]] - vo[to[:, 0]]))) < 0.0:
+        out.triangles = o3d.utility.Vector3iVector(to[:, [0, 2, 1]])
+    if color_source.has_vertex_colors():
+        src_v = np.asarray(color_source.vertices)
+        src_c = np.asarray(color_source.vertex_colors)
+        from scipy.spatial import cKDTree as _KD
+        _, nn = _KD(src_v).query(np.asarray(out.vertices), k=1)
+        out.vertex_colors = o3d.utility.Vector3dVector(src_c[nn])
+    out.compute_vertex_normals()
+    return out
 
 
 def _build_rounded_2d_protrusion_mesh(
@@ -3223,6 +3349,15 @@ def _try_build_textured_or_handled_revolved_mesh(
                     h_mesh.paint_uniform_color(base_rgb.tolist())
                     full_mesh = mug_body + h_mesh
                     mode_str = "revolved_with_protrusion"
+                    # Proper solid union (body + handle) instead of two intersecting shells
+                    try:
+                        prof_y = _protrusion_profile_y(bw_ext, res_2d, half_thick_y)
+                        un_mesh = _union_body_and_protrusion_sdf(mug_body, prof_y, xs_2d, zs_2d, full_mesh)
+                    except Exception as exc:  # keep previous behaviour on any failure
+                        print(f"   [Revolve] SDF union failed ({exc}); keeping concatenated body+handle")
+                        un_mesh = None
+                    if un_mesh is not None:
+                        full_mesh = un_mesh
 
     vv_f = np.asarray(full_mesh.vertices)
     bmin, bmax = vv_f.min(axis=0), vv_f.max(axis=0)
@@ -3259,7 +3394,7 @@ def _try_build_textured_or_handled_revolved_mesh(
         json.dump(report, f, indent=2)
     print(
         f"[SmartBuilder] ✅ Revolved Vessel ({mode_str}) in {report['elapsed_sec']:.2f}s | "
-        f"BodyWT={mug_body.is_watertight()} | Registered={len(reg_ids)}/{n_kf} | "
+        f"BodyWT={mug_body.is_watertight()} | Closed={full_mesh.is_edge_manifold(allow_boundary_edges=False)} | Registered={len(reg_ids)}/{n_kf} | "
         f"Size={report['extents_mm']} mm | Mesh -> {out_ply}"
     )
     return report
@@ -3302,6 +3437,21 @@ def _try_build_axisymmetric_lathe_mesh(
 
     n_prot_up = sum(1 for inf in per_frame_infos if inf["is_upright_table"] and inf["has_handle_protrusion"])
     n_up_tot = max(1, sum(1 for inf in per_frame_infos if inf["is_upright_table"]))
+    n_axi = sum(1 for inf in per_frame_infos if inf["is_axisym"])
+    rej_counts: Dict[str, int] = {}
+    for inf in per_frame_infos:
+        if not inf["is_axisym"]:
+            key = (inf.get("reject") or "?").split("(")[0]
+            rej_counts[key] = rej_counts.get(key, 0) + 1
+    print(
+        f"   [Lathe-Classifier] frames={len(per_frame_infos)} upright={sum(1 for i in per_frame_infos if i['is_upright_table'])} "
+        f"axisym={n_axi} protrusion={n_prot_up} rejects={rej_counts}"
+    )
+    if os.environ.get("Z2C_DEBUG_LATHE"):
+        for inf in per_frame_infos:
+            print(f"      kf{inf['idx']:02d} pass={metas[inf['idx']].get('pass_id')} up={inf['is_upright_table']} "
+                  f"tilt={inf['tilt_deg']:.1f} axi={inf['is_axisym']} prot={inf['has_handle_protrusion']} "
+                  f"depth_holes={inf.get('depth_hole_frac')} reject={inf.get('reject')}")
     if n_prot_up >= max(2, int(math.ceil(0.20 * n_up_tot))):
         return _try_general_revolved_fallback()
 
@@ -3716,7 +3866,7 @@ def build_smart_multiview_mesh(
     voxel: float = 0.0018,
     max_keyframes: int = 30,
     report_path: Optional[str] = None,
-    pipeline_version: str = "v3",
+    pipeline_version: str = "v2",
     target_tris: int = 8000,
 ) -> dict:
     t0 = time.perf_counter()
@@ -4485,8 +4635,10 @@ def main():
     parser.add_argument("--voxel", type=float, default=0.0018, help="TSDF voxel size in meters")
     parser.add_argument("--max-keyframes", type=int, default=30, help="Maximum keyframes to fuse")
     parser.add_argument("--report", default=None, help="Optional output JSON report path")
-    parser.add_argument("--pipeline-version", choices=["v3", "v2"], default="v3",
-                        help="Pipeline generation ('v3' enables Screened Poisson Depth-Normal & topology-safe masks)")
+    parser.add_argument("--pipeline-version", choices=["v3", "v2"], default="v2",
+                        help="Pipeline generation. 'v2' (default) uses dedicated cuboid/revolve builders and is "
+                             "~1 mm Chamfer vs reference CAD; 'v3' is experimental and currently regresses "
+                             "(see tools/eval_recon_vs_cad.py).")
     parser.add_argument("--target-tris", type=int, default=8000,
                         help="Target triangle budget for Stage-5 Hybrid B-Rep CAD decimation")
     args = parser.parse_args()

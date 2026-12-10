@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -562,7 +563,10 @@ bool AsyncRingRecorder::start(const std::string& session_dir,
                               const CameraIntrinsics& intr,
                               int min_interval_ms,
                               size_t max_queue_size) {
-    if (isRecording()) return false;
+    if (isRecording() || session_dir.empty() || !intr.valid() ||
+        intr.depth_scale <= 1e-9 || !std::isfinite(intr.depth_scale)) {
+        return false;
+    }
     try {
         fs::create_directories(fs::path(session_dir) / "rgb");
         fs::create_directories(fs::path(session_dir) / "depth_raw");
@@ -581,20 +585,36 @@ bool AsyncRingRecorder::start(const std::string& session_dir,
     _queue.clear();
     _stop_req.store(false);
 
-    // Write intrinsics.json compatible with both Zero2CAD and Python tools
-    std::ofstream intr_out(fs::path(session_dir) / "intrinsics.json");
-    if (intr_out.is_open()) {
-        const double inv_scale = (intr.depth_scale > 1e-9) ? (1.0 / intr.depth_scale) : 1000.0;
-        intr_out << std::fixed << std::setprecision(6)
-                 << "{\n"
-                 << "  \"width\": " << intr.width << ",\n"
-                 << "  \"height\": " << intr.height << ",\n"
-                 << "  \"fx\": " << intr.fx << ",\n"
-                 << "  \"fy\": " << intr.fy << ",\n"
-                 << "  \"cx\": " << intr.principalX() << ",\n"
-                 << "  \"cy\": " << intr.principalY() << ",\n"
-                 << "  \"depth_scale\": " << inv_scale << "\n"
-                 << "}\n";
+    // Atomically write intrinsics.json compatible with both Zero2CAD and Python tools; fail-fast on I/O error
+    const fs::path tmp_intr = fs::path(session_dir) / "intrinsics.json.tmp";
+    const fs::path dst_intr = fs::path(session_dir) / "intrinsics.json";
+    bool ok_io = false;
+    {
+        std::ofstream intr_out(tmp_intr);
+        if (intr_out.is_open()) {
+            const double inv_scale = 1.0 / intr.depth_scale;
+            intr_out << std::fixed << std::setprecision(6)
+                     << "{\n"
+                     << "  \"width\": " << intr.width << ",\n"
+                     << "  \"height\": " << intr.height << ",\n"
+                     << "  \"fx\": " << intr.fx << ",\n"
+                     << "  \"fy\": " << intr.fy << ",\n"
+                     << "  \"cx\": " << intr.principalX() << ",\n"
+                     << "  \"cy\": " << intr.principalY() << ",\n"
+                     << "  \"depth_scale\": " << inv_scale << "\n"
+                     << "}\n";
+            intr_out.flush();
+            ok_io = intr_out.good();
+        }
+    }
+    std::error_code ec;
+    if (ok_io) {
+        fs::rename(tmp_intr, dst_intr, ec);
+        if (ec) ok_io = false;
+    }
+    if (!ok_io) {
+        fs::remove(tmp_intr, ec);
+        return false;
     }
 
     _last_enqueue = std::chrono::steady_clock::now() - std::chrono::hours(1);

@@ -449,16 +449,34 @@ bool ObjectTsdfVolume::extractSurfaceCloud(std::vector<cv::Vec3f>& out_pts,
                 const Voxel& vz_m = _voxels[base - static_cast<size_t>(_res) * _res + x];
 
                 const bool sign0 = (v0.tsdf < 0);
+                auto validCrossNbr = [&](const Voxel& vn) -> bool {
+                    return vn.weight >= min_weight && std::abs(vn.tsdf) < 32767 && ((vn.tsdf < 0) != sign0);
+                };
                 const bool has_crossing =
-                    (vx_p.weight >= min_weight && (vx_p.tsdf < 0) != sign0) ||
-                    (vy_p.weight >= min_weight && (vy_p.tsdf < 0) != sign0) ||
-                    (vz_p.weight >= min_weight && (vz_p.tsdf < 0) != sign0);
+                    validCrossNbr(vx_p) || validCrossNbr(vx_m) ||
+                    validCrossNbr(vy_p) || validCrossNbr(vy_m) ||
+                    validCrossNbr(vz_p) || validCrossNbr(vz_m);
                 if (!has_crossing) continue;
 
                 // TSDF is positive outside (toward camera) and negative inside -> gradient points outward!
-                const float gx = static_cast<float>(vx_p.tsdf) - static_cast<float>(vx_m.tsdf);
-                const float gy = static_cast<float>(vy_p.tsdf) - static_cast<float>(vy_m.tsdf);
-                const float gz = static_cast<float>(vz_p.tsdf) - static_cast<float>(vz_m.tsdf);
+                // Use only observed, uncarved neighbors so unobserved tsdf=+32767 regions never tilt normals.
+                auto axisGrad = [&](const Voxel& vm, const Voxel& vp) -> float {
+                    const bool ok_m = (vm.weight > 0 && std::abs(vm.tsdf) < 32767);
+                    const bool ok_p = (vp.weight > 0 && std::abs(vp.tsdf) < 32767);
+                    if (ok_p && ok_m) {
+                        return 0.5f * (static_cast<float>(vp.tsdf) - static_cast<float>(vm.tsdf));
+                    }
+                    if (ok_p) {
+                        return static_cast<float>(vp.tsdf) - static_cast<float>(v0.tsdf);
+                    }
+                    if (ok_m) {
+                        return static_cast<float>(v0.tsdf) - static_cast<float>(vm.tsdf);
+                    }
+                    return 0.0f;
+                };
+                const float gx = axisGrad(vx_m, vx_p);
+                const float gy = axisGrad(vy_m, vy_p);
+                const float gz = axisGrad(vz_m, vz_p);
                 const float gn = std::sqrt(gx * gx + gy * gy + gz * gz);
                 if (gn < 1e-3f) continue;
 

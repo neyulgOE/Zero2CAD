@@ -1,9 +1,11 @@
+#include "CADMaskMatcher.h"
 #include "TemporalPoseTracker.h"
 #include "z2c/cad/CADHierarchyBuilder.h"
 #include "z2c/engine/ModelFreeTracker.h"
 #include "z2c/engine/SceneGraphManager.h"
 #include "z2c/engine/SmartKeyframeCollector.h"
 #include "z2c/hal/CanonicalMesh.h"
+#include "z2c/hal/ISensorSource.h"
 #include "z2c/primitives/KissCompatibilityGraph.h"
 #include "z2c/primitives/ObjectTsdfVolume.h"
 #include "z2c/primitives/Schur6D.h"
@@ -1299,6 +1301,138 @@ int main(int argc, char** argv) {
                 return 40;
             }
             std::cout << "[PASS] Suite 10b & 10c Session A->B Intrinsics + Transactional Keyframe Rollback\n";
+        }
+
+        // 11. Audit Reliability & Safety Guarantees: HOLD freshness, AsyncRingRecorder calibration,
+        //     CADMaskMatcher bounded allocation, & TSDF observed-neighbor surface normals
+        {
+            // 11a. ModelFreeTracker HOLD honesty & SceneGraphManager include_hold_poses gate
+            CameraIntrinsics intr_h(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+            auto renderSphere = [&](const cv::Vec3d& center_cam, double radius_m) -> RgbdFrame {
+                RgbdFrame f;
+                f.width = 320; f.height = 240; f.intrinsics = intr_h; f.depth_scale = 0.001;
+                f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(35, 40, 45));
+                f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+                for (int y = 0; y < 240; ++y) {
+                    for (int x = 0; x < 320; ++x) {
+                        const cv::Vec3d ray((x - intr_h.cx) / intr_h.fx, (y - intr_h.cy) / intr_h.fy, 1.0);
+                        const cv::Vec3d dir = ray * (1.0 / cv::norm(ray));
+                        const cv::Vec3d oc = -center_cam;
+                        const double b = oc.dot(dir);
+                        const double c = oc.dot(oc) - radius_m * radius_m;
+                        const double disc = b * b - c;
+                        if (disc > 0.0) {
+                            const double t_hit = -b - std::sqrt(disc);
+                            if (t_hit > 0.15) {
+                                const double z = t_hit * dir[2];
+                                f.depth_z16.at<uint16_t>(y, x) = static_cast<uint16_t>(std::round(z * 1000.0));
+                                f.rgb.at<cv::Vec3b>(y, x) = cv::Vec3b(60, 180 + (x % 40), 220 - (y % 40));
+                            }
+                        }
+                    }
+                }
+                return f;
+            };
+
+            SceneGraphManager mgr_h;
+            RgbdFrame sp0 = renderSphere(cv::Vec3d(0.0, 0.0, 0.45), 0.055);
+            if (mgr_h.spawnModelFreeFromClick(sp0, cv::Point(160, 120), "hold_sphere") <= 0) {
+                std::cerr << "[FAIL] Suite 11a spawnModelFreeFromClick failed\n";
+                return 41;
+            }
+            RgbdFrame sp1 = renderSphere(cv::Vec3d(0.004, -0.002, 0.45), 0.055);
+            auto tracked_poses = mgr_h.processFrame(sp1, false, cv::Rect(), false, false);
+            if (tracked_poses.empty() || tracked_poses.front().is_hold) {
+                std::cerr << "[FAIL] Suite 11a failed to acquire fresh non-HOLD pose\n";
+                return 42;
+            }
+
+            RgbdFrame blank;
+            blank.width = 320; blank.height = 240; blank.intrinsics = intr_h; blank.depth_scale = 0.001;
+            blank.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(10, 10, 10));
+            blank.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+
+            auto strict_hold = mgr_h.processFrame(blank, false, cv::Rect(), false, /*include_hold_poses=*/false);
+            if (!strict_hold.empty()) {
+                std::cerr << "[FAIL] Suite 11a strict processFrame leaked a coasted HOLD pose\n";
+                return 43;
+            }
+            auto ui_hold = mgr_h.processFrame(blank, false, cv::Rect(), false, /*include_hold_poses=*/true);
+            if (ui_hold.size() != 1 || !ui_hold.front().is_hold || ui_hold.front().hold_age_frames != 2 ||
+                ui_hold.front().inliers_count != 0 || ui_hold.front().rmse_m != 0.0 ||
+                ui_hold.front().confidence != 0.0f ||
+                DetectionAcceptancePolicy::isAccepted(ui_hold.front(), 0.12, false, false)) {
+                std::cerr << "[FAIL] Suite 11a HOLD telemetry or acceptance gate check failed\n";
+                return 44;
+            }
+
+            // 11b. AsyncRingRecorder invalid intrinsics rejection & CADMaskMatcher malformed template header guard
+            std::error_code ec11;
+            const std::string bad_rec_dir = "/tmp/z2c_test_bad_rec";
+            fs::remove_all(bad_rec_dir, ec11);
+            AsyncRingRecorder rec;
+            if (rec.start(bad_rec_dir, CameraIntrinsics{}) || rec.isRecording()) {
+                fs::remove_all(bad_rec_dir, ec11);
+                std::cerr << "[FAIL] Suite 11b AsyncRingRecorder accepted invalid intrinsics\n";
+                return 45;
+            }
+            fs::remove_all(bad_rec_dir, ec11);
+
+            const std::string bogus_ovr = "/tmp/z2c_test_bogus_ovr.bin";
+            const std::string bogus_trunc = "/tmp/z2c_test_bogus_trunc.bin";
+            auto writeBogusHeader = [](const std::string& p, uint32_t nv, uint32_t fd, uint32_t ms) {
+                std::ofstream ofs(p, std::ios::binary);
+                ofs.write("CADMV01\0", 8);
+                ofs.write(reinterpret_cast<const char*>(&nv), 4);
+                ofs.write(reinterpret_cast<const char*>(&fd), 4);
+                ofs.write(reinterpret_cast<const char*>(&ms), 4);
+                uint32_t pad[3] = {0, 0, 0};
+                ofs.write(reinterpret_cast<const char*>(pad), sizeof(pad));
+            };
+            writeBogusHeader(bogus_ovr, 64, 999999, 65535);
+            writeBogusHeader(bogus_trunc, 10, 384, 64);
+
+            tmcad::CADMaskMatcher matcher;
+            const bool loaded_ovr = matcher.loadTemplates(bogus_ovr);
+            const bool loaded_trunc = matcher.loadTemplates(bogus_trunc);
+            fs::remove(bogus_ovr, ec11);
+            fs::remove(bogus_trunc, ec11);
+            if (loaded_ovr || loaded_trunc) {
+                std::cerr << "[FAIL] Suite 11b CADMaskMatcher accepted bogus/truncated template binary\n";
+                return 46;
+            }
+
+            // 11c. ObjectTsdfVolume::extractSurfaceCloud normal stability next to unobserved tsdf=32767 borders
+            ObjectTsdfVolume tsdf_n(64, 0.004);
+            cv::Mat p_rgb(240, 320, CV_8UC3, cv::Scalar(180, 180, 180));
+            cv::Mat p_dep = cv::Mat::zeros(240, 320, CV_16UC1);
+            cv::Mat p_msk = cv::Mat::zeros(240, 320, CV_8UC1);
+            for (int y = 100; y <= 140; ++y) {
+                for (int x = 140; x <= 180; ++x) {
+                    p_dep.at<uint16_t>(y, x) = 300; // front-parallel z = 0.30 m
+                    p_msk.at<uint8_t>(y, x) = 255;
+                }
+            }
+            const cv::Matx33d R_id = cv::Matx33d::eye();
+            const cv::Vec3d t_pl(0.0, 0.0, 0.30);
+            tsdf_n.integrateFrame(p_rgb, p_dep, p_msk, intr_h, R_id, t_pl);
+            tsdf_n.integrateFrame(p_rgb, p_dep, p_msk, intr_h, R_id, t_pl);
+
+            std::vector<cv::Vec3f> pl_pts, pl_nrms;
+            if (!tsdf_n.extractSurfaceCloud(pl_pts, pl_nrms, nullptr, nullptr, 2) || pl_nrms.empty()) {
+                std::cerr << "[FAIL] Suite 11c TSDF planar patch extraction returned empty\n";
+                return 47;
+            }
+            for (const auto& n : pl_nrms) {
+                const float nlen = cv::norm(n);
+                if (!std::isfinite(nlen) || std::abs(nlen - 1.0f) > 1e-3f || n[2] > -0.92f) {
+                    std::cerr << "[FAIL] Suite 11c TSDF boundary normal tilted/corrupted: ("
+                              << n[0] << "," << n[1] << "," << n[2] << ")\n";
+                    return 48;
+                }
+            }
+            std::cout << "[PASS] Suite 11: HOLD Freshness, Recorder Intrinsics, Matcher Bounds & TSDF Normals (pts="
+                      << pl_nrms.size() << ")\n";
         }
     }
 

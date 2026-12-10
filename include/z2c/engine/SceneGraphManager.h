@@ -68,11 +68,13 @@ public:
     CanonicalMesh extractActiveModelFreeLiveMesh(bool color_by_coverage) const;
     CanonicalMesh crystallizeActiveModelFreeMesh() const;
 
-    // Unified frame step returning strictly validated & stabilized 6DoF poses
+    // Unified frame step returning strictly validated & stabilized 6DoF poses.
+    // Set include_hold_poses=true only for UI continuity; downstream robotics/metrics should use fresh fits only.
     std::vector<ObjectPose> processFrame(const RgbdFrame& frame,
                                          bool run_cad_branch = true,
                                          const cv::Rect& roi_hint = cv::Rect(),
-                                         bool single_shot_mode = false);
+                                         bool single_shot_mode = false,
+                                         bool include_hold_poses = false);
 
     // Captures a lock-protected snapshot of scene metadata + optional live TSDF mesh off-UI-thread
     SceneRenderSnapshot captureRenderSnapshot(bool include_fg_mask,

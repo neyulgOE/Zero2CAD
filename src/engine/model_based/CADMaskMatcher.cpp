@@ -4,8 +4,10 @@
 #include <opencv2/dnn.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -165,7 +167,27 @@ bool CADMaskMatcher::loadTemplates(const std::string& templates_bin_path) {
     ifs.read(reinterpret_cast<char*>(&num_views), 4);
     ifs.read(reinterpret_cast<char*>(&feat_dim), 4);
     ifs.read(reinterpret_cast<char*>(&mask_size), 4);
-    if (!ifs || num_views == 0 || num_views > 2048 || feat_dim == 0 || mask_size == 0) {
+    constexpr uint32_t kMaxViews = 2048;
+    constexpr uint32_t kMaxFeatDim = 4096;
+    constexpr uint32_t kMinMaskSize = 8;
+    constexpr uint32_t kMaxMaskSize = 256;
+    constexpr uint64_t kMaxTemplateFileBytes = 256ULL * 1024ULL * 1024ULL;
+    if (!ifs || num_views == 0 || num_views > kMaxViews ||
+        feat_dim == 0 || feat_dim > kMaxFeatDim ||
+        mask_size < kMinMaskSize || mask_size > kMaxMaskSize) {
+        std::cerr << "[CADMaskMatcher] Invalid template header dimensions in " << templates_bin_path << "\n";
+        return false;
+    }
+
+    const uint64_t per_view_bytes =
+        9ULL * sizeof(float) +
+        static_cast<uint64_t>(feat_dim) * sizeof(float) +
+        static_cast<uint64_t>(mask_size) * static_cast<uint64_t>(mask_size);
+    const uint64_t expected_bytes = 8ULL + 12ULL + static_cast<uint64_t>(num_views) * per_view_bytes;
+    std::error_code ec;
+    const uint64_t actual_bytes = std::filesystem::file_size(templates_bin_path, ec);
+    if (ec || expected_bytes > kMaxTemplateFileBytes || actual_bytes < expected_bytes) {
+        std::cerr << "[CADMaskMatcher] Corrupt or truncated template binary: " << templates_bin_path << "\n";
         return false;
     }
 

@@ -1230,7 +1230,12 @@ void TemporalPoseTracker::updateFromGlobal(ObjectPose& global_pose,
         if (_lost_streak <= 3 && _track_pose.valid) {
             _state = TrackState::HOLD;
             global_pose = _track_pose;
-            global_pose.confidence = std::max(0.50f, _track_pose.confidence - 0.05f * _lost_streak);
+            global_pose.is_hold = true;
+            global_pose.hold_age_frames = _lost_streak;
+            global_pose.rmse_m = 0.0;
+            global_pose.inliers_count = 0;
+            global_pose.inlier_ratio = 0.0;
+            global_pose.confidence = 0.0f;
             global_pose.method = "TRACKED/HOLD";
         } else {
             enterOccludedMemory();

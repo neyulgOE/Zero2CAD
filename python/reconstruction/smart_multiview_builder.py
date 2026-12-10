@@ -413,20 +413,49 @@ def _auto_segment_cpu(color_bgr: np.ndarray, depth_mm: np.ndarray, K: np.ndarray
     return full_mask, has_table, plane, 0.0
 
 
-def _load_intrinsics(session_dir: str):
+def _load_intrinsics(session_dir: str, allow_default: bool = False):
     path = os.path.join(session_dir, "intrinsics.json")
-    if os.path.isfile(path):
+    if not os.path.isfile(path):
+        if not allow_default:
+            raise RuntimeError(
+                f"Missing calibration file '{path}'. Refusing silent fallback to generic D435 intrinsics "
+                f"(pass --allow-default-intrinsics only if intentionally running on uncalibrated test images)."
+            )
+        print(
+            f"[SmartBuilder][WARN] Missing {path} — using fallback D435 profile "
+            "(640x480, fx=fy=615.0, depth_scale=1000.0)",
+            file=sys.stderr,
+        )
+        w, h, fx, fy, cx, cy, depth_scale = 640, 480, 615.0, 615.0, 320.0, 240.0, 1000.0
+    else:
         with open(path, encoding="utf-8") as f:
             c = json.load(f)
-        w = int(c.get("width", 640))
-        h = int(c.get("height", 480))
-        fx = float(c.get("fx", 615.0))
-        fy = float(c.get("fy", 615.0))
-        cx = float(c.get("cx", 320.0))
-        cy = float(c.get("cy", 240.0))
-        depth_scale = float(c.get("depth_scale", 1000.0))
-    else:
-        w, h, fx, fy, cx, cy, depth_scale = 640, 480, 615.0, 615.0, 320.0, 240.0, 1000.0
+        if not isinstance(c, dict):
+            raise ValueError(f"Invalid calibration JSON in '{path}': expected JSON object.")
+        required_keys = ("width", "height", "fx", "fy", "cx", "cy", "depth_scale")
+        missing_keys = [k for k in required_keys if k not in c or c[k] is None]
+        if missing_keys:
+            raise ValueError(f"Malformed calibration '{path}': missing required key(s) {missing_keys}.")
+        try:
+            w = int(c["width"])
+            h = int(c["height"])
+            fx = float(c["fx"])
+            fy = float(c["fy"])
+            cx = float(c["cx"])
+            cy = float(c["cy"])
+            depth_scale = float(c["depth_scale"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed numeric values in calibration '{path}': {exc}") from exc
+
+        if not (64 <= w <= 8192 and 64 <= h <= 8192):
+            raise ValueError(f"Calibration '{path}' has out-of-range image dimensions ({w}x{h}).")
+        if not (math.isfinite(fx) and math.isfinite(fy) and 50.0 <= fx <= 20000.0 and 50.0 <= fy <= 20000.0):
+            raise ValueError(f"Calibration '{path}' has invalid focal lengths fx={fx}, fy={fy}.")
+        if not (math.isfinite(cx) and math.isfinite(cy) and 0.0 < cx < float(w) and 0.0 < cy < float(h)):
+            raise ValueError(f"Calibration '{path}' has out-of-bounds principal point ({cx}, {cy}) for {w}x{h}.")
+        if not (math.isfinite(depth_scale) and 1.0 <= depth_scale <= 100000.0):
+            raise ValueError(f"Calibration '{path}' has invalid depth_scale={depth_scale}.")
+
     intr_o3d = o3d.camera.PinholeCameraIntrinsic(w, h, fx, fy, cx, cy)
     return intr_o3d, intr_o3d.intrinsic_matrix.copy(), depth_scale
 
@@ -3868,18 +3897,26 @@ def build_smart_multiview_mesh(
     report_path: Optional[str] = None,
     pipeline_version: str = "v2",
     target_tris: int = 8000,
+    allow_default_intrinsics: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    K_o3d, K, depth_scale = _load_intrinsics(session_dir)
+    K_o3d, K, depth_scale = _load_intrinsics(session_dir, allow_default=allow_default_intrinsics)
     color_np, depth_np, init_masks, metas = _load_or_select_keyframes(
         session_dir, K, depth_scale, max_keyframes=max_keyframes)
     n_kf = len(color_np)
     if n_kf < 2:
         raise RuntimeError(f"Only {n_kf} valid keyframes available; need at least 2 views.")
+    exp_hw = (int(K_o3d.height), int(K_o3d.width))
+    for idx, (rgb_i, dep_i) in enumerate(zip(color_np, depth_np)):
+        if rgb_i.shape[:2] != exp_hw or dep_i.shape[:2] != exp_hw:
+            raise ValueError(
+                f"Keyframe #{idx} resolution (rgb={rgb_i.shape[:2]}, depth={dep_i.shape[:2]}) "
+                f"does not match intrinsics.json {exp_hw}."
+            )
     print(f"[SmartBuilder] Loaded {n_kf} keyframes across passes {sorted({m['pass_id'] for m in metas})}")
     _stabilize_session_table_planes(depth_np, metas, K, depth_scale, fg_masks=init_masks)
 
@@ -4641,6 +4678,8 @@ def main():
                              "(see tools/eval_recon_vs_cad.py).")
     parser.add_argument("--target-tris", type=int, default=8000,
                         help="Target triangle budget for Stage-5 Hybrid B-Rep CAD decimation")
+    parser.add_argument("--allow-default-intrinsics", action="store_true", default=False,
+                        help="Explicitly allow uncalibrated fallback D435 intrinsics when intrinsics.json is absent")
     args = parser.parse_args()
 
     build_smart_multiview_mesh(
@@ -4651,6 +4690,7 @@ def main():
         report_path=args.report,
         pipeline_version=args.pipeline_version,
         target_tris=args.target_tris,
+        allow_default_intrinsics=args.allow_default_intrinsics,
     )
 
 

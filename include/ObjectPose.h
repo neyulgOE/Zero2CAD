@@ -37,6 +37,8 @@ struct ObjectPose {
     int instance_id{0};
     bool is_model_free{false};
     float surface_coverage_ratio{0.0f}; // 0..1 across 8 viewing octants (for Model-Free -> CAD crystallization)
+    bool is_hold{false};                // True when pose is coasted from prior frame without a fresh current-frame fit
+    int hold_age_frames{0};             // Number of consecutive missed frames while coasting in HOLD
 
     cv::Matx33d R = cv::Matx33d::eye();
     cv::Vec3d t{0.0, 0.0, 0.0};
@@ -80,6 +82,9 @@ struct DetectionAcceptancePolicy {
                 std::min(pose.bbox_2d.width, pose.bbox_2d.height) < 12.0f) {
                 return false;
             }
+        }
+        if (pose.is_hold) {
+            return is_tracking_hold;
         }
         const float min_conf = is_tracking_hold ? 0.55f : 0.65f;
         if (pose.confidence < min_conf) return false;

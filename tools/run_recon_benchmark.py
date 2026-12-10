@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import time
+from typing import List, Optional
 
 import numpy as np
 import open3d as o3d
@@ -57,6 +58,8 @@ def _min_obb_extent_mm(path: str):
 
 def run_session(sess: dict, out_dir: str, pipeline_version: str, python_exe: str):
     out_ply = os.path.join(out_dir, f"{sess['name']}.ply")
+    if os.path.exists(out_ply):
+        os.remove(out_ply)
     log_path = os.path.join(out_dir, f"{sess['name']}.log")
     cmd = [python_exe, os.path.join(ROOT, "python", "reconstruction", "smart_multiview_builder.py"),
            _abs(sess["session_dir"]), "--output", out_ply, "--pipeline-version", pipeline_version] + STUDIO_ARGS
@@ -78,9 +81,14 @@ def score(sess: dict, out_ply: str):
     if not os.path.exists(out_ply):
         return {"error": "no output mesh"}
     m = o3d.io.read_triangle_mesh(out_ply)
+    if len(m.triangles) == 0 or len(m.vertices) == 0:
+        return {"error": "empty output mesh"}
     res["triangles"] = len(m.triangles)
     res["watertight"] = bool(m.is_watertight())
-    res["min_obb_extent_mm"] = [round(x, 1) for x in (_min_obb_extent_mm(out_ply) or [])]
+    obb_ext = _min_obb_extent_mm(out_ply)
+    if not obb_ext:
+        return {"error": "unable to compute mesh OBB extents"}
+    res["min_obb_extent_mm"] = [round(x, 1) for x in obb_ext]
 
     if sess.get("cad"):
         cad_pts, _ = ev.load_points(_abs(sess["cad"]), sess.get("cad_unit", "mm"))
@@ -114,15 +122,49 @@ def headline(r: dict):
     return ch, r.get("extent_err_max_mm")
 
 
-def compare(cur: dict, base: dict):
+def compare(cur: dict, base: dict, expected_names: Optional[List[str]] = None):
     ok = True
     lines = []
-    for name, r in cur["sessions"].items():
-        b = base["sessions"].get(name)
-        if b is None:
+    cur_sessions = cur.get("sessions", {})
+    base_sessions = base.get("sessions", {})
+    names = list(expected_names) if expected_names is not None else sorted(set(cur_sessions.keys()) | set(base_sessions.keys()))
+    if not names:
+        return False, ["EMPTY comparison set (0 sessions)"]
+
+    for name in names:
+        r = cur_sessions.get(name)
+        b = base_sessions.get(name)
+        if r is None:
+            lines.append(f"{name:18s} MISSING in current summary | FAIL")
+            ok = False
             continue
-        ch_c, ex_c = headline(r["score"])
-        ch_b, ex_b = headline(b["score"])
+        if b is None:
+            lines.append(f"{name:18s} MISSING in baseline summary | FAIL")
+            ok = False
+            continue
+
+        rc_c = r.get("returncode", -1)
+        rc_b = b.get("returncode", 0)
+        if rc_c != 0 or rc_b != 0:
+            lines.append(f"{name:18s} FAILED run (rc cur={rc_c}, base={rc_b}) | FAIL")
+            ok = False
+            continue
+
+        sc_c = r.get("score") or {}
+        sc_b = b.get("score") or {}
+        if "error" in sc_c or "error" in sc_b or sc_c.get("triangles", 0) <= 0:
+            err_msg = sc_c.get("error") or sc_b.get("error") or f"triangles={sc_c.get('triangles', 0)}"
+            lines.append(f"{name:18s} SCORE_ERROR ({err_msg}) | FAIL")
+            ok = False
+            continue
+
+        ch_c, ex_c = headline(sc_c)
+        ch_b, ex_b = headline(sc_b)
+        if (ch_b is not None and ch_c is None) or (ex_b is not None and ex_c is None) or (ch_c is None and ex_c is None):
+            lines.append(f"{name:18s} chamfer {ch_b} -> {ch_c} | extent_err {ex_b} -> {ex_c} | MISSING_METRIC")
+            ok = False
+            continue
+
         verdict = "="
         if ch_c is not None and ch_b is not None:
             if ch_c > ch_b + MAX_CHAMFER_REGRESSION_MM:
@@ -151,6 +193,16 @@ def main():
 
     with open(args.gt, "r", encoding="utf-8") as f:
         gt = json.load(f)
+    all_names = [s["name"] for s in gt["sessions"]]
+    if args.only is not None:
+        unknown = [n for n in args.only if n not in all_names]
+        if len(args.only) == 0 or unknown:
+            print(f"[Benchmark] Invalid --only selection: {args.only} (valid: {all_names})", file=sys.stderr)
+            sys.exit(2)
+        expected_names = list(dict.fromkeys(args.only))
+    else:
+        expected_names = all_names
+
     out_dir = os.path.join(ROOT, "output", "benchmarks", args.tag)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -183,7 +235,7 @@ def main():
         base_path = os.path.join(ROOT, "output", "benchmarks", args.compare, "summary.json")
         with open(base_path, "r", encoding="utf-8") as f:
             base = json.load(f)
-        ok, lines = compare(summary, base)
+        ok, lines = compare(summary, base, expected_names)
         print(f"\n=== Gate vs '{args.compare}' ===")
         for ln in lines:
             print("   " + ln)

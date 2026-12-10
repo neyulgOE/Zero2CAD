@@ -218,7 +218,8 @@ SceneRenderSnapshot SceneGraphManager::captureRenderSnapshot(bool include_fg_mas
 std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
                                                         bool run_cad_branch,
                                                         const cv::Rect& roi_hint,
-                                                        bool single_shot_mode) {
+                                                        bool single_shot_mode,
+                                                        bool include_hold_poses) {
     std::lock_guard<std::mutex> lk(_mtx);
     std::vector<ObjectPose> all_poses;
     if (!frame.valid()) return all_poses;
@@ -240,8 +241,16 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
         // 1. Strict DetectionAcceptancePolicy gate (identical to TMCAD MainWindow)
         cad_poses.erase(
             std::remove_if(cad_poses.begin(), cad_poses.end(), [&](const ObjectPose& p) {
-                const bool hold = (p.method == "TRACKED/HOLD" || p.method == "warm_start_icp" || base_hold);
+                const bool hold = (p.is_hold || p.method == "TRACKED/HOLD" || p.method == "warm_start_icp" || base_hold);
                 return !DetectionAcceptancePolicy::isAccepted(p, cad_diag, is_floor, hold);
+            }),
+            cad_poses.end());
+
+        // Strip inner-tracker coasted HOLD poses before state update so they never reset _miss_streak
+        // or overwrite _last_accepted with zeroed fit telemetry.
+        cad_poses.erase(
+            std::remove_if(cad_poses.begin(), cad_poses.end(), [](const ObjectPose& p) {
+                return p.is_hold || p.method == "TRACKED/HOLD";
             }),
             cad_poses.end());
 
@@ -272,10 +281,18 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
                 cad_poses[0] = _last_accepted;
             } else {
                 ++_miss_streak;
-                if (_has_last_accepted && _miss_streak <= 1) {
-                    ObjectPose held = _last_accepted;
-                    held.method = "TRACKED/HOLD";
-                    cad_poses.push_back(std::move(held));
+                if (_has_last_accepted && _miss_streak <= 2) {
+                    if (include_hold_poses) {
+                        ObjectPose held = _last_accepted;
+                        held.method = "TRACKED/HOLD";
+                        held.is_hold = true;
+                        held.hold_age_frames = _miss_streak;
+                        held.rmse_m = 0.0;
+                        held.inliers_count = 0;
+                        held.inlier_ratio = 0.0;
+                        held.confidence = 0.0f;
+                        cad_poses.push_back(std::move(held));
+                    }
                 } else {
                     _has_last_accepted = false;
                 }
@@ -325,10 +342,19 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
 
             cad_poses.clear();
             for (const auto& s : _multi_slots) {
+                if (s.miss_streak > 0 && !include_hold_poses) continue;
                 ObjectPose out_p = s.pose;
                 out_p.instance_id = s.id;
                 out_p.model_name = model_name + " #" + std::to_string(s.id);
-                if (s.miss_streak > 0) out_p.method = "TRACKED/HOLD";
+                if (s.miss_streak > 0) {
+                    out_p.method = "TRACKED/HOLD";
+                    out_p.is_hold = true;
+                    out_p.hold_age_frames = s.miss_streak;
+                    out_p.rmse_m = 0.0;
+                    out_p.inliers_count = 0;
+                    out_p.inlier_ratio = 0.0;
+                    out_p.confidence = 0.0f;
+                }
                 cad_poses.push_back(std::move(out_p));
             }
         } else {
@@ -347,7 +373,7 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
 
     for (auto& ft : _free_trackers) {
         ObjectPose fp = ft->processFrame(frame);
-        if (fp.valid) {
+        if (fp.valid && (include_hold_poses || !fp.is_hold)) {
             all_poses.push_back(std::move(fp));
         }
     }

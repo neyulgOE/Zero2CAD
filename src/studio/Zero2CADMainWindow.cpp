@@ -2044,7 +2044,7 @@ void Zero2CADMainWindow::startInferWorker() {
                     snap.active_free = fe;
                 }
             } else {
-                poses = _scene_mgr.processFrame(job_f, run_cad, job_roi, single_shot);
+                poses = _scene_mgr.processFrame(job_f, run_cad, job_roi, single_shot, /*include_hold_poses=*/true);
                 uint64_t seen_rev = _worker_seen_mesh_rev.load();
                 snap = _scene_mgr.captureRenderSnapshot(
                     want_fg_mask, want_live_mesh, cov_color, seen_rev, _worker_seen_cov_mode);
@@ -2310,7 +2310,9 @@ void Zero2CADMainWindow::updateTelemetryReadouts(const std::vector<ObjectPose>& 
         for (const auto& p : poses) {
             if (!p.valid) continue;
             const QString kind = p.is_model_free ? "⚡ Vật Lạ" : "📦 CAD-ONNX";
-            const QString st = (p.method.find("OCCLUDED") != std::string::npos) ? " [CHE KHUẤT]" : "";
+            QString st;
+            if (p.is_hold) st += QString(" [HOLD +%1f]").arg(p.hold_age_frames);
+            if (p.method.find("OCCLUDED") != std::string::npos) st += " [CHE KHUẤT]";
             _list_p2p_entities->addItem(
                 QString("%1 %2%3 • Z=%4m | Yaw=%5°")
                     .arg(kind)
@@ -2334,11 +2336,19 @@ void Zero2CADMainWindow::updateTelemetryReadouts(const std::vector<ObjectPose>& 
     }
 
     const auto& p = poses.front();
-    _lbl_pose_summary->setStyleSheet("background:#064e3b; color:#a7f3d0; border-radius:5px; padding:6px 8px; font-weight:bold;");
-    _lbl_pose_summary->setText(QString("🟢 Khóa %1 vật  •  Fit %2%  •  %3 ms")
-                                   .arg(poses.size())
-                                   .arg(p.confidence * 100.0f, 0, 'f', 0)
-                                   .arg(latency_ms, 0, 'f', 1));
+    if (p.is_hold) {
+        _lbl_pose_summary->setStyleSheet("background:#451a03; color:#fde68a; border-radius:5px; padding:6px 8px; font-weight:bold;");
+        _lbl_pose_summary->setText(QString("🟡 Giữ tạm [HOLD +%1f]  •  %2 vật  •  %3 ms")
+                                       .arg(p.hold_age_frames)
+                                       .arg(poses.size())
+                                       .arg(latency_ms, 0, 'f', 1));
+    } else {
+        _lbl_pose_summary->setStyleSheet("background:#064e3b; color:#a7f3d0; border-radius:5px; padding:6px 8px; font-weight:bold;");
+        _lbl_pose_summary->setText(QString("🟢 Khóa %1 vật  •  Fit %2%  •  %3 ms")
+                                       .arg(poses.size())
+                                       .arg(p.confidence * 100.0f, 0, 'f', 0)
+                                       .arg(latency_ms, 0, 'f', 1));
+    }
 
     _lbl_pose_xyz_rpy->setText(
         QString("X: %1 mm  |  Roll : %4°\nY: %2 mm  |  Pitch: %5°\nZ: %3 mm  |  Yaw  : %6°")

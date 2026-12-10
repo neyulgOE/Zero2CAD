@@ -981,7 +981,10 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
             _state = ModelFreeState::HOLD;
             _last_latency_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
-            return buildOutputPose(true, _R_co, _t_co, 0.008, 12, 0.62f, "P2P_HOLD", intr);
+            ObjectPose hold_p = buildOutputPose(true, _R_co, _t_co, 0.0, 0, 0.0f, "P2P_HOLD", intr);
+            hold_p.is_hold = true;
+            hold_p.hold_age_frames = _lost_streak;
+            return hold_p;
         }
         // Enter OCCLUDED_MEMORY (freeze map, wait for instant f2m recovery when hand/occluder clears)
         _state = ModelFreeState::OCCLUDED_MEMORY;

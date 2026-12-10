@@ -35,7 +35,6 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
                         ((cam_in_obj[1] >= 0.0) ? 2 : 0) |
                         ((cam_in_obj[2] >= 0.0) ? 4 : 0);
     const uint8_t oct_flag = static_cast<uint8_t>(1u << oct_bit);
-    _global_octant_mask |= oct_flag;
 
     const int W = depth_z16.cols;
     const int H = depth_z16.rows;
@@ -49,10 +48,11 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
     const double inv_trunc = 1.0 / _trunc_dist_m;
 
     int updated_voxels = 0;
+    int surface_voxels = 0;
     int loc_min_x = _act_min_x, loc_min_y = _act_min_y, loc_min_z = _act_min_z;
     int loc_max_x = _act_max_x, loc_max_y = _act_max_y, loc_max_z = _act_max_z;
 
-    #pragma omp parallel for schedule(static) reduction(+:updated_voxels) \
+    #pragma omp parallel for schedule(static) reduction(+:updated_voxels,surface_voxels) \
         reduction(min:loc_min_x,loc_min_y,loc_min_z) reduction(max:loc_max_x,loc_max_y,loc_max_z)
     for (int z = 0; z < _res; ++z) {
         const double pz = (z + 0.5) * _voxel_size_m - _half_extent_m;
@@ -105,10 +105,14 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
                         vox.g = static_cast<uint8_t>((vox.g * w_old + c[1]) / (w_old + 1));
                         vox.b = static_cast<uint8_t>((vox.b * w_old + c[0]) / (w_old + 1));
                     }
+                    ++surface_voxels;
                 }
                 ++updated_voxels;
             }
         }
+    }
+    if (surface_voxels >= 8) {
+        _global_octant_mask |= oct_flag;
     }
     _act_min_x = loc_min_x; _act_min_y = loc_min_y; _act_min_z = loc_min_z;
     _act_max_x = loc_max_x; _act_max_y = loc_max_y; _act_max_z = loc_max_z;
@@ -490,8 +494,70 @@ bool ObjectTsdfVolume::extractSurfaceCloud(std::vector<cv::Vec3f>& out_pts,
 }
 
 float ObjectTsdfVolume::computeAngularCoverageRatio() const noexcept {
-    const int global_octs = __builtin_popcount(_global_octant_mask);
-    return std::clamp(static_cast<float>(global_octs) / 8.0f, 0.0f, 1.0f);
+    if (_act_max_x < _act_min_x || _act_max_y < _act_min_y || _act_max_z < _act_min_z) {
+        return 0.0f;
+    }
+    const int x0 = std::max(1, _act_min_x), x1 = std::min(_res - 2, _act_max_x);
+    const int y0 = std::max(1, _act_min_y), y1 = std::min(_res - 2, _act_max_y);
+    const int z0 = std::max(1, _act_min_z), z1 = std::min(_res - 2, _act_max_z);
+    if (x0 > x1 || y0 > y1 || z0 > z1) return 0.0f;
+
+    int total_surf = 0;
+    int oct_vox[8] = {0};
+    int face_vox[6] = {0};
+
+    for (int z = z0; z <= z1; ++z) {
+        for (int y = y0; y <= y1; ++y) {
+            const size_t base = (static_cast<size_t>(z) * _res + static_cast<size_t>(y)) * _res;
+            for (int x = x0; x <= x1; ++x) {
+                const Voxel& vox = _voxels[base + static_cast<size_t>(x)];
+                if (vox.weight < 2 || std::abs(vox.tsdf) > 16384 || vox.octant_mask == 0) continue;
+
+                ++total_surf;
+                for (int b = 0; b < 8; ++b) {
+                    if (vox.octant_mask & static_cast<uint8_t>(1u << b)) {
+                        ++oct_vox[b];
+                    }
+                }
+
+                const Voxel& vxp = _voxels[idx(x + 1, y, z)];
+                const Voxel& vxm = _voxels[idx(x - 1, y, z)];
+                const Voxel& vyp = _voxels[idx(x, y + 1, z)];
+                const Voxel& vym = _voxels[idx(x, y - 1, z)];
+                const Voxel& vzp = _voxels[idx(x, y, z + 1)];
+                const Voxel& vzm = _voxels[idx(x, y, z - 1)];
+                if (vxp.weight == 0 || vxm.weight == 0 || vyp.weight == 0 ||
+                    vym.weight == 0 || vzp.weight == 0 || vzm.weight == 0) {
+                    continue;
+                }
+                const double gx = static_cast<double>(vxp.tsdf) - static_cast<double>(vxm.tsdf);
+                const double gy = static_cast<double>(vyp.tsdf) - static_cast<double>(vym.tsdf);
+                const double gz = static_cast<double>(vzp.tsdf) - static_cast<double>(vzm.tsdf);
+                const double ax = std::abs(gx), ay = std::abs(gy), az = std::abs(gz);
+                if (std::max({ax, ay, az}) > 512.0) {
+                    int fbin = 0;
+                    if (ax >= ay && ax >= az) fbin = (gx > 0.0) ? 1 : 0;
+                    else if (ay >= ax && ay >= az) fbin = (gy > 0.0) ? 3 : 2;
+                    else fbin = (gz > 0.0) ? 5 : 4;
+                    ++face_vox[fbin];
+                }
+            }
+        }
+    }
+
+    if (total_surf < 16) return 0.0f;
+    const int min_bin = std::max(4, total_surf / 48);
+    int cov_octs = 0;
+    for (int b = 0; b < 8; ++b) {
+        if (oct_vox[b] >= min_bin) ++cov_octs;
+    }
+    int cov_faces = 0;
+    for (int f = 0; f < 6; ++f) {
+        if (face_vox[f] >= min_bin) ++cov_faces;
+    }
+    return std::clamp(0.5f * (static_cast<float>(cov_octs) / 8.0f) +
+                          0.5f * (static_cast<float>(cov_faces) / 6.0f),
+                      0.0f, 1.0f);
 }
 
 } // namespace z2c

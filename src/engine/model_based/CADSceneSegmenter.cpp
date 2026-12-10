@@ -91,33 +91,6 @@ static float computeQuantileDiag(const std::vector<cv::Vec3f>& pts, double q_lo 
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-static void computePcaSpread(const std::vector<cv::Vec3f>& pts, float& s0, float& s1, float& s2) {
-    s0 = s1 = s2 = 0.0f;
-    if (pts.size() < 16) return;
-    const size_t step = std::max<size_t>(1, pts.size() / 200);
-    cv::Vec3d mu(0.0, 0.0, 0.0);
-    size_t n = 0;
-    for (size_t i = 0; i < pts.size(); i += step) {
-        mu += cv::Vec3d(pts[i][0], pts[i][1], pts[i][2]);
-        ++n;
-    }
-    if (n < 8) return;
-    mu *= (1.0 / static_cast<double>(n));
-    cv::Matx33d cov = cv::Matx33d::zeros();
-    for (size_t i = 0; i < pts.size(); i += step) {
-        const cv::Vec3d d(pts[i][0] - mu[0], pts[i][1] - mu[1], pts[i][2] - mu[2]);
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                cov(r, c) += d[r] * d[c];
-    }
-    cov *= (1.0 / static_cast<double>(n));
-    cv::Mat ev, evec;
-    cv::eigen(cv::Mat(cov), ev, evec);
-    s0 = static_cast<float>(std::sqrt(std::max(0.0, ev.at<double>(0))));
-    s1 = static_cast<float>(std::sqrt(std::max(0.0, ev.at<double>(1))));
-    s2 = static_cast<float>(std::sqrt(std::max(0.0, ev.at<double>(2))));
-}
-
 static void computePcaObbExtents(const std::vector<cv::Vec3f>& pts,
                                  float& out_e0,
                                  float& out_e1,
@@ -1380,7 +1353,6 @@ SegmentationResult CADSceneSegmenter::segment(const cv::Mat& depth_z16,
                                               const cv::Mat& fg_mask_2d) const {
     SegmentationResult res;
     const bool has_roi = (roi_hint.width > 16 && roi_hint.height > 16);
-    const bool has_mask = !fg_mask_2d.empty();
     std::vector<cv::Vec3f> raw_pts;
     extractDepthPoints(depth_z16, intr, roi_hint, raw_pts, fg_mask_2d);
     res.raw_points_count = raw_pts.size();

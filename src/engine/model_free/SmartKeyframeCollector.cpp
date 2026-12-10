@@ -135,6 +135,11 @@ void SmartKeyframeCollector::startCapture(int pass_id, const std::string& sessio
         _rolling_sharpness = 40.0;
         _manual_snap_retries = 0;
         _pass2_waiting_for_flip = false;
+        _intrinsics_written = false;
+        _ever_axisym_p1 = false;
+        _prev_small_gray.release();
+        _prev_vis_centroid = cv::Vec3d(0.0, 0.0, 0.0);
+        _has_prev_frame = false;
         _last_snap_gray.release();
         _last_snap_depth.release();
         _last_snap_mask.release();
@@ -154,11 +159,12 @@ void SmartKeyframeCollector::startCapture(int pass_id, const std::string& sessio
         _intrinsics = intr;
     }
     if (!_session_dir.empty()) {
-        fs::create_directories(fs::path(_session_dir) / "rgb");
-        fs::create_directories(fs::path(_session_dir) / "depth_raw");
-        fs::create_directories(fs::path(_session_dir) / "init_masks");
-        if (intr.valid() && !_intrinsics_written) {
-            writeIntrinsicsLocked(intr);
+        std::error_code ec;
+        fs::create_directories(fs::path(_session_dir) / "rgb", ec);
+        fs::create_directories(fs::path(_session_dir) / "depth_raw", ec);
+        fs::create_directories(fs::path(_session_dir) / "init_masks", ec);
+        if (intr.valid() && (!_intrinsics_written || !fs::exists(fs::path(_session_dir) / "intrinsics.json", ec))) {
+            _intrinsics_written = writeIntrinsicsLocked(intr);
         }
     }
 }
@@ -1695,11 +1701,13 @@ bool SmartKeyframeCollector::detectAxisymmetricLowTexture(const cv::Mat& gray,
            (p85_slice_rmse <= std::max(0.0038, 0.105 * r_med));
 }
 
-void SmartKeyframeCollector::writeIntrinsicsLocked(const CameraIntrinsics& intr) const {
-    if (_session_dir.empty() || !intr.valid()) return;
+bool SmartKeyframeCollector::writeIntrinsicsLocked(const CameraIntrinsics& intr) const {
+    if (_session_dir.empty() || !intr.valid()) return false;
     const double dscale_inv = (intr.depth_scale > 1e-9) ? (1.0 / intr.depth_scale) : 1000.0;
-    std::ofstream ofs(fs::path(_session_dir) / "intrinsics.json");
-    if (!ofs.is_open()) return;
+    const fs::path tmp_path = fs::path(_session_dir) / "intrinsics.json.tmp";
+    const fs::path dst_path = fs::path(_session_dir) / "intrinsics.json";
+    std::ofstream ofs(tmp_path);
+    if (!ofs.is_open()) return false;
     ofs << std::fixed << std::setprecision(6)
         << "{\n"
         << "  \"width\": " << intr.width << ",\n"
@@ -1710,14 +1718,28 @@ void SmartKeyframeCollector::writeIntrinsicsLocked(const CameraIntrinsics& intr)
         << "  \"cy\": " << intr.principalY() << ",\n"
         << "  \"depth_scale\": " << dscale_inv << "\n"
         << "}\n";
+    ofs.flush();
+    const bool stream_ok = ofs.good();
+    ofs.close();
+    std::error_code ec;
+    if (!stream_ok) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+    fs::rename(tmp_path, dst_path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
 }
 
-void SmartKeyframeCollector::writeManifestLocked() const {
-    if (_session_dir.empty()) return;
+bool SmartKeyframeCollector::writeManifestLocked() const {
+    if (_session_dir.empty()) return false;
     const fs::path tmp_path = fs::path(_session_dir) / "smart_manifest.json.tmp";
     const fs::path dst_path = fs::path(_session_dir) / "smart_manifest.json";
     std::ofstream ofs(tmp_path);
-    if (!ofs.is_open()) return;
+    if (!ofs.is_open()) return false;
 
     ofs << std::fixed << std::setprecision(6) << "{\n";
     ofs << "  \"version\": 1,\n";
@@ -1741,9 +1763,20 @@ void SmartKeyframeCollector::writeManifestLocked() const {
             << "    }" << (i + 1 < _snaps.size() ? "," : "") << "\n";
     }
     ofs << "  ]\n}\n";
+    ofs.flush();
+    const bool stream_ok = ofs.good();
     ofs.close();
     std::error_code ec;
+    if (!stream_ok) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
     fs::rename(tmp_path, dst_path, ec);
+    if (ec) {
+        fs::remove(tmp_path, ec);
+        return false;
+    }
+    return true;
 }
 
 void SmartKeyframeCollector::saveKeyframeLocked(const RgbdFrame& frame,
@@ -1753,21 +1786,82 @@ void SmartKeyframeCollector::saveKeyframeLocked(const RgbdFrame& frame,
                                                   double sharpness,
                                                   bool counts_as_distinct,
                                                   SmartFrameStatus& out_st) {
-    if (_session_dir.empty()) return;
+    if (_session_dir.empty() || frame.rgb.empty() || frame.depth_z16.empty() || seg.fg_mask_full.empty()) {
+        return;
+    }
     if (!_intrinsics_written && frame.intrinsics.valid()) {
         _intrinsics = frame.intrinsics;
-        writeIntrinsicsLocked(frame.intrinsics);
-        _intrinsics_written = true;
+        _intrinsics_written = writeIntrinsicsLocked(frame.intrinsics);
     }
 
     const int id = static_cast<int>(_snaps.size());
     char fname_buf[32];
     std::snprintf(fname_buf, sizeof(fname_buf), "%06d.png", id);
     const std::string fname(fname_buf);
+    const std::string tmp_fname = ".tmp_" + fname;
 
-    cv::imwrite((fs::path(_session_dir) / "rgb" / fname).string(), frame.rgb);
-    cv::imwrite((fs::path(_session_dir) / "depth_raw" / fname).string(), frame.depth_z16);
-    cv::imwrite((fs::path(_session_dir) / "init_masks" / fname).string(), seg.fg_mask_full);
+    const fs::path rgb_dir = fs::path(_session_dir) / "rgb";
+    const fs::path dep_dir = fs::path(_session_dir) / "depth_raw";
+    const fs::path msk_dir = fs::path(_session_dir) / "init_masks";
+    const fs::path tmp_rgb = rgb_dir / tmp_fname;
+    const fs::path tmp_dep = dep_dir / tmp_fname;
+    const fs::path tmp_msk = msk_dir / tmp_fname;
+    const fs::path dst_rgb = rgb_dir / fname;
+    const fs::path dst_dep = dep_dir / fname;
+    const fs::path dst_msk = msk_dir / fname;
+
+    std::error_code ec;
+    auto cleanupTmp = [&]() {
+        fs::remove(tmp_rgb, ec);
+        fs::remove(tmp_dep, ec);
+        fs::remove(tmp_msk, ec);
+    };
+
+    if (fs::exists(dst_rgb, ec) || fs::exists(dst_dep, ec) || fs::exists(dst_msk, ec)) {
+        out_st.just_snapped = false;
+        out_st.gate_reason = "⚠ Đích lưu keyframe đã tồn tại / xung đột (I/O) — bỏ qua snap.";
+        return;
+    }
+
+    bool write_ok = false;
+    try {
+        const bool ok_rgb = cv::imwrite(tmp_rgb.string(), frame.rgb);
+        const bool ok_dep = ok_rgb && cv::imwrite(tmp_dep.string(), frame.depth_z16);
+        const bool ok_msk = ok_dep && cv::imwrite(tmp_msk.string(), seg.fg_mask_full);
+        write_ok = ok_msk &&
+                   fs::is_regular_file(tmp_rgb, ec) && fs::file_size(tmp_rgb, ec) > 0 &&
+                   fs::is_regular_file(tmp_dep, ec) && fs::file_size(tmp_dep, ec) > 0 &&
+                   fs::is_regular_file(tmp_msk, ec) && fs::file_size(tmp_msk, ec) > 0;
+    } catch (...) {
+        write_ok = false;
+    }
+    if (!write_ok) {
+        cleanupTmp();
+        out_st.just_snapped = false;
+        out_st.gate_reason = "⚠ Lỗi ghi đĩa (I/O) — không thể lưu keyframe!";
+        return;
+    }
+
+    bool ren_rgb = false, ren_dep = false, ren_msk = false;
+    fs::rename(tmp_rgb, dst_rgb, ec);
+    ren_rgb = !ec;
+    if (ren_rgb) {
+        fs::rename(tmp_dep, dst_dep, ec);
+        ren_dep = !ec;
+    }
+    if (ren_dep) {
+        fs::rename(tmp_msk, dst_msk, ec);
+        ren_msk = !ec;
+    }
+    if (!ren_rgb || !ren_dep || !ren_msk) {
+        cleanupTmp();
+        if (ren_rgb) fs::remove(dst_rgb, ec);
+        if (ren_dep) fs::remove(dst_dep, ec);
+        if (ren_msk) fs::remove(dst_msk, ec);
+        out_st.just_snapped = false;
+        out_st.gate_reason = "⚠ Lỗi commit keyframe xuống đĩa — đã hoàn tác.";
+        return;
+    }
 
     SnappedMeta meta;
     meta.id = id;
@@ -1786,6 +1880,18 @@ void SmartKeyframeCollector::saveKeyframeLocked(const RgbdFrame& frame,
     meta.valid_depth_pts = seg.valid_depth_pts;
     meta.counts_as_distinct = counts_as_distinct;
     _snaps.push_back(std::move(meta));
+    recomputeReadinessLocked();
+
+    if (!writeManifestLocked()) {
+        _snaps.pop_back();
+        recomputeReadinessLocked();
+        fs::remove(dst_rgb, ec);
+        fs::remove(dst_dep, ec);
+        fs::remove(dst_msk, ec);
+        out_st.just_snapped = false;
+        out_st.gate_reason = "⚠ Lỗi ghi manifest — đã hoàn tác keyframe.";
+        return;
+    }
 
     if (_active_pass == 1 && out_st.axisymmetric_low_texture && _distinct_p1 <= 1) {
         _ever_axisym_p1 = true;
@@ -1804,7 +1910,6 @@ void SmartKeyframeCollector::saveKeyframeLocked(const RgbdFrame& frame,
             _ref_obj_mask_px = static_cast<int>(std::round(0.80 * _ref_obj_mask_px + 0.20 * px_cur));
         }
     }
-    recomputeReadinessLocked();
 
     _last_snap_gray = cv::Mat();
     cv::cvtColor(frame.rgb, _last_snap_gray, cv::COLOR_BGR2GRAY);
@@ -1818,7 +1923,6 @@ void SmartKeyframeCollector::saveKeyframeLocked(const RgbdFrame& frame,
     _last_snap_pass = _active_pass;
     _frames_since_snap = 0;
 
-    writeManifestLocked();
     out_st.just_snapped = true;
 }
 

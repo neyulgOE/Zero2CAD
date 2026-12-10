@@ -159,8 +159,8 @@ private:
                             SmartFrameStatus& out_st);
     void recomputeReadinessLocked();
     void restoreLastSnapInPassLocked();
-    void writeIntrinsicsLocked(const CameraIntrinsics& intr) const;
-    void writeManifestLocked() const;
+    bool writeIntrinsicsLocked(const CameraIntrinsics& intr) const;
+    bool writeManifestLocked() const;
 
     mutable std::mutex _mtx;
     bool _capturing = false;

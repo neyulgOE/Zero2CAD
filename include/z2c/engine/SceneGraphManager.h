@@ -55,10 +55,8 @@ public:
     void setTemporalTrackingEnabled(bool en);
     void resetTrackingState();
 
-    bool hasCadModel() const noexcept { return _cad_estimator.isInitialized(); }
-    tmcad::UniversalPoseEstimator& cadEstimator() noexcept { return _cad_estimator; }
-    const tmcad::UniversalPoseEstimator& cadEstimator() const noexcept { return _cad_estimator; }
-    std::mutex& mutex() const noexcept { return _mtx; }
+    bool hasCadModel() const;
+    std::string cadModelName() const;
 
     // Model-Free unknown object slot management (Point2Pose mode)
     int spawnModelFreeFromClick(const RgbdFrame& frame, const cv::Point& click_uv, const std::string& label = "unknown_obj");
@@ -69,13 +67,6 @@ public:
     bool hasActiveModelFreeObject() const;
     CanonicalMesh extractActiveModelFreeLiveMesh(bool color_by_coverage) const;
     CanonicalMesh crystallizeActiveModelFreeMesh() const;
-
-    const std::vector<std::unique_ptr<ModelFreeTracker>>& modelFreeTrackers() const noexcept {
-        return _free_trackers;
-    }
-    ModelFreeTracker* activeModelFreeTracker() noexcept {
-        return _free_trackers.empty() ? nullptr : _free_trackers.back().get();
-    }
 
     // Unified frame step returning strictly validated & stabilized 6DoF poses
     std::vector<ObjectPose> processFrame(const RgbdFrame& frame,
@@ -108,9 +99,7 @@ private:
     // Single-instance temporal stabilizer state
     bool _has_last_accepted = false;
     ObjectPose _last_accepted;
-    int _hit_streak = 0;
     int _miss_streak = 0;
-    cv::Rect _auto_roi;
 
     // Multi-instance 3D slot stabilizer state
     std::vector<StabilizedSlot> _multi_slots;

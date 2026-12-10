@@ -554,7 +554,7 @@ QWidget* Zero2CADMainWindow::buildWorkspaceScanPage() {
     _btn_smart_pass2 = new QPushButton("🔄 Lật Đáy — Quét Lượt 2");
     _btn_smart_pass2->setStyleSheet("QPushButton { background:#7c3aed; border-color:#a78bfa; color:white; min-height:28px; font-weight:600; }");
 
-    _btn_smart_build = new QPushButton("💎 Ghép && Đúc Mesh 6 Mặt (~4s)");
+    _btn_smart_build = new QPushButton("💎 Ghép && Đúc Mesh 3D");
     _btn_smart_build->setStyleSheet("QPushButton { background:#059669; border-color:#10b981; color:white; min-height:32px; font-weight:800; }");
     _bar_smart_build = new QProgressBar;
     _bar_smart_build->setRange(0, 0);
@@ -1658,10 +1658,7 @@ QString Zero2CADMainWindow::findMatchingCadMeshForActiveModel() const {
     const QDir root(resolveProjectRoot());
     QString base = QString::fromStdString(_render_snap.cad_model_name);
     if (base.isEmpty()) {
-        std::lock_guard<std::mutex> lk(_scene_mgr.mutex());
-        if (_scene_mgr.hasCadModel()) {
-            base = QString::fromStdString(_scene_mgr.cadEstimator().modelName());
-        }
+        base = QString::fromStdString(_scene_mgr.cadModelName());
     }
     if (!base.isEmpty()) {
         const QStringList cands = {
@@ -2616,7 +2613,7 @@ void Zero2CADMainWindow::onSmartSwitchPass2Clicked() {
 void Zero2CADMainWindow::onSmartBuildMeshClicked() {
     if (_smart_build_proc && _smart_build_proc->state() != QProcess::NotRunning) {
         _smart_build_proc->kill();
-        if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 6 Mặt (~4s)");
+        if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
         if (_bar_smart_build) _bar_smart_build->hide();
         appendLog("⏹ Đã hủy tiến trình ghép Mesh 6 mặt.");
         return;
@@ -2676,7 +2673,7 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
     });
     connect(_smart_build_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, out_ply, session_dir, name](int code, QProcess::ExitStatus) {
-                if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 6 Mặt (~4s)");
+                if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
                 if (_bar_smart_build) _bar_smart_build->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
                     const QString session_ply = session_dir + "/mesh.ply";

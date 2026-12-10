@@ -45,6 +45,16 @@ void applyDeadbandAndEma(const ObjectPose& prev, ObjectPose& cur) {
 }
 } // namespace
 
+bool SceneGraphManager::hasCadModel() const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    return _cad_estimator.isInitialized();
+}
+
+std::string SceneGraphManager::cadModelName() const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    return _cad_estimator.isInitialized() ? _cad_estimator.modelName() : std::string();
+}
+
 bool SceneGraphManager::loadCadModelOnnx(const std::string& onnx_path,
                                          bool enable_multi_instance,
                                          bool enable_temporal) {
@@ -55,9 +65,7 @@ bool SceneGraphManager::loadCadModelOnnx(const std::string& onnx_path,
     _cad_estimator.setMultiInstanceMode(enable_multi_instance, 4);
     _cad_estimator.setTemporalTrackingEnabled(enable_temporal);
     _has_last_accepted = false;
-    _hit_streak = 0;
     _miss_streak = 0;
-    _auto_roi = cv::Rect();
     _multi_slots.clear();
     _next_multi_id = 1;
     return true;
@@ -79,7 +87,6 @@ void SceneGraphManager::setTemporalTrackingEnabled(bool en) {
     _cad_estimator.setTemporalTrackingEnabled(en);
     if (!en) {
         _has_last_accepted = false;
-        _hit_streak = 0;
         _miss_streak = 0;
         _multi_slots.clear();
     }
@@ -89,9 +96,7 @@ void SceneGraphManager::resetTrackingState() {
     std::lock_guard<std::mutex> lk(_mtx);
     _cad_estimator.resetTemporalTrack();
     _has_last_accepted = false;
-    _hit_streak = 0;
     _miss_streak = 0;
-    _auto_roi = cv::Rect();
     _multi_slots.clear();
     _next_multi_id = 1;
 }
@@ -225,14 +230,7 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
             _cad_estimator.resetTemporalTrack();
         }
 
-        const bool use_auto_roi = (!use_temporal && roi_hint.empty() && !_multi_mode &&
-                                   _has_last_accepted && !_auto_roi.empty());
-        const cv::Rect eff_roi = use_auto_roi ? _auto_roi : roi_hint;
-
-        auto cad_poses = _cad_estimator.estimateMultiObjects(frame.rgb, frame.depth_z16, frame.intrinsics, eff_roi);
-        if (use_auto_roi && cad_poses.empty()) {
-            cad_poses = _cad_estimator.estimateMultiObjects(frame.rgb, frame.depth_z16, frame.intrinsics, cv::Rect());
-        }
+        auto cad_poses = _cad_estimator.estimateMultiObjects(frame.rgb, frame.depth_z16, frame.intrinsics, roi_hint);
 
         const double cad_diag = _cad_estimator.realBoundingDiagM();
         const bool is_floor = _cad_estimator.isFloorStanding();
@@ -265,7 +263,6 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
                 if (_has_last_accepted) {
                     applyDeadbandAndEma(_last_accepted, cad_poses.front());
                 }
-                _hit_streak = std::min(3, _hit_streak + 1);
                 _miss_streak = 0;
                 _last_accepted = cad_poses.front();
                 _last_accepted.instance_id = 1;
@@ -281,7 +278,6 @@ std::vector<ObjectPose> SceneGraphManager::processFrame(const RgbdFrame& frame,
                     cad_poses.push_back(std::move(held));
                 } else {
                     _has_last_accepted = false;
-                    _hit_streak = 0;
                 }
             }
         } else if (use_temporal && _multi_mode) {

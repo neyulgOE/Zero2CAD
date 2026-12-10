@@ -11,9 +11,13 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
+#include <string>
 
 using namespace z2c;
 
@@ -102,9 +106,70 @@ static cv::Matx33d rotY(double deg) {
     return cv::Matx33d(c, 0, s, 0, 1, 0, -s, 0, c);
 }
 
-int main() {
-    std::cout << "=== Zero2CAD Unified Architecture Unit Tests ===\n";
+static std::filesystem::path resolveLiveScansDir(const std::string& explicit_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!explicit_dir.empty()) {
+        return fs::path(explicit_dir);
+    }
+    if (const char* env_dir = std::getenv("Z2C_TEST_DATA_DIR")) {
+        if (*env_dir != '\0') {
+            return fs::path(env_dir);
+        }
+    }
+    for (const char* rel : {"output/3d_reconstruction/live_scans", "../output/3d_reconstruction/live_scans"}) {
+        fs::path p(rel);
+        if (fs::exists(p, ec) && fs::is_directory(p, ec)) {
+            return p;
+        }
+    }
+    return {};
+}
 
+static RgbdFrame loadSessionRgbdFrame(const std::filesystem::path& session_dir,
+                                      const std::string& filename,
+                                      const CameraIntrinsics& intr) {
+    namespace fs = std::filesystem;
+    RgbdFrame f;
+    f.rgb = cv::imread((session_dir / "rgb" / filename).string(), cv::IMREAD_COLOR);
+    f.depth_z16 = cv::imread((session_dir / "depth_raw" / filename).string(), cv::IMREAD_UNCHANGED);
+    f.width = static_cast<uint32_t>(f.rgb.cols);
+    f.height = static_cast<uint32_t>(f.rgb.rows);
+    f.intrinsics = intr;
+    f.depth_scale = intr.depth_scale;
+    return f;
+}
+
+int main(int argc, char** argv) {
+    bool run_unit = true;
+    bool run_integration = false;
+    std::string data_dir_arg;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--unit-only") {
+            run_unit = true;
+            run_integration = false;
+        } else if (arg == "--integration-only") {
+            run_unit = false;
+            run_integration = true;
+        } else if (arg == "--all" || arg == "--integration") {
+            run_unit = true;
+            run_integration = true;
+        } else if (arg == "--data-dir" && i + 1 < argc) {
+            data_dir_arg = argv[++i];
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: " << argv[0]
+                      << " [--unit-only (default) | --integration-only | --all] [--data-dir <live_scans_dir>]\n";
+            return 0;
+        }
+    }
+
+    const std::filesystem::path live_scans_root = resolveLiveScansDir(data_dir_arg);
+    std::cout << "=== Zero2CAD Unified Architecture Tests (unit=" << run_unit
+              << ", integration=" << run_integration << ") ===\n";
+
+    if (run_unit) {
     // 1. CanonicalMesh Area-Weighted Centroid & PLY Roundtrip
     {
         CanonicalMesh box = makeBoxMesh(80.0, 60.0, 100.0); // in mm (diag > 10)
@@ -460,12 +525,15 @@ int main() {
         std::cout << "[PASS] SmartKeyframeCollector: Zero-Click Table+Cube, Blur & Duplicate Gate PASS | L1="
                   << collector.passCount(1) << " L2=" << collector.passCount(2) << "\n";
     }
+    }  // end if (run_unit) for Suites 1..6
 
     // 7. SmartKeyframeCollector Fixed-Camera Rotation (Solid Faces, Monochrome 3D Shape, Forearm Guard & Real Scans)
     {
         namespace fs = std::filesystem;
         std::error_code ec;
         CameraIntrinsics intr(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+
+        if (run_unit) {
 
         auto renderBoxWithOptionals = [&](const cv::Matx33d& R_box,
                                           const cv::Vec3d& extents,
@@ -596,67 +664,66 @@ int main() {
                 return 22;
             }
         }
+        }  // end if (run_unit) for 7a..7c
 
-        // 7d. Replay real recorded RealSense keyframes from user's sessions (if present on disk)
-        const std::string real_s1 = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/vat_quet_moi/session_20261206_170404";
-        const std::string real_s2 = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/vat_quet_moi/session_20261206_170418";
-        if (fs::exists(fs::path(real_s1) / "rgb/000001.png") && fs::exists(fs::path(real_s2) / "rgb/000008.png")) {
-            CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
-            auto loadRgbd = [&](const std::string& dir, const std::string& fn) -> RgbdFrame {
-                RgbdFrame f;
-                f.rgb = cv::imread((fs::path(dir) / "rgb" / fn).string(), cv::IMREAD_COLOR);
-                f.depth_z16 = cv::imread((fs::path(dir) / "depth_raw" / fn).string(), cv::IMREAD_UNCHANGED);
-                f.width = static_cast<uint32_t>(f.rgb.cols);
-                f.height = static_cast<uint32_t>(f.rgb.rows);
-                f.intrinsics = rs_intr;
-                f.depth_scale = 0.001;
-                return f;
-            };
+        // 7d. Replay real recorded RealSense keyframes (opt-in integration suite)
+        if (run_integration) {
+            const fs::path real_s1 = live_scans_root / "vat_quet_moi/session_20261206_170404";
+            const fs::path real_s2 = live_scans_root / "vat_quet_moi/session_20261206_170418";
+            if (!live_scans_root.empty() &&
+                fs::exists(real_s1 / "rgb/000001.png") &&
+                fs::exists(real_s2 / "rgb/000008.png")) {
+                CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
+                const std::string d7r = "/tmp/z2c_test_real";
+                fs::remove_all(d7r, ec);
+                SmartKeyframeCollector col1;
+                col1.startCapture(1, d7r, rs_intr);
+                SmartFrameStatus r1_st;
+                for (const char* fn : {"000000.png", "000001.png"}) {
+                    RgbdFrame rf = loadSessionRgbdFrame(real_s1, fn, rs_intr);
+                    for (int k = 0; k < 8; ++k) r1_st = col1.processFrame(rf);
+                    std::cout << "  [real_s1 " << fn << "] det=" << r1_st.object_detected
+                              << " tbl=" << r1_st.has_table_plane << " ny=" << r1_st.plane_abcd[1]
+                              << " hand=" << r1_st.hand_detected << " lift=" << r1_st.lifted_in_hand
+                              << " nov=" << r1_st.novelty_score << " reason=" << r1_st.gate_reason << "\n";
+                }
+                const int s1_got = col1.passCount(1);
+                fs::remove_all(d7r, ec);
+                if (s1_got != 2) {
+                    std::cerr << "[FAIL] Real session_20261206_170404 (White->Green) expected 2 snaps, got " << s1_got << "\n";
+                    return 23;
+                }
 
-            const std::string d7r = "/tmp/z2c_test_real";
-            fs::remove_all(d7r, ec);
-            SmartKeyframeCollector col1;
-            col1.startCapture(1, d7r, rs_intr);
-            SmartFrameStatus r1_st;
-            for (const std::string& fn : {"000000.png", "000001.png"}) {
-                RgbdFrame rf = loadRgbd(real_s1, fn);
-                for (int k = 0; k < 8; ++k) r1_st = col1.processFrame(rf);
-                std::cout << "  [real_s1 " << fn << "] det=" << r1_st.object_detected
-                          << " tbl=" << r1_st.has_table_plane << " ny=" << r1_st.plane_abcd[1]
-                          << " hand=" << r1_st.hand_detected << " lift=" << r1_st.lifted_in_hand
-                          << " nov=" << r1_st.novelty_score << " reason=" << r1_st.gate_reason << "\n";
-            }
-            const int s1_got = col1.passCount(1);
-            fs::remove_all(d7r, ec);
-            if (s1_got != 2) {
-                std::cerr << "[FAIL] Real session_20261206_170404 (White->Green) expected 2 snaps, got " << s1_got << "\n";
-                return 23;
-            }
-
-            SmartKeyframeCollector col2;
-            col2.startCapture(1, d7r, rs_intr);
-            for (const std::string& fn : {"000000.png", "000001.png", "000002.png", "000005.png", "000008.png"}) {
-                RgbdFrame rf = loadRgbd(real_s2, fn);
-                for (int k = 0; k < 8; ++k) col2.processFrame(rf);
-            }
-            const int s2_clean_got = col2.passCount(1);
-            SmartFrameStatus hand_f3 = col2.processFrame(loadRgbd(real_s2, "000003.png"));
-            for (int k = 0; k < 7; ++k) hand_f3 = col2.processFrame(loadRgbd(real_s2, "000003.png"));
-            const int s2_after_hand = col2.passCount(1);
-            fs::remove_all(d7r, ec);
-            if (s2_clean_got < 4 || !hand_f3.has_table_plane || hand_f3.plane_abcd[1] > -0.5 ||
-                !hand_f3.hand_detected || s2_after_hand != s2_clean_got) {
-                std::cerr << "[FAIL] Real session_20261206_170418 replay check: clean=" << s2_clean_got
-                          << " f3_table=" << hand_f3.has_table_plane << " f3_ny=" << hand_f3.plane_abcd[1]
-                          << " f3_hand=" << hand_f3.hand_detected << " after_hand=" << s2_after_hand << "\n";
-                return 24;
+                SmartKeyframeCollector col2;
+                col2.startCapture(1, d7r, rs_intr);
+                for (const char* fn : {"000000.png", "000001.png", "000002.png", "000005.png", "000008.png"}) {
+                    RgbdFrame rf = loadSessionRgbdFrame(real_s2, fn, rs_intr);
+                    for (int k = 0; k < 8; ++k) col2.processFrame(rf);
+                }
+                const int s2_clean_got = col2.passCount(1);
+                SmartFrameStatus hand_f3 = col2.processFrame(loadSessionRgbdFrame(real_s2, "000003.png", rs_intr));
+                for (int k = 0; k < 7; ++k) hand_f3 = col2.processFrame(loadSessionRgbdFrame(real_s2, "000003.png", rs_intr));
+                const int s2_after_hand = col2.passCount(1);
+                fs::remove_all(d7r, ec);
+                if (s2_clean_got < 4 || !hand_f3.has_table_plane || hand_f3.plane_abcd[1] > -0.5 ||
+                    !hand_f3.hand_detected || s2_after_hand != s2_clean_got) {
+                    std::cerr << "[FAIL] Real session_20261206_170418 replay check: clean=" << s2_clean_got
+                              << " f3_table=" << hand_f3.has_table_plane << " f3_ny=" << hand_f3.plane_abcd[1]
+                              << " f3_hand=" << hand_f3.hand_detected << " after_hand=" << s2_after_hand << "\n";
+                    return 24;
+                }
+                std::cout << "[PASS] Suite 7d Real Session Replay (170404 & 170418)\n";
+            } else {
+                std::cout << "[SKIP] Suite 7d Real Session Replay (sessions not found under live_scans_root)\n";
             }
         }
-        std::cout << "[PASS] SmartKeyframeCollector Rotation & Occlusion Guards (Solid/Mono/Arm/RealReplay)\n";
+        if (run_unit) {
+            std::cout << "[PASS] SmartKeyframeCollector Rotation & Occlusion Guards (Solid/Mono/Arm)\n";
+        }
     }
 
     // 8. Axisymmetric Low-Texture Hollow Paper Cup: axisymmetric detection + co-rotating coaster auto-snap
-    {
+    if (run_unit) {
         namespace fs = std::filesystem;
         std::error_code ec;
         const std::string d8 = "/tmp/z2c_test_cup_coaster";
@@ -787,6 +854,7 @@ int main() {
     {
         namespace fs = std::filesystem;
         std::error_code ec;
+        if (run_unit) {
         const std::string d9 = "/tmp/z2c_test_strict_readiness";
         fs::remove_all(d9, ec);
 
@@ -951,99 +1019,287 @@ int main() {
                       << " d2=" << st_done.distinct_views_p2 << "\n";
             return 32;
         }
-
-        // 9f. Real session_20261207_140612 (Hokori mug) replay: reject static duplicates 01..05 & hand-clamped 08, 13!
-        const std::string mug_dir = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140612";
-        if (fs::exists(fs::path(mug_dir) / "rgb/000000.png") && fs::exists(fs::path(mug_dir) / "rgb/000015.png")) {
-            const std::string d9m = "/tmp/z2c_test_mug_replay";
-            fs::remove_all(d9m, ec);
-            CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
-            SmartKeyframeCollector col_m;
-            col_m.startCapture(1, d9m, rs_intr);
-            int accepted_ids[28] = {0};
-            for (int idx = 0; idx < 18; ++idx) {
-                char fn[32];
-                std::snprintf(fn, sizeof(fn), "%06d.png", idx);
-                RgbdFrame rf;
-                rf.rgb = cv::imread((fs::path(mug_dir) / "rgb" / fn).string(), cv::IMREAD_COLOR);
-                rf.depth_z16 = cv::imread((fs::path(mug_dir) / "depth_raw" / fn).string(), cv::IMREAD_UNCHANGED);
-                rf.width = static_cast<uint32_t>(rf.rgb.cols);
-                rf.height = static_cast<uint32_t>(rf.rgb.rows);
-                rf.intrinsics = rs_intr;
-                rf.depth_scale = 0.001;
-                for (int k = 0; k < 10; ++k) {
-                    const SmartFrameStatus s_m = col_m.processFrame(rf);
-                    if (s_m.just_snapped) accepted_ids[idx] = 1;
-                }
-            }
-            const int mug_p1 = col_m.passCount(1);
-            fs::remove_all(d9m, ec);
-            if (mug_p1 >= 10 || accepted_ids[1] || accepted_ids[2] || accepted_ids[3] ||
-                accepted_ids[4] || accepted_ids[5] || accepted_ids[8] || accepted_ids[13]) {
-                std::cerr << "[FAIL] Suite 9f 140612 mug replay let duplicate/hand frames through: p1=" << mug_p1
-                          << " a1=" << accepted_ids[1] << " a5=" << accepted_ids[5]
-                          << " a8=" << accepted_ids[8] << " a13=" << accepted_ids[13] << "\n";
-                return 33;
-            }
-            std::cout << "[PASS] Suite 9f Real 140612 Mug Replay: rejected 01..05 duplicates & 08/13 arm grabs (kept "
-                      << mug_p1 << " clean L1 views)\n";
-        }
-
-        // 9g. Real paper_cup session_20261207_160504 replay: ignore moving colleagues behind desk & detect axisymmetric cup;
-        // also verify manual snap blocks tabletop hand occlusion (160236/000001.png) with manual_rejected=true!
-        const std::string cup_dir = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/paper_cup/session_20261207_160504";
-        const std::string cup_hand_rgb = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/paper_cup/session_20261207_160236/rgb/000001.png";
-        const std::string cup_hand_dep = "/home/huyen1905/Zero2CAD/output/3d_reconstruction/live_scans/paper_cup/session_20261207_160236/depth_raw/000001.png";
-        if (fs::exists(fs::path(cup_dir) / "rgb/000000.png") && fs::exists(fs::path(cup_dir) / "rgb/000015.png")) {
-            const std::string d9c = "/tmp/z2c_test_papercup_replay";
-            fs::remove_all(d9c, ec);
-            CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
-            SmartKeyframeCollector col_pc;
-            col_pc.startCapture(1, d9c, rs_intr);
-            SmartFrameStatus s_pc;
-            for (int idx = 0; idx < 16; ++idx) {
-                char fn[32];
-                std::snprintf(fn, sizeof(fn), "%06d.png", idx);
-                RgbdFrame rf;
-                rf.rgb = cv::imread((fs::path(cup_dir) / "rgb" / fn).string(), cv::IMREAD_COLOR);
-                rf.depth_z16 = cv::imread((fs::path(cup_dir) / "depth_raw" / fn).string(), cv::IMREAD_UNCHANGED);
-                rf.width = static_cast<uint32_t>(rf.rgb.cols);
-                rf.height = static_cast<uint32_t>(rf.rgb.rows);
-                rf.intrinsics = rs_intr;
-                rf.depth_scale = 0.001;
-                for (int k = 0; k < 10; ++k) {
-                    s_pc = col_pc.processFrame(rf);
-                }
-            }
-            const int cup_p1 = col_pc.passCount(1);
-            if (!s_pc.axisymmetric_low_texture || cup_p1 != 1) {
-                fs::remove_all(d9c, ec);
-                std::cerr << "[FAIL] Suite 9g real paper_cup 160504 replay: axisym=" << s_pc.axisymmetric_low_texture
-                          << " p1=" << cup_p1 << " (expected axisym=1, p1=1)\n";
-                return 34;
-            }
-            if (fs::exists(cup_hand_rgb) && fs::exists(cup_hand_dep)) {
-                RgbdFrame rf_h;
-                rf_h.rgb = cv::imread(cup_hand_rgb, cv::IMREAD_COLOR);
-                rf_h.depth_z16 = cv::imread(cup_hand_dep, cv::IMREAD_UNCHANGED);
-                rf_h.width = static_cast<uint32_t>(rf_h.rgb.cols);
-                rf_h.height = static_cast<uint32_t>(rf_h.rgb.rows);
-                rf_h.intrinsics = rs_intr;
-                rf_h.depth_scale = 0.001;
-                col_pc.pauseCapture();
-                col_pc.requestManualSnap();
-                const SmartFrameStatus st_hand = col_pc.processFrame(rf_h);
-                if (!st_hand.manual_rejected || col_pc.passCount(1) != 1) {
-                    fs::remove_all(d9c, ec);
-                    std::cerr << "[FAIL] Suite 9g manual hand-blocking check failed: rejected="
-                              << st_hand.manual_rejected << " p1=" << col_pc.passCount(1) << "\n";
-                    return 35;
-                }
-            }
-            fs::remove_all(d9c, ec);
-            std::cout << "[PASS] Suite 9g Real Paper Cup 160504 Replay: axisym=1, stopped background duplicate burst (p1=1) & blocked manual hand snap\n";
-        }
         std::cout << "[PASS] Strict Auto-Snap Stability, Static ORB Veto, Readiness & Undo Suite\n";
+        }  // end if (run_unit) for 9a..9e
+
+        // 9f & 9g: Real recorded session replay tests (opt-in integration suite)
+        if (run_integration) {
+            const fs::path mug_dir = live_scans_root / "vat_quet_moi/session_20261207_140612";
+            if (!live_scans_root.empty() &&
+                fs::exists(mug_dir / "rgb/000000.png") &&
+                fs::exists(mug_dir / "rgb/000015.png")) {
+                const std::string d9m = "/tmp/z2c_test_mug_replay";
+                fs::remove_all(d9m, ec);
+                CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
+                SmartKeyframeCollector col_m;
+                col_m.startCapture(1, d9m, rs_intr);
+                int accepted_ids[28] = {0};
+                for (int idx = 0; idx < 18; ++idx) {
+                    char fn[32];
+                    std::snprintf(fn, sizeof(fn), "%06d.png", idx);
+                    RgbdFrame rf = loadSessionRgbdFrame(mug_dir, fn, rs_intr);
+                    for (int k = 0; k < 10; ++k) {
+                        const SmartFrameStatus s_m = col_m.processFrame(rf);
+                        if (s_m.just_snapped) accepted_ids[idx] = 1;
+                    }
+                }
+                const int mug_p1 = col_m.passCount(1);
+                fs::remove_all(d9m, ec);
+                if (mug_p1 >= 10 || accepted_ids[1] || accepted_ids[2] || accepted_ids[3] ||
+                    accepted_ids[4] || accepted_ids[5] || accepted_ids[8] || accepted_ids[13]) {
+                    std::cerr << "[FAIL] Suite 9f 140612 mug replay let duplicate/hand frames through: p1=" << mug_p1
+                              << " a1=" << accepted_ids[1] << " a5=" << accepted_ids[5]
+                              << " a8=" << accepted_ids[8] << " a13=" << accepted_ids[13] << "\n";
+                    return 33;
+                }
+                std::cout << "[PASS] Suite 9f Real 140612 Mug Replay: rejected 01..05 duplicates & 08/13 arm grabs (kept "
+                          << mug_p1 << " clean L1 views)\n";
+            } else {
+                std::cout << "[SKIP] Suite 9f Real 140612 Mug Replay (session not found)\n";
+            }
+
+            const fs::path cup_dir = live_scans_root / "paper_cup/session_20261207_160504";
+            const fs::path cup_hand_sess = live_scans_root / "paper_cup/session_20261207_160236";
+            if (!live_scans_root.empty() &&
+                fs::exists(cup_dir / "rgb/000000.png") &&
+                fs::exists(cup_dir / "rgb/000015.png")) {
+                const std::string d9c = "/tmp/z2c_test_papercup_replay";
+                fs::remove_all(d9c, ec);
+                CameraIntrinsics rs_intr(640, 480, 608.632629, 608.561523, 314.511902, 251.522690, 0.001);
+                SmartKeyframeCollector col_pc;
+                col_pc.startCapture(1, d9c, rs_intr);
+                SmartFrameStatus s_pc;
+                for (int idx = 0; idx < 16; ++idx) {
+                    char fn[32];
+                    std::snprintf(fn, sizeof(fn), "%06d.png", idx);
+                    RgbdFrame rf = loadSessionRgbdFrame(cup_dir, fn, rs_intr);
+                    for (int k = 0; k < 10; ++k) {
+                        s_pc = col_pc.processFrame(rf);
+                    }
+                }
+                const int cup_p1 = col_pc.passCount(1);
+                if (!s_pc.axisymmetric_low_texture || cup_p1 != 1) {
+                    fs::remove_all(d9c, ec);
+                    std::cerr << "[FAIL] Suite 9g real paper_cup 160504 replay: axisym=" << s_pc.axisymmetric_low_texture
+                              << " p1=" << cup_p1 << " (expected axisym=1, p1=1)\n";
+                    return 34;
+                }
+                if (fs::exists(cup_hand_sess / "rgb/000001.png") &&
+                    fs::exists(cup_hand_sess / "depth_raw/000001.png")) {
+                    RgbdFrame rf_h = loadSessionRgbdFrame(cup_hand_sess, "000001.png", rs_intr);
+                    col_pc.pauseCapture();
+                    col_pc.requestManualSnap();
+                    const SmartFrameStatus st_hand = col_pc.processFrame(rf_h);
+                    if (!st_hand.manual_rejected || col_pc.passCount(1) != 1) {
+                        fs::remove_all(d9c, ec);
+                        std::cerr << "[FAIL] Suite 9g manual hand-blocking check failed: rejected="
+                                  << st_hand.manual_rejected << " p1=" << col_pc.passCount(1) << "\n";
+                        return 35;
+                    }
+                }
+                fs::remove_all(d9c, ec);
+                std::cout << "[PASS] Suite 9g Real Paper Cup 160504 Replay: axisym=1, stopped background duplicate burst (p1=1) & blocked manual hand snap\n";
+            } else {
+                std::cout << "[SKIP] Suite 9g Real Paper Cup 160504 Replay (session not found)\n";
+            }
+        }
+    }
+
+    // 10. Surface-Voxel Coverage, Session A -> Session B Intrinsics Reset, & Transactional Keyframe I/O
+    if (run_unit) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+
+        // 10a. Empty frames across all 8 octants must yield 0 coverage; single view < 0.5; 8-octant sphere >= 0.75
+        {
+            ObjectTsdfVolume tsdf(64, 0.004);  // 256mm volume
+            CameraIntrinsics intr(160, 120, 160.0, 160.0, 80.0, 60.0, 0.001);
+            cv::Mat empty_bgr(120, 160, CV_8UC3, cv::Scalar(0, 0, 0));
+            cv::Mat empty_dep = cv::Mat::zeros(120, 160, CV_16UC1);
+            cv::Mat full_mask(120, 160, CV_8UC1, cv::Scalar(255));
+
+            auto lookAtCamFromObj = [](const cv::Vec3d& cam_pos_obj) -> std::pair<cv::Matx33d, cv::Vec3d> {
+                cv::Vec3d fwd = -cam_pos_obj / cv::norm(cam_pos_obj);  // +Z_cam toward origin
+                cv::Vec3d up_hint = (std::abs(fwd[1]) < 0.8) ? cv::Vec3d(0.0, 1.0, 0.0) : cv::Vec3d(1.0, 0.0, 0.0);
+                cv::Vec3d right = up_hint.cross(fwd);
+                right /= cv::norm(right);
+                cv::Vec3d down = fwd.cross(right);
+                cv::Matx33d R(
+                    right[0], right[1], right[2],
+                    down[0],  down[1],  down[2],
+                    fwd[0],   fwd[1],   fwd[2]);
+                cv::Vec3d t = -(R * cam_pos_obj);
+                return {R, t};
+            };
+
+            const std::vector<cv::Vec3d> oct_dirs = {
+                {-1, -1, -1}, {1, -1, -1}, {-1, 1, -1}, {1, 1, -1},
+                {-1, -1,  1}, {1, -1,  1}, {-1, 1,  1}, {1, 1,  1}
+            };
+            for (const auto& d : oct_dirs) {
+                auto [R, t] = lookAtCamFromObj(d * 0.25);
+                tsdf.integrateFrame(empty_bgr, empty_dep, full_mask, intr, R, t);
+            }
+            if (tsdf.observedOctantMask() != 0 || tsdf.computeAngularCoverageRatio() != 0.0f) {
+                std::cerr << "[FAIL] Suite 10a empty-frame integration marked coverage: oct="
+                          << int(tsdf.observedOctantMask()) << " cov=" << tsdf.computeAngularCoverageRatio() << "\n";
+                return 36;
+            }
+
+            auto renderSphereObjPose = [&](const cv::Matx33d& R_co, const cv::Vec3d& t_co, double rad_m) -> RgbdFrame {
+                RgbdFrame rf;
+                rf.width = 160; rf.height = 120; rf.intrinsics = intr; rf.depth_scale = 0.001;
+                rf.rgb = cv::Mat(120, 160, CV_8UC3, cv::Scalar(50, 160, 210));
+                rf.depth_z16 = cv::Mat::zeros(120, 160, CV_16UC1);
+                for (int y = 0; y < 120; ++y) {
+                    for (int x = 0; x < 160; ++x) {
+                        cv::Vec3d ray((x - intr.cx) / intr.fx, (y - intr.cy) / intr.fy, 1.0);
+                        cv::Vec3d dir = ray / cv::norm(ray);
+                        cv::Vec3d oc = -t_co;
+                        double b = oc.dot(dir);
+                        double c = oc.dot(oc) - rad_m * rad_m;
+                        double disc = b * b - c;
+                        if (disc > 0.0) {
+                            double th = -b - std::sqrt(disc);
+                            if (th > 0.10) {
+                                rf.depth_z16.at<uint16_t>(y, x) = static_cast<uint16_t>(std::round(th * dir[2] * 1000.0));
+                            }
+                        }
+                    }
+                }
+                return rf;
+            };
+
+            auto [R0, t0] = lookAtCamFromObj(oct_dirs[0] * 0.24);
+            RgbdFrame sp0 = renderSphereObjPose(R0, t0, 0.055);
+            tsdf.integrateFrame(sp0.rgb, sp0.depth_z16, full_mask, intr, R0, t0);
+            tsdf.integrateFrame(sp0.rgb, sp0.depth_z16, full_mask, intr, R0, t0);
+            const float single_cov = tsdf.computeAngularCoverageRatio();
+            if (single_cov <= 0.0f || single_cov >= 0.45f) {
+                std::cerr << "[FAIL] Suite 10a single-view sphere coverage out of range: " << single_cov << "\n";
+                return 37;
+            }
+
+            for (const auto& d : oct_dirs) {
+                auto [Rk, tk] = lookAtCamFromObj(d * 0.24);
+                RgbdFrame spk = renderSphereObjPose(Rk, tk, 0.055);
+                tsdf.integrateFrame(spk.rgb, spk.depth_z16, full_mask, intr, Rk, tk);
+                tsdf.integrateFrame(spk.rgb, spk.depth_z16, full_mask, intr, Rk, tk);
+            }
+            const float full_cov = tsdf.computeAngularCoverageRatio();
+            if (full_cov < 0.75f) {
+                std::cerr << "[FAIL] Suite 10a 8-octant sphere coverage too low: " << full_cov << "\n";
+                return 38;
+            }
+            std::cout << "[PASS] Suite 10a TSDF Surface-Voxel Coverage: empty=0, single=" << single_cov
+                      << ", 8-octant=" << full_cov << "\n";
+        }
+
+        // 10b & 10c. Session A -> Session B intrinsics.json rewrite & Transactional Keyframe I/O Rollback
+        {
+            auto makeSteadyBox = [&](const CameraIntrinsics& intr) -> RgbdFrame {
+                RgbdFrame f;
+                f.width = static_cast<uint32_t>(intr.width);
+                f.height = static_cast<uint32_t>(intr.height);
+                f.intrinsics = intr;
+                f.depth_scale = 0.001;
+                f.rgb = cv::Mat(intr.height, intr.width, CV_8UC3, cv::Scalar(22, 24, 28));
+                f.depth_z16 = cv::Mat::zeros(intr.height, intr.width, CV_16UC1);
+                cv::Mat zbuf(intr.height, intr.width, CV_64F, cv::Scalar(10.0));
+                for (int v = 135; v < intr.height; ++v) {
+                    const double dy = (v - intr.cy) / intr.fy;
+                    if (dy <= 1e-4) continue;
+                    const double z = 0.045 / dy;
+                    if (z < 0.14 || z > 0.65) continue;
+                    for (int u = 0; u < intr.width; ++u) {
+                        const double x = (u - intr.cx) * z / intr.fx;
+                        if (std::abs(x) > 0.25) continue;
+                        zbuf.at<double>(v, u) = z;
+                        f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(z * 1000.0));
+                        const uint8_t tx = static_cast<uint8_t>((int((x + 0.3) * 180) ^ int(z * 210)) & 0x5F);
+                        f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(45 + tx, 95 + (tx / 2), 65 + (tx % 40));
+                    }
+                }
+                const cv::Matx33d R = rotY(35.0);
+                const cv::Vec3d t(0.0, 0.015, 0.28);
+                for (int ax = 0; ax < 3; ++ax) {
+                    for (double sgn : {-1.0, 1.0}) {
+                        for (double a = -0.03; a <= 0.03; a += 0.0008) {
+                            for (double b = -0.03; b <= 0.03; b += 0.0008) {
+                                cv::Vec3d po(a, b, sgn * 0.03);
+                                if (ax == 0) po = cv::Vec3d(sgn * 0.03, a, b);
+                                else if (ax == 1) po = cv::Vec3d(a, sgn * 0.03, b);
+                                cv::Vec3d pc = R * po + t;
+                                int u = static_cast<int>(std::round(pc[0] * intr.fx / pc[2] + intr.cx));
+                                int v = static_cast<int>(std::round(pc[1] * intr.fy / pc[2] + intr.cy));
+                                if (u >= 0 && u < intr.width && v >= 0 && v < intr.height && pc[2] < zbuf.at<double>(v, u)) {
+                                    zbuf.at<double>(v, u) = pc[2];
+                                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(pc[2] * 1000.0));
+                                    f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(60, 180, 220);
+                                }
+                            }
+                        }
+                    }
+                }
+                return f;
+            };
+
+            const std::string dir_a = "/tmp/z2c_test_sess_a";
+            const std::string dir_b = "/tmp/z2c_test_sess_b";
+            const std::string dir_io = "/tmp/z2c_test_io_fail";
+            fs::remove_all(dir_a, ec);
+            fs::remove_all(dir_b, ec);
+            fs::remove_all(dir_io, ec);
+
+            const CameraIntrinsics intr_a(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+            const CameraIntrinsics intr_b(320, 240, 525.0, 525.0, 160.0, 120.0, 0.001);
+
+            SmartKeyframeCollector col;
+            col.startCapture(1, dir_a, intr_a);
+            RgbdFrame fa = makeSteadyBox(intr_a);
+            for (int k = 0; k < 8; ++k) col.processFrame(fa);
+
+            // Switch to new session B WITHOUT calling reset(): intrinsics.json MUST still be written with intr_b!
+            col.startCapture(1, dir_b, intr_b);
+            RgbdFrame fb = makeSteadyBox(intr_b);
+            for (int k = 0; k < 8; ++k) col.processFrame(fb);
+
+            std::string intr_b_text;
+            {
+                std::ifstream ifs(fs::path(dir_b) / "intrinsics.json");
+                intr_b_text.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+            }
+            const bool sess_b_ok =
+                fs::exists(fs::path(dir_a) / "intrinsics.json") &&
+                fs::exists(fs::path(dir_b) / "intrinsics.json") &&
+                intr_b_text.find("525.000000") != std::string::npos &&
+                col.totalSnapped() >= 1;
+            fs::remove_all(dir_a, ec);
+            fs::remove_all(dir_b, ec);
+            if (!sess_b_ok) {
+                std::cerr << "[FAIL] Suite 10b Session A->B intrinsics.json missing or stale\n";
+                return 39;
+            }
+
+            // 10c. Block depth_raw/000000.png with a directory so commit fails -> RGB & manifest MUST roll back!
+            SmartKeyframeCollector col_io;
+            col_io.startCapture(1, dir_io, intr_a);
+            fs::create_directories(fs::path(dir_io) / "depth_raw" / "000000.png", ec);
+            SmartFrameStatus st_io;
+            for (int k = 0; k < 8; ++k) st_io = col_io.processFrame(fa);
+            const bool rollback_ok =
+                (col_io.totalSnapped() == 0) &&
+                !st_io.just_snapped &&
+                !fs::exists(fs::path(dir_io) / "rgb" / "000000.png") &&
+                !fs::exists(fs::path(dir_io) / "init_masks" / "000000.png") &&
+                !fs::exists(fs::path(dir_io) / "smart_manifest.json");
+            fs::remove_all(dir_io, ec);
+            if (!rollback_ok) {
+                std::cerr << "[FAIL] Suite 10c atomic keyframe rollback failed: snapped=" << col_io.totalSnapped() << "\n";
+                return 40;
+            }
+            std::cout << "[PASS] Suite 10b & 10c Session A->B Intrinsics + Transactional Keyframe Rollback\n";
+        }
     }
 
     std::cout << "=== ALL ZERO2CAD TESTS PASSED ===\n";

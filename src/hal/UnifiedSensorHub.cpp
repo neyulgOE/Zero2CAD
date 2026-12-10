@@ -1,6 +1,8 @@
 #include "z2c/hal/ISensorSource.h"
 
+#if defined(Z2C_HAS_REALSENSE)
 #include <librealsense2/rs.hpp>
+#endif
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -17,7 +19,9 @@ namespace fs = std::filesystem;
 
 namespace z2c {
 
-// ─── RealSenseLiveSource ────────────────────────────────────────────────────
+// ─── RealSenseLiveSource & RealSenseBagSource ────────────────────────────────
+
+#if defined(Z2C_HAS_REALSENSE)
 
 struct RealSenseLiveSource::Impl {
     int req_w = 640;
@@ -398,6 +402,61 @@ bool RealSenseBagSource::grabFrame(RgbdFrame& out_frame) {
     }
     return false;
 }
+
+#else
+
+struct RealSenseLiveSource::Impl {
+    int req_w = 640;
+    int req_h = 480;
+    int req_fps = 30;
+    bool req_imu = true;
+};
+
+RealSenseLiveSource::RealSenseLiveSource(int width, int height, int fps, bool enable_imu)
+    : _impl(std::make_unique<Impl>()) {
+    _impl->req_w = width;
+    _impl->req_h = height;
+    _impl->req_fps = fps;
+    _impl->req_imu = enable_imu;
+}
+
+RealSenseLiveSource::~RealSenseLiveSource() = default;
+
+bool RealSenseLiveSource::open() {
+    std::cerr << "[RealSenseLiveSource] Built without librealsense2 support (Z2C_WITH_REALSENSE=OFF).\n";
+    return false;
+}
+
+void RealSenseLiveSource::close() {}
+bool RealSenseLiveSource::isOpen() const { return false; }
+CameraIntrinsics RealSenseLiveSource::intrinsics() const { return CameraIntrinsics{}; }
+bool RealSenseLiveSource::grabFrame(RgbdFrame&) { return false; }
+std::string RealSenseLiveSource::deviceName() const { return "RealSense (disabled)"; }
+
+struct RealSenseBagSource::Impl {
+    std::string bag_path;
+};
+
+RealSenseBagSource::RealSenseBagSource(std::string bag_path, bool /*realtime_pacing*/, bool /*loop*/)
+    : _impl(std::make_unique<Impl>()) {
+    _impl->bag_path = std::move(bag_path);
+}
+
+RealSenseBagSource::~RealSenseBagSource() = default;
+
+bool RealSenseBagSource::open() {
+    std::cerr << "[RealSenseBagSource] Built without librealsense2 support (Z2C_WITH_REALSENSE=OFF).\n";
+    return false;
+}
+
+void RealSenseBagSource::close() {}
+bool RealSenseBagSource::isOpen() const { return false; }
+CameraIntrinsics RealSenseBagSource::intrinsics() const { return CameraIntrinsics{}; }
+std::string RealSenseBagSource::deviceName() const { return "Bag(" + _impl->bag_path + ", disabled)"; }
+int RealSenseBagSource::estimatedTotalFrames() const { return -1; }
+bool RealSenseBagSource::grabFrame(RgbdFrame&) { return false; }
+
+#endif  // Z2C_HAS_REALSENSE
 
 // ─── FolderDatasetSource ────────────────────────────────────────────────────
 

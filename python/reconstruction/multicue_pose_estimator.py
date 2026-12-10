@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 import open3d as o3d
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, cKDTree
 from scipy.spatial.transform import Rotation as SciR
 import torch
 
@@ -335,24 +335,11 @@ def _match_pairs_kornia_loftr(
     return results
 
 
-def _generate_convex_hull_resting_seeds(
-    pts_src_arr: np.ndarray,
-    pts_dst_arr: np.ndarray,
-    n1_w: np.ndarray,
-    d1_w: float,
-    max_facets: int = 6,
-) -> List[np.ndarray]:
-    """Generate Pass-2 -> Pass-1 alignment seeds for arbitrary natural resting facets of 3D Convex Hull."""
-    if len(pts_src_arr) < 40 or len(pts_dst_arr) < 40:
-        return []
-    try:
-        sub = pts_src_arr[:: max(1, len(pts_src_arr) // 800)]
-        hull = ConvexHull(sub)
-    except Exception:
-        return []
-
-    # Cluster hull triangles by outward normal to find dominant flat/stable resting facets
-    eqs = hull.equations  # (F, 4): [nx, ny, nz, offset], outward unit normal
+def _cluster_hull_facets(pts: np.ndarray, max_facets: int = 6) -> List[Tuple[float, np.ndarray, float]]:
+    """Cluster 3D convex hull triangles by outward normal into dominant resting facets."""
+    sub = pts[:: max(1, len(pts) // 800)]
+    hull = ConvexHull(sub)
+    eqs = hull.equations
     simplices = hull.simplices
     v0, v1, v2 = sub[simplices[:, 0]], sub[simplices[:, 1]], sub[simplices[:, 2]]
     areas = 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
@@ -366,32 +353,59 @@ def _generate_convex_hull_resting_seeds(
             if float(np.dot(n_f, n_c)) > 0.96:
                 n_new = a_sum * n_c + float(area) * n_f
                 n_new /= max(1e-9, float(np.linalg.norm(n_new)))
-                facet_clusters[idx_c] = (a_sum + float(area), n_new, (a_sum * d_c + float(area) * d_f) / (a_sum + float(area)))
+                facet_clusters[idx_c] = (
+                    a_sum + float(area),
+                    n_new,
+                    (a_sum * d_c + float(area) * d_f) / (a_sum + float(area)),
+                )
                 merged = True
                 break
         if not merged:
             facet_clusters.append((float(area), n_f.copy(), d_f))
-
     facet_clusters.sort(key=lambda x: -x[0])
+    return facet_clusters[:max_facets]
+
+
+def _rot_align_vectors(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+    a = v_from / max(1e-9, float(np.linalg.norm(v_from)))
+    b = v_to / max(1e-9, float(np.linalg.norm(v_to)))
+    cr = np.cross(a, b)
+    s = float(np.linalg.norm(cr))
+    c = float(np.dot(a, b))
+    if s > 1e-5:
+        return SciR.from_rotvec(math.atan2(s, c) * (cr / s)).as_matrix()
+    if c > 0.0:
+        return np.eye(3, dtype=np.float64)
+    perp = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+    ax = np.cross(a, perp)
+    ax /= max(1e-9, float(np.linalg.norm(ax)))
+    return SciR.from_rotvec(math.pi * ax).as_matrix()
+
+
+def _generate_convex_hull_resting_seeds(
+    pts_src_arr: np.ndarray,
+    pts_dst_arr: np.ndarray,
+    n1_w: np.ndarray,
+    d1_w: float,
+    max_facets: int = 6,
+    n2_s: Optional[np.ndarray] = None,
+) -> List[np.ndarray]:
+    """Generate Pass-2 -> Pass-1 alignment seeds for arbitrary natural resting facets of 3D Convex Hull."""
+    if len(pts_src_arr) < 40 or len(pts_dst_arr) < 40:
+        return []
+    try:
+        src_facets = _cluster_hull_facets(pts_src_arr, max_facets=max_facets)
+        dst_facets = _cluster_hull_facets(pts_dst_arr, max_facets=max_facets) if n2_s is not None else []
+    except Exception:
+        return []
+
     c_dst = 0.5 * (pts_dst_arr.min(axis=0) + pts_dst_arr.max(axis=0))
     c_src = 0.5 * (pts_src_arr.min(axis=0) + pts_src_arr.max(axis=0))
     seeds: List[np.ndarray] = []
 
-    # Align each stable resting outward normal n_f of source cloud onto -n1_w (resting on Pass-1 table!)
     target_down = -n1_w / max(1e-9, float(np.linalg.norm(n1_w)))
-    for _, n_f, _ in facet_clusters[:max_facets]:
-        cr = np.cross(n_f, target_down)
-        s = float(np.linalg.norm(cr))
-        c = float(np.dot(n_f, target_down))
-        if s > 1e-5:
-            R_base = SciR.from_rotvec(math.atan2(s, c) * (cr / s)).as_matrix()
-        elif c > 0.0:
-            R_base = np.eye(3, dtype=np.float64)
-        else:
-            perp = np.array([1.0, 0.0, 0.0]) if abs(n_f[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
-            ax = np.cross(n_f, perp); ax /= np.linalg.norm(ax)
-            R_base = SciR.from_rotvec(math.pi * ax).as_matrix()
-
+    for _, n_f, _ in src_facets:
+        R_base = _rot_align_vectors(n_f, target_down)
         for yaw_deg in range(0, 360, 30):
             R_h = SciR.from_rotvec(math.radians(yaw_deg) * n1_w).as_matrix() @ R_base
             rot_pts = pts_src_arr @ R_h.T
@@ -402,7 +416,116 @@ def _generate_convex_hull_resting_seeds(
             T_s[:3, :3] = R_h
             T_s[:3, 3] = t_lat + (0.002 - min_h - d1_w) * n1_w
             seeds.append(T_s)
+
+    if n2_s is not None and dst_facets:
+        n2_down = -n2_s / max(1e-9, float(np.linalg.norm(n2_s)))
+        for _, n_d, _ in dst_facets:
+            n_d_u = n_d / max(1e-9, float(np.linalg.norm(n_d)))
+            R_base = _rot_align_vectors(n2_down, n_d_u)
+            min_d_proj = float(np.percentile(pts_dst_arr @ (-n_d_u), 1.5))
+            for yaw_deg in range(0, 360, 30):
+                R_h = SciR.from_rotvec(math.radians(yaw_deg) * n_d_u).as_matrix() @ R_base
+                rot_pts = pts_src_arr @ R_h.T
+                min_s_proj = float(np.percentile(rot_pts @ (-n_d_u), 1.5))
+                t_lat = c_dst - R_h @ c_src
+                t_lat -= float(np.dot(n_d_u, t_lat)) * n_d_u
+                T_s = np.eye(4, dtype=np.float64)
+                T_s[:3, :3] = R_h
+                T_s[:3, 3] = t_lat + (min_s_proj - min_d_proj) * n_d_u
+                seeds.append(T_s)
     return seeds
+
+
+def _generate_side_laying_axisymmetric_seeds(
+    pts_src_arr: np.ndarray,
+    nrms_src_arr: np.ndarray,
+    pts_dst_arr: np.ndarray,
+    nrms_dst_arr: np.ndarray,
+    n1_w: np.ndarray,
+    d1_w: float,
+    n2_s: np.ndarray,
+    d2_s: float,
+) -> List[np.ndarray]:
+    """Generate 90 +- alpha_taper tangent seeds for side-laying cups/bottles merged into upright Pass-1."""
+    if len(pts_src_arr) < 60 or len(pts_dst_arr) < 60:
+        return []
+    n1_u = n1_w / max(1e-9, float(np.linalg.norm(n1_w)))
+    ref1 = np.array([1.0, 0.0, 0.0]) if abs(n1_u[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+    u1_w = np.cross(ref1, n1_u)
+    u1_w /= max(1e-9, float(np.linalg.norm(u1_w)))
+    v1_w = np.cross(n1_u, u1_w)
+
+    z1 = pts_dst_arr @ n1_u + d1_w
+    H1 = float(np.percentile(z1, 99.5))
+    if H1 < 0.020 or H1 > 0.40:
+        return []
+
+    p1x = pts_dst_arr @ u1_w
+    p1y = pts_dst_arr @ v1_w
+    mid1 = (z1 >= 0.12 * H1) & (z1 <= 0.88 * H1)
+    if int(np.count_nonzero(mid1)) < 40:
+        return []
+    cx1 = 0.5 * (float(np.percentile(p1x[mid1], 3)) + float(np.percentile(p1x[mid1], 97)))
+    cy1 = 0.5 * (float(np.percentile(p1y[mid1], 3)) + float(np.percentile(p1y[mid1], 97)))
+    r1 = np.hypot(p1x[mid1] - cx1, p1y[mid1] - cy1)
+    try:
+        slope, _ = np.polyfit(z1[mid1], r1, 1)
+        alpha_taper = float(np.clip(math.atan(slope), -0.32, 0.32))
+    except Exception:
+        alpha_taper = 0.0
+
+    n2_u = n2_s / max(1e-9, float(np.linalg.norm(n2_s)))
+    ref2 = np.array([1.0, 0.0, 0.0]) if abs(n2_u[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+    u2 = np.cross(ref2, n2_u)
+    u2 /= max(1e-9, float(np.linalg.norm(u2)))
+    v2 = np.cross(n2_u, u2)
+    R_dst = np.column_stack([u1_w, v1_w, n1_u])
+
+    _ = d2_s
+    sub_step = max(1, len(pts_src_arr) // 600)
+    src_sub = pts_src_arr[::sub_step]
+    nrm_sub = nrms_src_arr[::sub_step]
+    tree_dst = cKDTree(pts_dst_arr)
+
+    scored: List[Tuple[float, np.ndarray]] = []
+    tilt_list = (alpha_taper, -alpha_taper, 0.0) if abs(alpha_taper) > 0.015 else (0.0,)
+    for az_deg in range(0, 360, 15):
+        az = math.radians(az_deg)
+        horiz = math.cos(az) * u2 + math.sin(az) * v2
+        for tilt in tilt_list:
+            a_src = math.cos(tilt) * horiz + math.sin(tilt) * n2_u
+            g_src = -n2_u - float(np.dot(-n2_u, a_src)) * a_src
+            gn = float(np.linalg.norm(g_src))
+            if gn < 1e-6:
+                continue
+            g_src /= gn
+            R_src = np.column_stack([g_src, np.cross(a_src, g_src), a_src])
+            R_c = R_dst @ R_src.T
+
+            rot_p = pts_src_arr @ R_c.T
+            rot_z = rot_p @ n1_u
+            z_lo = float(np.percentile(rot_z, 1.0))
+            z_span = float(np.percentile(rot_z, 99.0)) - z_lo
+            if abs(z_span - H1) > max(0.018, 0.25 * H1):
+                continue
+            rot_x = rot_p @ u1_w
+            rot_y = rot_p @ v1_w
+            cx_r = 0.5 * (float(np.percentile(rot_x, 5)) + float(np.percentile(rot_x, 95)))
+            cy_r = 0.5 * (float(np.percentile(rot_y, 5)) + float(np.percentile(rot_y, 95)))
+            t_c = (cx1 - cx_r) * u1_w + (cy1 - cy_r) * v1_w + (-d1_w - z_lo) * n1_u
+
+            Pw = (src_sub @ R_c.T) + t_c
+            Nw = nrm_sub @ R_c.T
+            d_nn, idx_nn = tree_dst.query(Pw, k=1)
+            same_n = np.sum(Nw * nrms_dst_arr[idx_nn], axis=1) > 0.55
+            score = float(np.mean((d_nn < 0.008) & same_n))
+            T_s = np.eye(4, dtype=np.float64)
+            T_s[:3, :3] = R_c
+            T_s[:3, 3] = t_c
+            scored.append((score, T_s))
+
+    scored.sort(key=lambda x: -x[0])
+    return [T for _, T in scored[:8]]
 
 
 def _build_protrusion_safe_virtual_surfels(
@@ -481,8 +604,7 @@ def _build_protrusion_safe_virtual_surfels(
     else:
         az_coverage = 0.0
     occupied_sectors = len({int(az // 30.0) % 12 for az in cam_azs})
-    if occupied_sectors >= 8 and az_coverage >= 210.0 and len(reg_ids) >= 8:
-        return [], False  # Truly covered across >= 8/12 azimuthal sectors
+    need_outer_rev = not (occupied_sectors >= 8 and az_coverage >= 210.0 and len(reg_ids) >= 8)
 
     # Project into tabletop frame (u_w, v_w, n_w) and solve 2D normal-ray symmetry axis c_xy
     px = P_all @ u_w
@@ -558,28 +680,58 @@ def _build_protrusion_safe_virtual_surfels(
         return [], False
     r_prof = np.interp(np.arange(nz_prof), ok_g, rg[ok_g])
 
-    # Strictly mask ONLY axisymmetric body/rim/base points (excludes handle/spout where r_all > r_prof + 5.5mm!)
+    # Separate axisymmetric outer body/rim/base vs concave inner cavity surfels
     r_exp = np.interp(np.clip(pz, 0.0, H_obj), zg, r_prof)
     is_sym_body = (r_all <= r_exp + 0.0055)
-    if int(np.count_nonzero(is_sym_body)) < 150:
+    is_inner_surf = (
+        (pz > 0.003)
+        & (pz < H_obj - 0.003)
+        & (r_all < r_exp - 0.0022)
+        & ((rad_dot < -0.35) | ((N_all @ n_w) > 0.70))
+    )
+    inner_sectors = 0
+    if int(np.count_nonzero(is_inner_surf)) >= 35:
+        az_in = np.degrees(np.arctan2(dy_all[is_inner_surf], dx_all[is_inner_surf])) % 360.0
+        inner_sectors = len({int(a // 30.0) % 12 for a in az_in})
+    need_inner_rev = (int(np.count_nonzero(is_inner_surf)) >= 35) and (inner_sectors < 9)
+
+    if not need_outer_rev and not need_inner_rev:
         return [], False
 
     axis_pt_w = c_xy[0] * u_w + c_xy[1] * v_w - d_w * n_w
-    P_body = P_all[is_sym_body]
-    N_body = N_all[is_sym_body]
-    C_body = C_all[is_sym_body]
-    if len(P_body) > 9000:
-        step = len(P_body) // 9000
-        P_body, N_body, C_body = P_body[::step], N_body[::step], C_body[::step]
-
     virtual_surfels: List[dict] = []
-    for deg in range(30, 360, 30):
-        R_rot = SciR.from_rotvec(math.radians(deg) * n_w).as_matrix()
-        p_rot = ((P_body - axis_pt_w) @ R_rot.T) + axis_pt_w
-        n_rot = N_body @ R_rot.T
-        virtual_surfels.append({"pts": p_rot, "nrms": n_rot, "cols": C_body})
 
-    print(f"   [Stage 3] Sparse axisymmetric coverage ({az_coverage:.0f} deg) -> synthesized 11 protrusion-safe virtual body sectors.")
+    if need_outer_rev:
+        outer_mask = is_sym_body & (~is_inner_surf)
+        if int(np.count_nonzero(outer_mask)) >= 150:
+            P_body, N_body, C_body = P_all[outer_mask], N_all[outer_mask], C_all[outer_mask]
+            if len(P_body) > 9000:
+                step = len(P_body) // 9000
+                P_body, N_body, C_body = P_body[::step], N_body[::step], C_body[::step]
+            for deg in range(30, 360, 30):
+                R_rot = SciR.from_rotvec(math.radians(deg) * n_w).as_matrix()
+                p_rot = ((P_body - axis_pt_w) @ R_rot.T) + axis_pt_w
+                n_rot = N_body @ R_rot.T
+                virtual_surfels.append({"pts": p_rot, "nrms": n_rot, "cols": C_body, "kind": "outer"})
+
+    if need_inner_rev:
+        P_in, N_in, C_in = P_all[is_inner_surf], N_all[is_inner_surf], C_all[is_inner_surf]
+        if len(P_in) > 5000:
+            step = len(P_in) // 5000
+            P_in, N_in, C_in = P_in[::step], N_in[::step], C_in[::step]
+        for deg in range(30, 360, 30):
+            R_rot = SciR.from_rotvec(math.radians(deg) * n_w).as_matrix()
+            p_rot = ((P_in - axis_pt_w) @ R_rot.T) + axis_pt_w
+            n_rot = N_in @ R_rot.T
+            virtual_surfels.append({"pts": p_rot, "nrms": n_rot, "cols": C_in, "kind": "inner"})
+
+    if not virtual_surfels:
+        return [], False
+
+    print(
+        f"   [Stage 3] Symmetry completion (outer_rev={need_outer_rev}, inner_rev={need_inner_rev}, "
+        f"az={az_coverage:.0f} deg, inner_sectors={inner_sectors}/12) -> synthesized {len(virtual_surfels)} virtual sets."
+    )
     return virtual_surfels, True
 
 
@@ -598,6 +750,10 @@ def estimate_multicue_poses(
     cuboid_prior_info: Optional[dict] = None,
 ) -> Tuple[Dict[int, np.ndarray], List[int], List[dict], dict]:
     """Unified Stage-3 Multi-Cue 6-DoF Pose Estimator & Cross-Pass Merger."""
+    try:
+        o3d.utility.random.seed(42)
+    except AttributeError:
+        pass
     t0 = time.perf_counter()
     n_kf = len(color_np)
     make_cloud = helper_fns["make_o3d_cloud"]
@@ -633,12 +789,16 @@ def estimate_multicue_poses(
             }
             reg_ids = sorted(T_w_from_cam.keys())
             ext_m = np.asarray(cuboid_prior_info.get("extents_m", [0.1, 0.1, 0.1]), dtype=np.float64)
-            half_lim = 0.5 * ext_m + 0.012
+            H_half = np.maximum(0.5 * ext_m, 1e-4)
+            half_lim = H_half + 0.007
             for k in list(reg_ids):
                 pts_k = np.asarray(pcds_obj[k].points)
                 pts_w = (pts_k @ T_w_from_cam[k][:3, :3].T) + T_w_from_cam[k][:3, 3]
                 in_box_mask = np.all(np.abs(pts_w) <= half_lim[None, :], axis=1)
-                if len(T_w_from_cam) > 6 and float(np.mean(in_box_mask)) < 0.72:
+                rel_inf = np.max(np.abs(pts_w) / H_half[None, :], axis=1)
+                if len(T_w_from_cam) > 6 and (
+                    float(np.mean(in_box_mask)) < 0.94 or float(np.mean(rel_inf < 0.78)) > 0.08
+                ):
                     T_w_from_cam.pop(k, None)
                     continue
                 if int(np.count_nonzero(in_box_mask)) >= 40:
@@ -659,13 +819,15 @@ def estimate_multicue_poses(
 
             reg_ids = sorted(T_w_from_cam.keys())
             if len(reg_ids) >= 4:
+                crop_lim = 0.5 * ext_m + 0.003
                 cropped_pcds: Dict[int, o3d.geometry.PointCloud] = {}
                 model_pcd = o3d.geometry.PointCloud()
                 for k in reg_ids:
                     pts_k = np.asarray(pcds_obj[k].points)
                     T0_k = T_w_from_cam[k]
                     pts_w = (pts_k @ T0_k[:3, :3].T) + T0_k[:3, 3]
-                    in_box = np.nonzero(np.all(np.abs(pts_w) <= half_lim[None, :], axis=1))[0]
+                    rel_after = np.max(np.abs(pts_w) / H_half[None, :], axis=1)
+                    in_box = np.nonzero(np.all(np.abs(pts_w) <= crop_lim[None, :], axis=1) & (rel_after >= 0.78))[0]
                     if len(in_box) >= 40:
                         pc_crop = pcds_obj[k].select_by_index(in_box.tolist())
                     else:
@@ -699,6 +861,78 @@ def estimate_multicue_poses(
                                 T_w_from_cam[k] = T_new
                         except Exception:
                             pass
+                cuboid_virtual_surfels: List[dict] = []
+                if (
+                    len(cuboid_prior_info.get("faces_observed", [])) >= 5
+                    and float(cuboid_prior_info.get("med_inlier", 0.0)) >= 0.88
+                ):
+                    pw_l, cw_l = [], []
+                    for k in reg_ids:
+                        pc_k = cropped_pcds.get(k)
+                        if pc_k is None or len(pc_k.points) == 0:
+                            continue
+                        Tk = T_w_from_cam[k]
+                        pk = (np.asarray(pc_k.points) @ Tk[:3, :3].T) + Tk[:3, 3]
+                        ck = np.asarray(pc_k.colors) if len(pc_k.colors) == len(pc_k.points) else np.full((len(pk), 3), 0.5)
+                        pw_l.append(pk)
+                        cw_l.append(ck)
+                    if pw_l:
+                        all_pw = np.vstack(pw_l)
+                        all_cw = np.vstack(cw_l)
+                        if len(all_pw) >= 40:
+                            all_tree = cKDTree(all_pw)
+                            v_pts_l, v_nrm_l, v_col_l = [], [], []
+                            for ax in (0, 1, 2):
+                                u_ax, v_ax = [a for a in (0, 1, 2) if a != ax]
+                                u_vals = np.arange(-H_half[u_ax] + 0.0010, H_half[u_ax] - 0.0005, 0.0020)
+                                v_vals = np.arange(-H_half[v_ax] + 0.0010, H_half[v_ax] - 0.0005, 0.0020)
+                                if len(u_vals) == 0 or len(v_vals) == 0:
+                                    continue
+                                gu, gv = np.meshgrid(u_vals, v_vals, indexing="ij")
+                                g_uv = np.column_stack([gu.ravel(), gv.ravel()])
+                                for sgn in (-1.0, 1.0):
+                                    near_f = (
+                                        (np.abs(all_pw[:, ax] - sgn * H_half[ax]) <= 0.0042)
+                                        & (np.abs(all_pw[:, u_ax]) <= H_half[u_ax] + 0.002)
+                                        & (np.abs(all_pw[:, v_ax]) <= H_half[v_ax] + 0.002)
+                                    )
+                                    if int(np.count_nonzero(near_f)) >= 10:
+                                        obs_tree_2d = cKDTree(all_pw[near_f][:, [u_ax, v_ax]])
+                                        d2d, _ = obs_tree_2d.query(g_uv, k=1)
+                                        miss = d2d > 0.0028
+                                    else:
+                                        miss = np.ones(len(g_uv), dtype=bool)
+                                    if not np.any(miss):
+                                        continue
+                                    g_miss = g_uv[miss]
+                                    p_ax = (
+                                        float(np.clip(np.median(all_pw[near_f, ax]), sgn * H_half[ax] - 0.0012, sgn * H_half[ax] + 0.0012))
+                                        if int(np.count_nonzero(near_f)) >= 30
+                                        else float(sgn * H_half[ax])
+                                    )
+                                    pts_f = np.zeros((len(g_miss), 3), dtype=np.float64)
+                                    pts_f[:, ax] = p_ax
+                                    pts_f[:, u_ax] = g_miss[:, 0]
+                                    pts_f[:, v_ax] = g_miss[:, 1]
+                                    nrms_f = np.zeros((len(g_miss), 3), dtype=np.float64)
+                                    nrms_f[:, ax] = sgn
+                                    if int(np.count_nonzero(near_f)) >= 30:
+                                        _, nn_f = cKDTree(all_pw[near_f]).query(pts_f, k=1)
+                                        cols_f = all_cw[near_f][nn_f]
+                                    else:
+                                        _, nn_f = all_tree.query(pts_f, k=1)
+                                        cols_f = all_cw[nn_f]
+                                    v_pts_l.append(pts_f)
+                                    v_nrm_l.append(nrms_f)
+                                    v_col_l.append(cols_f)
+                            if v_pts_l:
+                                cuboid_virtual_surfels.append({
+                                    "kind": "cuboid_prior",
+                                    "pts": np.vstack(v_pts_l),
+                                    "nrms": np.vstack(v_nrm_l),
+                                    "cols": np.vstack(v_col_l),
+                                })
+
                 passes_merged = sorted({metas[k]["pass_id"] for k in reg_ids})
                 diag = {
                     "edges_total": len(reg_ids),
@@ -708,14 +942,15 @@ def estimate_multicue_poses(
                     "registered_keyframes": len(reg_ids),
                     "passes_merged": passes_merged,
                     "symmetry_virtual_sectors": 0,
-                    "used_symmetry_completion": False,
+                    "used_symmetry_completion": bool(cuboid_virtual_surfels),
+                    "cuboid_extents_m": ext_m.tolist(),
                     "elapsed_sec": round(time.perf_counter() - t0, 2),
                 }
                 print(
                     f"   [Stage 3] Used verified Cuboid Pose-Prior ({len(reg_ids)}/{n_kf} views across "
                     f"{len(cuboid_prior_info['faces_observed'])} faces) in {diag['elapsed_sec']:.2f}s"
                 )
-                return T_w_from_cam, passes_merged, [], diag
+                return T_w_from_cam, passes_merged, cuboid_virtual_surfels, diag
 
     # 1. SuperPoint + LightGlue + Coaster Ring
     _, pass_scene_anchored, eval_pair, colorful_flags = extract_stage2_sp(
@@ -1031,8 +1266,19 @@ def estimate_multicue_poses(
                     T_h = np.eye(4, dtype=np.float64); T_h[:3, :3] = R_h; T_h[:3, 3] = t_lat + (H_est - h_cur) * n1
                     fb_list.append(T_h)
 
-            # 3D Convex-Hull natural resting facet seeds (handles arbitrary 35/60/90/125 deg resting poses!)
-            fb_list.extend(_generate_convex_hull_resting_seeds(pts_s_arr, pts_b_arr, n1, d1_w, max_facets=6))
+            # 3D Convex-Hull resting facet seeds + Side-Laying 90+-alpha axisymmetric tangent seeds
+            n2_for_hull = plane2_s[0] if plane2_s is not None else None
+            fb_list.extend(_generate_convex_hull_resting_seeds(pts_s_arr, pts_b_arr, n1, d1_w, max_facets=6, n2_s=n2_for_hull))
+            if plane2_s is not None:
+                if not base_cloud.has_normals():
+                    base_cloud.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.012, max_nn=30))
+                if not sub_cloud.has_normals():
+                    sub_cloud.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.012, max_nn=30))
+                fb_list.extend(_generate_side_laying_axisymmetric_seeds(
+                    pts_s_arr, np.asarray(sub_cloud.normals),
+                    pts_b_arr, np.asarray(base_cloud.normals),
+                    n1, d1_w, plane2_s[0], plane2_s[1],
+                ))
 
         T_base_from_sub, m_fit, m_rmse = merge_flip_fpfh(
             base_cloud, sub_cloud, fb_list, plane1_w=plane1_w, plane2_s=plane2_s

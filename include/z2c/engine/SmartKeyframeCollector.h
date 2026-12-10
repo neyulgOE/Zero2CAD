@@ -15,6 +15,8 @@ struct SmartFrameStatus {
     bool lifted_in_hand = false;
     bool is_steady = false;
     bool axisymmetric_low_texture = false;
+    bool is_fixed_tripod = false;
+    bool has_open_top_rim = false;
     bool just_snapped = false;
     bool manual_rejected = false;
     int active_pass = 1; // 1 = Top & Sides, 2 = Flipped Bottom
@@ -34,6 +36,7 @@ struct SmartFrameStatus {
     bool frame_quality_ok = false;
     int distinct_views_p1 = 0;
     int distinct_views_p2 = 0;
+    int cavity_views_p1 = 0;
     int total_valid_3d_pts = 0;
     int readiness_pct = 0;
     bool ready_to_build = false;
@@ -72,6 +75,7 @@ public:
     int passCount(int pass_id) const;
     bool isCapturing() const;
     int activePass() const;
+    std::string pass2GuidanceHint(bool manual_mode) const;
 
     SmartFrameStatus processFrame(const RgbdFrame& frame);
 
@@ -92,6 +96,10 @@ private:
         cv::Mat geom_sig; // 1xN float32 L2-normalized relative-depth + surface-normal + aspect sig
         int valid_depth_pts = 0;
         bool counts_as_distinct = true;
+        double cam_elev_deg = 0.0;
+        bool bg_moved = false;
+        bool open_rim_cand = false;
+        bool sees_deep_cavity = false;
     };
 
     struct SegmentationResult {
@@ -150,6 +158,12 @@ private:
                                       const cv::Mat& depth_z16,
                                       const SegmentationResult& seg,
                                       const CameraIntrinsics& intr) const;
+    void inspectTopCavityGeometry(const cv::Mat& depth_z16,
+                                  const SegmentationResult& seg,
+                                  const CameraIntrinsics& intr,
+                                  double depth_scale,
+                                  bool& out_open_rim,
+                                  bool& out_deep_cavity) const;
     void saveKeyframeLocked(const RgbdFrame& frame,
                             const SegmentationResult& seg,
                             const cv::Mat& app_sig,
@@ -204,6 +218,10 @@ private:
     double _ref_obj_max_xy_m = 0.0;
     int _ref_obj_mask_px = 0;
     bool _ever_axisym_p1 = false;
+    double _last_bg_rot_deg = 0.0;
+    bool _is_fixed_tripod = false;
+    bool _has_open_top_rim = false;
+    int _cavity_views_p1 = 0;
 };
 
 } // namespace z2c

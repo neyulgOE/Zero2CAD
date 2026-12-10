@@ -670,6 +670,10 @@ def detect_and_solve_cuboid(
     pose_prior_only: bool = False,
 ) -> Optional[Tuple[Optional[o3d.geometry.TriangleMesh], dict]]:
     """Detect whether keyframes depict a cuboid object and reconstruct it cleanly centered at (0,0,0)."""
+    try:
+        o3d.utility.random.seed(42)
+    except AttributeError:
+        pass
     n_kf = len(color_np)
     n_valid_masks = sum(1 for m in masks if m is not None)
     analyses: Dict[int, dict] = {}

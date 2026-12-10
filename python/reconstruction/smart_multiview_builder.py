@@ -1868,11 +1868,18 @@ def _merge_component_by_flip_and_fpfh(
     except Exception:
         pass
 
-    # 24-way OBB-Aligned Proper Cube Rotations (invariant to camera tilt!) + Tabletop-Normal Flip Sweep
+    # 24-way OBB-Aligned Proper Cube Rotations (invariant to camera tilt!) + Outer-Normal Filter
     pts_src_arr = np.asarray(src_ds.points)
+    nrms_src_arr = np.asarray(src_ds.normals)
     pts_dst_arr = np.asarray(dst_ds.points)
+    nrms_dst_arr = np.asarray(dst_ds.normals)
     c_src = 0.5 * (pts_src_arr.min(axis=0) + pts_src_arr.max(axis=0))
     c_dst = 0.5 * (pts_dst_arr.min(axis=0) + pts_dst_arr.max(axis=0))
+    outer_mask_src = np.sum((pts_src_arr - c_src[None, :]) * nrms_src_arr, axis=1) > -0.005
+    src_outer_ds = (
+        src_ds.select_by_index(np.nonzero(outer_mask_src)[0].tolist())
+        if int(np.count_nonzero(outer_mask_src)) >= 60 else src_ds
+    )
 
     def _proper_cube_rotations_24():
         rots = []
@@ -1906,6 +1913,16 @@ def _merge_component_by_flip_and_fpfh(
         H_max = max(H1, H2)
         H_est = 0.5 * (H1 + H2) if abs(H1 - H2) <= 0.010 else H_max
         p2_on_tbl = c_src - (float(np.dot(n2_s, c_src)) + d2_s) * n2_s
+        # Check whether Pass-1 top is open (no flat center cap near h = H1)
+        h_d = pts_dst_arr @ n1_w + d1_w
+        d_lat = pts_dst_arr - h_d[:, None] * n1_w[None, :]
+        c_d_lat = np.median(d_lat, axis=0)
+        r_d_lat = np.linalg.norm(d_lat - c_d_lat[None, :], axis=1)
+        r_d_top = float(np.percentile(r_d_lat, 85)) if len(r_d_lat) > 0 else 0.04
+        top_center_cap = np.count_nonzero((h_d >= H1 - 0.010) & (r_d_lat < 0.55 * r_d_top) & ((nrms_dst_arr @ n1_w) > 0.65))
+        dst_open_top = (r_d_top >= 0.015) and (top_center_cap < 25)
+    else:
+        dst_open_top = False
 
     from scipy.spatial import cKDTree
     tree_dst = cKDTree(pts_dst_arr)
@@ -1914,12 +1931,12 @@ def _merge_component_by_flip_and_fpfh(
     crit = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40)
     for T_init in candidates:
         res0 = o3d.pipelines.registration.registration_icp(
-            src_ds, dst_ds, 0.024, T_init,
+            src_outer_ds, dst_ds, 0.024, T_init,
             o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
         if res0.fitness < 0.10:
             continue
         res1 = o3d.pipelines.registration.registration_icp(
-            src_ds, dst_ds, 0.010, res0.transformation,
+            src_outer_ds, dst_ds, 0.010, res0.transformation,
             o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
         T_fin = res1.transformation if res1.fitness >= 0.12 else res0.transformation
         res_tight = o3d.pipelines.registration.registration_icp(
@@ -1968,9 +1985,9 @@ def _merge_component_by_flip_and_fpfh(
             h1_vals = ((pts_src_arr @ T_fin_arr[:3, :3].T) + T_fin_arr[:3, 3]) @ n1_w + d1_w
             h2_vals = ((pts_dst_arr @ T_inv[:3, :3].T) + T_inv[:3, 3]) @ n2_s + d2_s
             if (
-                float(np.percentile(h1_vals, 1.5)) < -0.006
+                float(np.percentile(h1_vals, 1.5)) < -0.011
                 or float(np.percentile(h1_vals, 98.5)) > H_max + 0.012
-                or float(np.percentile(h2_vals, 1.5)) < -0.006
+                or float(np.percentile(h2_vals, 1.5)) < -0.011
                 or float(np.percentile(h2_vals, 98.5)) > H_max + 0.012
             ):
                 continue
@@ -1990,7 +2007,17 @@ def _merge_component_by_flip_and_fpfh(
         d_d2s, _ = tree_src.query(pts_d_tf)
         bi_p95 = min(0.04, 0.5 * (float(np.percentile(d_s2d, 95)) + float(np.percentile(d_d2s, 95))))
         col_err = _mean_nn_color_error(src_ds, dst_ds, T_fin_arr, 0.006)
-        sc = 0.65 * bi_fit + 0.35 * bi_fit35 - 10.0 * bi_rmse - 12.0 * bi_p95 - 2.0 * col_err - plane_pen
+        polarity_bonus = 0.0
+        if dst_open_top and plane1_w is not None:
+            n1_w, d1_w, H1 = plane1_w
+            n_s_tf = nrms_src_arr @ T_fin_arr[:3, :3].T
+            h_s_tf = pts_s_tf @ n1_w + d1_w
+            s_lat = pts_s_tf - h_s_tf[:, None] * n1_w[None, :]
+            r_s_lat = np.linalg.norm(s_lat - c_d_lat[None, :], axis=1)
+            bot_cap = int(np.count_nonzero((h_s_tf < 0.010) & (r_s_lat < 0.65 * r_d_top) & ((n_s_tf @ n1_w) < -0.65)))
+            false_top = int(np.count_nonzero((h_s_tf > H1 - 0.010) & (r_s_lat < 0.65 * r_d_top) & ((n_s_tf @ n1_w) > 0.65)))
+            polarity_bonus = float(np.clip(0.002 * bot_cap - 0.004 * false_top, -0.15, 0.15))
+        sc = 0.65 * bi_fit + 0.35 * bi_fit35 - 10.0 * bi_rmse - 12.0 * bi_p95 - 2.0 * col_err - plane_pen + polarity_bonus
         if sc > best_score:
             best_score = sc
             best_T = T_fin_arr
@@ -3841,6 +3868,7 @@ def build_smart_multiview_mesh(
             voxel=voxel,
             device=device,
             tight_prior=(int(s3_diag.get("cuboid_prior_edges", 0)) > 0),
+            prior_extents_m=s3_diag.get("cuboid_extents_m"),
         )
         reg_ids = sorted(T_w_from_cam.keys())
         _cad_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cad_postprocess"))
@@ -3882,7 +3910,7 @@ def build_smart_multiview_mesh(
 
         # Align Z-up using first registered Pass-1 table normal & canonicalize metric center (0,0,0)
         pass1_table_refs = [idx for idx in reg_ids if metas[idx]["pass_id"] == 1 and metas[idx]["has_table"]]
-        if pass1_table_refs:
+        if pass1_table_refs and int(s3_diag.get("cuboid_prior_edges", 0)) == 0:
             ref_i = pass1_table_refs[0]
             n_world = T_w_from_cam[ref_i][:3, :3] @ metas[ref_i]["plane_abcd"][:3]
             n_world /= max(1e-9, float(np.linalg.norm(n_world)))

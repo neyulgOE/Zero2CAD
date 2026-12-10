@@ -2603,13 +2603,13 @@ void Zero2CADMainWindow::onSmartSwitchPass2Clicked() {
     _smart_scanner.startCapture(2, session_dir.toStdString(), _latest_frame.intrinsics);
     if (manual_mode) {
         _smart_scanner.pauseCapture();
-        appendLog("🔄 Đã chuyển sang LƯỢT 2 (Lật đáy — Thủ công): Lật ngửa vật rồi bấm [📸 Chụp Góc / phím C] thêm 2–6 góc đáy!");
+        appendLog(QString::fromStdString(_smart_scanner.pass2GuidanceHint(true)));
     } else {
         if (_btn_smart_pass1) {
             _btn_smart_pass1->setText("⏸ Tạm Dừng (Đang Quét L2)");
             _btn_smart_pass1->setStyleSheet("QPushButton { background:#d97706; border-color:#f59e0b; color:white; min-height:30px; font-weight:700; }");
         }
-        appendLog("🔄 Đã chuyển sang LƯỢT 2 (Lật đáy): Lật ngửa vật (trên bàn hoặc cầm tay soi mặt đáy), máy tự chụp thêm góc sạch!");
+        appendLog(QString::fromStdString(_smart_scanner.pass2GuidanceHint(false)));
     }
 }
 

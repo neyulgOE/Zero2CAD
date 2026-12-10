@@ -13,6 +13,7 @@ import v2_env  # noqa: F401 - AMD Ryzen TSC guard must run before torch
 
 import math
 import time
+from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -73,6 +74,7 @@ def _run_differentiable_surfel_pose_ba(
     max_rot_rad: float = 0.032,
     max_trans_m: float = 0.004,
     reg_weight: float = 2e-2,
+    use_sil_loss: bool = True,
 ) -> Tuple[Dict[int, np.ndarray], float]:
     """Jointly refine all registered camera poses via Pure-PyTorch F.grid_sample Surfel-Silhouette BA."""
     M = len(reg_ids)
@@ -252,7 +254,8 @@ def _run_differentiable_surfel_pose_ba(
             thin_barrier = torch.tensor(0.0, device=device)
 
         reg_loss = reg_weight * torch.mean(xi_clamped ** 2)
-        loss = geom_loss + 0.45 * sil_loss + 0.015 * col_loss + 1.5 * thin_barrier + reg_loss
+        w_sil = 0.45 if use_sil_loss else 0.0
+        loss = geom_loss + w_sil * sil_loss + 0.015 * col_loss + 1.5 * thin_barrier + reg_loss
         loss.backward()
         opt.step()
         sched.step()
@@ -605,6 +608,7 @@ def optimize_and_reconstruct_surfel_ba(
     voxel: float,
     device: torch.device,
     tight_prior: bool = False,
+    prior_extents_m: Optional[List[float]] = None,
 ) -> Tuple[o3d.geometry.TriangleMesh, Dict[int, np.ndarray], dict]:
     """Run Stage 4: Surfel-Pose BA -> Oriented Screened Poisson -> Narrow-Band CSG Carving -> Crease QEF."""
     t0 = time.perf_counter()
@@ -614,14 +618,15 @@ def optimize_and_reconstruct_surfel_ba(
     T_opt, max_ba_shift_mm = _run_differentiable_surfel_pose_ba(
         reg_ids, T_w_from_cam, color_np, depth_np, stage2_normals, stage2_confs,
         masks, K, depth_scale, device,
-        iters=25 if tight_prior else 50,
-        max_rot_rad=0.006 if tight_prior else 0.032,
-        max_trans_m=0.0015 if tight_prior else 0.004,
+        iters=12 if tight_prior else 50,
+        max_rot_rad=0.002 if tight_prior else 0.032,
+        max_trans_m=0.0008 if tight_prior else 0.004,
         reg_weight=5e-2 if tight_prior else 2e-2,
+        use_sil_loss=(not tight_prior),
     )
 
     # Regenerate virtual surfels under BA-refined T_opt if sparse symmetry completion was active
-    if virtual_surfels and max_ba_shift_mm > 0.05:
+    if virtual_surfels and max_ba_shift_mm > 0.05 and any(vs.get("kind") in ("outer", "inner") for vs in virtual_surfels):
         v_upd, ok_v = _build_protrusion_safe_virtual_surfels(
             reg_ids, T_opt, color_np, depth_np, stage2_normals, masks, metas, K, depth_scale
         )
@@ -658,9 +663,20 @@ def optimize_and_reconstruct_surfel_ba(
         pc = np.stack([((xs_g - cx) * zm / fx)[val], ((ys_g - cy) * zm / fy)[val], zm[val]], axis=-1).astype(np.float64)
         nc = nm[val].astype(np.float64)
         Tw = T_opt[idx]
-        real_pts_list.append((pc @ Tw[:3, :3].T) + Tw[:3, 3])
-        real_nrm_list.append(nc @ Tw[:3, :3].T)
-        real_col_list.append(color_np[idx][val][:, ::-1].astype(np.float64) / 255.0)
+        pw = (pc @ Tw[:3, :3].T) + Tw[:3, 3]
+        nw = nc @ Tw[:3, :3].T
+        cw = color_np[idx][val][:, ::-1].astype(np.float64) / 255.0
+        if prior_extents_m is not None:
+            h_half_p = np.maximum(0.5 * np.asarray(prior_extents_m, dtype=np.float64), 1e-4)
+            prior_lim = h_half_p + 0.0025
+            rel_p = np.max(np.abs(pw) / h_half_p[None, :], axis=1)
+            outward_ok = (np.sum(nw * pw, axis=1) > 0.0) if tight_prior else True
+            in_b = np.all(np.abs(pw) <= prior_lim[None, :], axis=1) & ((rel_p >= 0.82) if tight_prior else True) & outward_ok
+            if int(np.count_nonzero(in_b)) >= 40:
+                pw, nw, cw = pw[in_b], nw[in_b], cw[in_b]
+        real_pts_list.append(pw)
+        real_nrm_list.append(nw)
+        real_col_list.append(cw)
 
     real_pts = np.vstack(real_pts_list)
     real_nrms = np.vstack(real_nrm_list)
@@ -727,20 +743,11 @@ def optimize_and_reconstruct_surfel_ba(
             pcd_ds = pcd_clean
 
     # 2. Oriented Screened Poisson (octree leaf ~0.45 mm preserves 0.8 mm thin opposing walls!)
-    mesh_p, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd_ds, depth=8, scale=1.15, linear_fit=False)
-    mesh_p.remove_degenerate_triangles()
+    mesh_p, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(pcd_ds, depth=8, scale=1.25, linear_fit=False)
     pts_ds = np.asarray(pcd_ds.points)
     nrms_ds = np.asarray(pcd_ds.normals)
     cols_ds = np.asarray(pcd_ds.colors)
     surf_tree = cKDTree(pts_ds)
-
-    # Trim distant Poisson bounding bubble outside 14mm of observed surfels before CSG grid allocation
-    vp = np.asarray(mesh_p.vertices)
-    d_vp, _ = surf_tree.query(vp, k=1)
-    far_tris = np.all(d_vp[np.asarray(mesh_p.triangles)] > 0.014, axis=1)
-    if np.any(far_tris) and not np.all(far_tris):
-        mesh_p.remove_triangles_by_mask(far_tris)
-        mesh_p.remove_unreferenced_vertices()
 
     # 3. Sub-Millimeter Narrow-Band CSG Carving (Poisson ∩ VisualHull \ ProtectedFreeSpaceRays)
     pts_box = pts_ds
@@ -772,8 +779,10 @@ def optimize_and_reconstruct_surfel_ba(
     GX, GY, GZ = np.meshgrid(xs_3d, ys_3d, zs_3d, indexing="ij")
     vox_pts = np.column_stack([GX.ravel(), GY.ravel(), GZ.ravel()]).astype(np.float32)
 
-    # Compute signed distance to Poisson manifold in safe chunks
+    # Compute signed distance to Poisson manifold in safe chunks (require closed mesh to prevent parity inversion)
     try:
+        if not mesh_p.is_edge_manifold(allow_boundary_edges=False):
+            raise RuntimeError("Open Poisson mesh")
         scene = o3d.t.geometry.RaycastingScene()
         scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh_p))
         sdf_chunks = []
@@ -786,14 +795,27 @@ def optimize_and_reconstruct_surfel_ba(
             )
         sdf_p = np.concatenate(sdf_chunks).astype(np.float32)
     except Exception:
-        _, nn_idx = surf_tree.query(vox_pts, k=1)
-        sdf_p = np.sum((vox_pts - pts_ds[nn_idx]) * nrms_ds[nn_idx], axis=1).astype(np.float32)
+        k_nn = min(8, len(pts_ds))
+        _, nn_idx = surf_tree.query(vox_pts, k=k_nn)
+        if k_nn == 1:
+            sdf_p = np.sum((vox_pts - pts_ds[nn_idx]) * nrms_ds[nn_idx], axis=1).astype(np.float32)
+        else:
+            sdf_p = np.mean(np.sum((vox_pts[:, None, :] - pts_ds[nn_idx]) * nrms_ds[nn_idx], axis=2), axis=1).astype(np.float32)
+
+    if tight_prior and prior_extents_m is not None:
+        h_box = (0.5 * np.asarray(prior_extents_m, dtype=np.float32) + 0.0008)[None, :]
+        q_box = np.abs(vox_pts) - h_box
+        sdf_box = (
+            np.linalg.norm(np.maximum(q_box, 0.0), axis=1)
+            + np.minimum(np.max(q_box, axis=1), 0.0)
+        ).astype(np.float32)
+        sdf_p = np.maximum(sdf_p, sdf_box)
 
     # GPU Silhouette & Protected-Shell Free-Space Ray Carving on candidate interior/near-surface voxels
     cand_mask = sdf_p < (2.5 * vs_grid)
     cand_pts = vox_pts[cand_mask]
     if len(cand_pts) > 0:
-        bg_list, dep_raw_list, m_in_list, w2c_list = [], [], [], []
+        bg_list, dep_raw_list, dep_s2_list, conf_s2_list, m_in_list, w2c_list = [], [], [], [], [], []
         k_bg = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
         k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         for idx in reg_ids:
@@ -803,6 +825,8 @@ def optimize_and_reconstruct_surfel_ba(
             bg_list.append(cv2.dilate(m_u8, k_bg) == 0)
             m_in_list.append(cv2.erode(m_u8, k_in) > 0)
             dep_raw_list.append(raw_depth_np[idx].astype(np.float32) / float(depth_scale))
+            dep_s2_list.append(depth_np[idx].astype(np.float32) / float(depth_scale))
+            conf_s2_list.append(stage2_confs.get(idx, np.ones((H, W), dtype=np.float32)).astype(np.float32))
             w2c_list.append(np.linalg.inv(T_opt[idx]).astype(np.float32))
 
         if w2c_list:
@@ -810,6 +834,8 @@ def optimize_and_reconstruct_surfel_ba(
             bg_t = torch.from_numpy(np.stack(bg_list, axis=0)).to(device)
             min_t = torch.from_numpy(np.stack(m_in_list, axis=0)).to(device)
             dr_t = torch.from_numpy(np.stack(dep_raw_list, axis=0)).to(device)
+            ds2_t = torch.from_numpy(np.stack(dep_s2_list, axis=0)).to(device)
+            cs2_t = torch.from_numpy(np.stack(conf_s2_list, axis=0)).to(device)
             w2c_t = torch.from_numpy(np.stack(w2c_list, axis=0)).to(device)
             R_all, t_all = w2c_t[:, :3, :3], w2c_t[:, :3, 3]
             v_ids = torch.arange(K_v, device=device).view(K_v, 1)
@@ -818,6 +844,7 @@ def optimize_and_reconstruct_surfel_ba(
             val_sil = np.zeros(len(cand_pts), dtype=np.int32)
             fs_hits = np.zeros(len(cand_pts), dtype=np.int32)
             deep_fs_hits = np.zeros(len(cand_pts), dtype=np.int32)
+            deep_s2_hits = np.zeros(len(cand_pts), dtype=np.int32)
 
             with torch.inference_mode():
                 for st in range(0, len(cand_pts), 150000):
@@ -832,36 +859,147 @@ def optimize_and_reconstruct_surfel_ba(
                     uc = torch.clamp(u, 0, W - 1)
                     vc = torch.clamp(v, 0, H - 1)
 
-                    is_bg = inb & bg_t[v_ids, vc, uc]
                     d_meas = dr_t[v_ids, vc, uc]
+                    fg_occluded = (d_meas > 0.08) & (d_meas <= zc + 0.006)
+                    is_bg = inb & bg_t[v_ids, vc, uc] & (~fg_occluded)
+                    val_inb = inb & (~(bg_t[v_ids, vc, uc] & fg_occluded))
                     in_er = inb & min_t[v_ids, vc, uc] & (d_meas > 0.08)
                     see_thru = in_er & (d_meas > zc + 0.0065)
                     deep_thru = in_er & (d_meas > zc + 0.0120)
 
+                    d_s2 = ds2_t[v_ids, vc, uc]
+                    cf_s2 = cs2_t[v_ids, vc, uc]
+                    in_s2 = inb & min_t[v_ids, vc, uc] & (d_s2 > 0.08) & (cf_s2 >= 0.55)
+                    deep_s2 = in_s2 & (d_s2 > zc + 0.0120)
+
                     out_sil[st:en] = is_bg.sum(dim=0).cpu().numpy()
-                    val_sil[st:en] = inb.sum(dim=0).cpu().numpy()
+                    val_sil[st:en] = val_inb.sum(dim=0).cpu().numpy()
                     fs_hits[st:en] = see_thru.sum(dim=0).cpu().numpy()
                     deep_fs_hits[st:en] = deep_thru.sum(dim=0).cpu().numpy()
+                    deep_s2_hits[st:en] = deep_s2.sum(dim=0).cpu().numpy()
 
-            v2_env.release_vram(bg_t, min_t, dr_t, w2c_t)
+            v2_env.release_vram(bg_t, min_t, dr_t, ds2_t, cs2_t, w2c_t)
 
-            # Silhouette violation threshold (skip if symmetry virtual sectors completed unseen backsides)
-            if not virtual_surfels:
+            # Silhouette violation threshold (skip if outer symmetry virtual sectors completed unseen backsides)
+            has_outer_virtual = any(vs.get("kind", "outer") in ("outer", "cuboid_prior") for vs in virtual_surfels)
+            if not has_outer_virtual:
                 req_out = np.maximum(3, np.ceil(0.34 * np.maximum(val_sil, 1)).astype(np.int32))
                 carve_sil = (val_sil >= 3) & (out_sil >= req_out)
             else:
                 carve_sil = np.zeros(len(cand_pts), dtype=bool)
 
-            # Require multi-view consensus (>=2 deep rays or >=3 normal rays) so single-frame dark IR noise never slices boxes
-            cand_fs = (fs_hits >= 3) | (deep_fs_hits >= 2)
-            carve_fs = np.zeros(len(cand_pts), dtype=bool)
-            if np.any(cand_fs):
-                d_to_shell, _ = surf_tree.query(cand_pts[cand_fs], k=1)
-                carve_fs[cand_fs] = d_to_shell > shell_protect_m
+            # 1. Strict Exterior Hull Free-Space Rule (never slices dark cuboid corners)
+            if tight_prior:
+                carve_fs = np.zeros(len(cand_pts), dtype=bool)
+            else:
+                req_fs = np.maximum(3, np.ceil(0.28 * np.maximum(val_sil, 1)).astype(np.int32))
+                req_deep = np.maximum(2, np.ceil(0.20 * np.maximum(val_sil, 1)).astype(np.int32))
+                cand_fs = (fs_hits >= req_fs) | (deep_fs_hits >= req_deep)
+                carve_fs = np.zeros(len(cand_pts), dtype=bool)
+                if np.any(cand_fs):
+                    d_to_shell, _ = surf_tree.query(cand_pts[cand_fs], k=1)
+                    carve_fs[cand_fs] = d_to_shell > shell_protect_m
+
+            # 2. Confirmed Rim-Aperture Core Carving (hollows deep open cups/boxes without touching outer hull)
+            cand_indices = np.nonzero(cand_mask)[0]
+            if not tight_prior:
+                p1_tbl_c = [i for i in reg_ids if metas[i].get("has_table", False) and metas[i].get("pass_id", 1) == 1]
+                if not p1_tbl_c:
+                    p1_tbl_c = [i for i in reg_ids if metas[i].get("has_table", False)]
+                if p1_tbl_c:
+                    rc_i = p1_tbl_c[0]
+                    abcd_r = np.asarray(metas[rc_i]["plane_abcd"], dtype=np.float64)
+                    nn_r = max(1e-9, float(np.linalg.norm(abcd_r[:3])))
+                    n_up_w = (T_opt[rc_i][:3, :3] @ abcd_r[:3]) / nn_r
+                    d_up_w = float(abcd_r[3]) / nn_r - float(np.dot(n_up_w, T_opt[rc_i][:3, 3]))
+                else:
+                    n_up_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    d_up_w = -float(np.percentile(pts_ds @ n_up_w, 0.5))
+                tmp_u = np.array([1.0, 0.0, 0.0]) if abs(n_up_w[0]) < 0.8 else np.array([0.0, 1.0, 0.0])
+                u_up = np.cross(tmp_u, n_up_w)
+                u_up /= max(1e-9, float(np.linalg.norm(u_up)))
+                v_up = np.cross(n_up_w, u_up)
+
+                h_ds = pts_ds @ n_up_w + d_up_w
+                H_top = float(np.percentile(h_ds, 99.5))
+                if H_top >= 0.025:
+                    x_ds = pts_ds @ u_up
+                    y_ds = pts_ds @ v_up
+                    mid_ds = (h_ds >= 0.20 * H_top) & (h_ds <= 0.90 * H_top)
+                    cx_u = float(np.median(x_ds[mid_ds])) if np.any(mid_ds) else float(np.median(x_ds))
+                    cy_u = float(np.median(y_ds[mid_ds])) if np.any(mid_ds) else float(np.median(y_ds))
+                    r_ds = np.hypot(x_ds - cx_u, y_ds - cy_u)
+
+                    # Solid Top-Cap Rejection Gate: closed boxes/caps never trigger core carving
+                    top_band_ds = h_ds >= (H_top - 0.008)
+                    allow_aperture_core = int(np.count_nonzero(top_band_ds)) >= 25
+                    if allow_aperture_core:
+                        r_rim_top = float(np.percentile(r_ds[top_band_ds], 88))
+                        solid_top_cap = int(np.count_nonzero(
+                            (h_ds >= H_top - 0.009)
+                            & (r_ds < 0.58 * r_rim_top)
+                            & ((nrms_ds @ n_up_w) > 0.65)
+                        ))
+                        if solid_top_cap >= max(25, int(0.16 * int(np.count_nonzero(top_band_ds)))):
+                            allow_aperture_core = False
+
+                    if allow_aperture_core:
+                        b_ds = np.clip((h_ds / max(1e-5, H_top) * 12.0).astype(np.int64), 0, 11)
+                        s_ds = (np.floor((np.degrees(np.arctan2(y_ds - cy_u, x_ds - cx_u)) % 360.0) / 30.0).astype(np.int64)) % 12
+                        r_grid = np.full((12, 12), np.nan, dtype=np.float64)
+                        for b_i in range(12):
+                            for s_i in range(12):
+                                sel = (b_ds == b_i) & (s_ds == s_i)
+                                if int(np.count_nonzero(sel)) >= 4:
+                                    r_grid[b_i, s_i] = float(np.percentile(r_ds[sel], 90))
+                        global_r_med = float(np.nanmedian(r_grid)) if np.any(np.isfinite(r_grid)) else 0.03
+                        for b_i in range(12):
+                            row_fin = r_grid[b_i, np.isfinite(r_grid[b_i])]
+                            row_med = float(np.median(row_fin)) if len(row_fin) > 0 else global_r_med
+                            r_grid[b_i, ~np.isfinite(r_grid[b_i])] = row_med
+
+                        h_c = cand_pts @ n_up_w + d_up_w
+                        xc_c = cand_pts @ u_up - cx_u
+                        yc_c = cand_pts @ v_up - cy_u
+                        r_c = np.hypot(xc_c, yc_c)
+                        b_c = np.clip((h_c / max(1e-5, H_top) * 12.0).astype(np.int64), 0, 11)
+                        s_c = (np.floor((np.degrees(np.arctan2(yc_c, xc_c)) % 360.0) / 30.0).astype(np.int64)) % 12
+                        wall_clear = max(0.0030, 1.6 * vs_grid)
+                        in_core_tube = (
+                            (h_c >= 0.004 + shell_protect_m)
+                            & (h_c <= H_top + 2.5 * vs_grid)
+                            & (r_c < (r_grid[b_c, s_c] - wall_clear))
+                        )
+                        rim_throat_raw = in_core_tube & (h_c >= H_top - 0.016) & ((deep_fs_hits >= 2) | (deep_s2_hits >= 2))
+                        if int(np.count_nonzero(rim_throat_raw)) >= 12:
+                            d_core_sh, _ = surf_tree.query(cand_pts[in_core_tube], k=1)
+                            in_core_safe = np.zeros(len(cand_pts), dtype=bool)
+                            in_core_safe[np.nonzero(in_core_tube)[0][d_core_sh > 0.85 * shell_protect_m]] = True
+                            rim_throat = rim_throat_raw & in_core_safe
+                            if int(np.count_nonzero(rim_throat)) >= 10:
+                                core_allow = in_core_safe & ((deep_fs_hits >= 1) | (deep_s2_hits >= 1))
+                                allow_grid = np.zeros(nx_g * ny_g * nz_g, dtype=bool)
+                                seed_grid = np.zeros(nx_g * ny_g * nz_g, dtype=bool)
+                                allow_grid[cand_indices[core_allow]] = True
+                                seed_grid[cand_indices[rim_throat]] = True
+                                allow_3d = allow_grid.reshape(nx_g, ny_g, nz_g)
+                                seed_3d = seed_grid.reshape(nx_g, ny_g, nz_g)
+                                conn_3d = np.zeros_like(allow_3d)
+                                q_bfs = deque(zip(*np.nonzero(seed_3d)))
+                                for sx, sy, sz in q_bfs:
+                                    conn_3d[sx, sy, sz] = True
+                                while q_bfs:
+                                    x0, y0, z0 = q_bfs.popleft()
+                                    for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
+                                        nx_i, ny_i, nz_i = x0 + dx, y0 + dy, z0 + dz
+                                        if 0 <= nx_i < nx_g and 0 <= ny_i < ny_g and 0 <= nz_i < nz_g:
+                                            if allow_3d[nx_i, ny_i, nz_i] and not conn_3d[nx_i, ny_i, nz_i]:
+                                                conn_3d[nx_i, ny_i, nz_i] = True
+                                                q_bfs.append((nx_i, ny_i, nz_i))
+                                carve_fs = carve_fs | conn_3d.ravel()[cand_mask]
 
             carved_any = carve_sil | carve_fs
             if np.any(carved_any):
-                cand_indices = np.nonzero(cand_mask)[0]
                 sdf_p[cand_indices[carved_any]] = np.maximum(sdf_p[cand_indices[carved_any]], float(1.5 * vs_grid))
 
     sdf_grid = sdf_p.reshape(nx_g, ny_g, nz_g)

@@ -135,6 +135,10 @@ void SmartKeyframeCollector::startCapture(int pass_id, const std::string& sessio
         _rolling_sharpness = 40.0;
         _manual_snap_retries = 0;
         _pass2_waiting_for_flip = false;
+        _last_bg_rot_deg = 0.0;
+        _is_fixed_tripod = false;
+        _has_open_top_rim = false;
+        _cavity_views_p1 = 0;
         _last_snap_gray.release();
         _last_snap_depth.release();
         _last_snap_mask.release();
@@ -203,6 +207,10 @@ void SmartKeyframeCollector::recomputeReadinessLocked() {
     _distinct_p2 = 0;
     _unique_valid_pts_p1 = 0;
     _unique_valid_pts_p2 = 0;
+    std::vector<double> elevs;
+    int bg_moved_cnt = 0;
+    int open_rim_cnt = 0;
+    _cavity_views_p1 = 0;
     for (const auto& s : _snaps) {
         if (s.pass_id == 2) {
             ++_pass2_count;
@@ -216,8 +224,27 @@ void SmartKeyframeCollector::recomputeReadinessLocked() {
                 ++_distinct_p1;
                 _unique_valid_pts_p1 += s.valid_depth_pts;
             }
+            if (s.has_table && s.hand_ratio < 0.03) {
+                elevs.push_back(s.cam_elev_deg);
+            }
+            if (s.bg_moved) ++bg_moved_cnt;
+            if (s.open_rim_cand) ++open_rim_cnt;
+            if (s.sees_deep_cavity) ++_cavity_views_p1;
         }
     }
+    if (elevs.size() >= 3) {
+        const double mean_e = std::accumulate(elevs.begin(), elevs.end(), 0.0) / static_cast<double>(elevs.size());
+        double var_e = 0.0;
+        for (double e : elevs) {
+            const double d = e - mean_e;
+            var_e += d * d;
+        }
+        const double std_e = std::sqrt(var_e / static_cast<double>(elevs.size()));
+        _is_fixed_tripod = (bg_moved_cnt == 0 && std_e < 3.0);
+    } else {
+        _is_fixed_tripod = false;
+    }
+    _has_open_top_rim = (open_rim_cnt >= 2 || (_ever_axisym_p1 && open_rim_cnt >= 1));
     if (_distinct_p1 == 0) _ever_axisym_p1 = false;
 }
 
@@ -306,6 +333,10 @@ void SmartKeyframeCollector::reset() {
     _unique_valid_pts_p1 = 0;
     _unique_valid_pts_p2 = 0;
     _ever_axisym_p1 = false;
+    _last_bg_rot_deg = 0.0;
+    _is_fixed_tripod = false;
+    _has_open_top_rim = false;
+    _cavity_views_p1 = 0;
     _last_snap_gray.release();
     _last_snap_depth.release();
     _last_snap_mask.release();
@@ -348,6 +379,17 @@ bool SmartKeyframeCollector::isCapturing() const {
 int SmartKeyframeCollector::activePass() const {
     std::lock_guard<std::mutex> lk(_mtx);
     return _active_pass;
+}
+
+std::string SmartKeyframeCollector::pass2GuidanceHint(bool manual_mode) const {
+    std::lock_guard<std::mutex> lk(_mtx);
+    if (_is_fixed_tripod && _has_open_top_rim && _cavity_views_p1 < 2) {
+        return "🔄 Đã chuyển sang LƯỢT 2 (Camera cố định — Vật rỗng miệng): Đặt vật nằm ngang (kê nhẹ mép miệng cao ~15°–20° hướng về camera), xoay 3–4 góc hướng miệng + 3–4 góc hướng đáy (giữ lộ một phần thân/quai)!";
+    }
+    if (manual_mode) {
+        return "🔄 Đã chuyển sang LƯỢT 2 (Lật đáy — Thủ công): Lật ngửa vật rồi bấm [📸 Chụp Góc / phím C] thêm 2–6 góc đáy!";
+    }
+    return "🔄 Đã chuyển sang LƯỢT 2 (Lật đáy): Lật ngửa vật (trên bàn hoặc cầm tay soi mặt đáy), máy tự chụp thêm góc sạch!";
 }
 
 bool SmartKeyframeCollector::detectTablePlaneHalf(const cv::Mat& pts_3d,
@@ -1695,6 +1737,163 @@ bool SmartKeyframeCollector::detectAxisymmetricLowTexture(const cv::Mat& gray,
            (p85_slice_rmse <= std::max(0.0038, 0.105 * r_med));
 }
 
+void SmartKeyframeCollector::inspectTopCavityGeometry(const cv::Mat& depth_z16,
+                                                      const SegmentationResult& seg,
+                                                      const CameraIntrinsics& intr,
+                                                      double depth_scale,
+                                                      bool& out_open_rim,
+                                                      bool& out_deep_cavity) const {
+    out_open_rim = false;
+    out_deep_cavity = false;
+    if (!seg.detected || !seg.has_table || seg.hand_ratio >= 0.05 || !intr.valid() ||
+        depth_scale <= 0.0 || depth_z16.empty() || seg.fg_mask_full.empty()) {
+        return;
+    }
+
+    const double nn = std::sqrt(seg.plane_abcd[0] * seg.plane_abcd[0] +
+                                seg.plane_abcd[1] * seg.plane_abcd[1] +
+                                seg.plane_abcd[2] * seg.plane_abcd[2]);
+    if (nn < 1e-8) return;
+    const cv::Vec3d n_tbl(seg.plane_abcd[0] / nn, seg.plane_abcd[1] / nn, seg.plane_abcd[2] / nn);
+    const double d_tbl = seg.plane_abcd[3] / nn;
+
+    const double fx = intr.fx, fy = intr.fy, cx = intr.principalX(), cy = intr.principalY();
+    const int W = depth_z16.cols, H = depth_z16.rows;
+
+    struct SurfSample {
+        cv::Vec3d p;
+        cv::Vec3d n;
+        cv::Vec3d p_lat;
+        double h;
+    };
+    std::vector<SurfSample> samples;
+    samples.reserve(2500);
+
+    auto readPt = [&](int x, int y, cv::Vec3d& p_out) -> bool {
+        if (x < 0 || x >= W || y < 0 || y >= H) return false;
+        const double z = static_cast<double>(depth_z16.at<uint16_t>(y, x)) * depth_scale;
+        if (z < 0.10 || z > 1.10) return false;
+        p_out = cv::Vec3d((x - cx) * z / fx, (y - cy) * z / fy, z);
+        return true;
+    };
+
+    for (int y = 2; y < H - 2; y += 2) {
+        const uint8_t* mr = seg.fg_mask_full.ptr<uint8_t>(y);
+        for (int x = 2; x < W - 2; x += 2) {
+            if (!mr[x]) continue;
+            cv::Vec3d p, px0, px1, py0, py1;
+            if (!readPt(x, y, p)) continue;
+            if (!readPt(x - 2, y, px0) || !readPt(x + 2, y, px1) ||
+                !readPt(x, y - 2, py0) || !readPt(x, y + 2, py1)) {
+                continue;
+            }
+            const cv::Vec3d cr = (py1 - py0).cross(px1 - px0);
+            const double cn = cv::norm(cr);
+            if (cn < 1e-8) continue;
+            cv::Vec3d n = cr / cn;
+            if (n.dot(-p) < 0.0) n = -n;
+            const double h = n_tbl.dot(p) + d_tbl;
+            samples.push_back({p, n, p - h * n_tbl, h});
+        }
+    }
+    if (samples.size() < 80) return;
+
+    std::vector<double> hs;
+    hs.reserve(samples.size());
+    for (const auto& s : samples) hs.push_back(s.h);
+    const size_t idx_top = std::min(hs.size() - 1, (hs.size() * 985) / 1000);
+    std::nth_element(hs.begin(), hs.begin() + idx_top, hs.end());
+    const double h_top = hs[idx_top];
+    if (h_top < 0.025) return;
+
+    std::vector<size_t> top_band;
+    top_band.reserve(samples.size() / 4);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        if (samples[i].h >= h_top - 0.007) top_band.push_back(i);
+    }
+    if (top_band.size() < 15) return;
+
+    std::vector<double> tx, ty, tz, tz_cam;
+    tx.reserve(top_band.size());
+    ty.reserve(top_band.size());
+    tz.reserve(top_band.size());
+    tz_cam.reserve(top_band.size());
+    for (size_t i : top_band) {
+        tx.push_back(samples[i].p_lat[0]);
+        ty.push_back(samples[i].p_lat[1]);
+        tz.push_back(samples[i].p_lat[2]);
+        tz_cam.push_back(samples[i].p[2]);
+    }
+    const size_t tmid = top_band.size() / 2;
+    std::nth_element(tx.begin(), tx.begin() + tmid, tx.end());
+    std::nth_element(ty.begin(), ty.begin() + tmid, ty.end());
+    std::nth_element(tz.begin(), tz.begin() + tmid, tz.end());
+    const cv::Vec3d c_top(tx[tmid], ty[tmid], tz[tmid]);
+
+    const size_t z20_idx = std::min(tz_cam.size() - 1, tz_cam.size() / 5);
+    std::nth_element(tz_cam.begin(), tz_cam.begin() + z20_idx, tz_cam.end());
+    const double z_front_lip = tz_cam[z20_idx];
+
+    std::vector<double> r_top;
+    r_top.reserve(top_band.size());
+    for (size_t i : top_band) {
+        r_top.push_back(cv::norm(samples[i].p_lat - c_top));
+    }
+    const size_t r88_idx = std::min(r_top.size() - 1, (r_top.size() * 88) / 100);
+    std::nth_element(r_top.begin(), r_top.begin() + r88_idx, r_top.end());
+    const double r_rim = r_top[r88_idx];
+    if (r_rim < 0.015) return;
+
+    int upward_cap = 0;
+    int deep_concave = 0;
+    for (const auto& s : samples) {
+        const cv::Vec3d rad = s.p_lat - c_top;
+        const double r_xy = cv::norm(rad);
+        const double n_up = s.n.dot(n_tbl);
+        if (r_xy < 0.58 * r_rim && s.h >= h_top - 0.009 && n_up > 0.65) {
+            ++upward_cap;
+        }
+        if (r_xy < 0.82 * r_rim && s.h > 0.006 && s.h < h_top - 0.012 && s.p[2] > z_front_lip + 0.008) {
+            const cv::Vec3d rad_dir = (r_xy > 1e-6) ? (rad / r_xy) : cv::Vec3d(0.0, 0.0, 0.0);
+            const cv::Vec3d n_lat = s.n - n_up * n_tbl;
+            const double rad_ndot = rad_dir.dot(n_lat);
+            if (rad_ndot < -0.25 || (n_up > 0.70 && s.h < h_top - 0.018)) {
+                ++deep_concave;
+            }
+        }
+    }
+
+    const int cap_limit = std::max(12, static_cast<int>(top_band.size() / 5));
+    if (upward_cap < cap_limit) {
+        const cv::Vec3d ref_ax = (std::abs(n_tbl[0]) < 0.82) ? cv::Vec3d(1.0, 0.0, 0.0) : cv::Vec3d(0.0, 1.0, 0.0);
+        const cv::Vec3d u_t = safeNormalize(ref_ax.cross(n_tbl), cv::Vec3d(1.0, 0.0, 0.0));
+        const cv::Vec3d v_t = safeNormalize(n_tbl.cross(u_t), cv::Vec3d(0.0, 1.0, 0.0));
+        int probe_total = 0;
+        int probe_deep = 0;
+        for (int iy = -2; iy <= 2; ++iy) {
+            for (int ix = -2; ix <= 2; ++ix) {
+                const double gx = 0.20 * r_rim * ix;
+                const double gy = 0.20 * r_rim * iy;
+                if (std::hypot(gx, gy) > 0.50 * r_rim) continue;
+                const cv::Vec3d p_test = c_top + h_top * n_tbl + gx * u_t + gy * v_t;
+                if (p_test[2] <= 0.10) continue;
+                const int u = static_cast<int>(std::round(p_test[0] * fx / p_test[2] + cx));
+                const int v = static_cast<int>(std::round(p_test[1] * fy / p_test[2] + cy));
+                if (u < 0 || u >= W || v < 0 || v >= H) continue;
+                const double z_meas = depthAtMedian(depth_z16, u, v, depth_scale);
+                if (z_meas > 0.10) {
+                    ++probe_total;
+                    if (z_meas > p_test[2] + 0.010) {
+                        ++probe_deep;
+                    }
+                }
+            }
+        }
+        out_open_rim = (probe_total >= 4 && probe_deep * 4 >= probe_total);
+    }
+    out_deep_cavity = out_open_rim && (deep_concave >= 15);
+}
+
 void SmartKeyframeCollector::writeIntrinsicsLocked(const CameraIntrinsics& intr) const {
     if (_session_dir.empty() || !intr.valid()) return;
     const double dscale_inv = (intr.depth_scale > 1e-9) ? (1.0 / intr.depth_scale) : 1000.0;
@@ -1785,6 +1984,19 @@ void SmartKeyframeCollector::saveKeyframeLocked(const RgbdFrame& frame,
     meta.geom_sig = geom_sig;
     meta.valid_depth_pts = seg.valid_depth_pts;
     meta.counts_as_distinct = counts_as_distinct;
+    if (seg.has_table) {
+        const double nn = std::sqrt(seg.plane_abcd[0] * seg.plane_abcd[0] +
+                                    seg.plane_abcd[1] * seg.plane_abcd[1] +
+                                    seg.plane_abcd[2] * seg.plane_abcd[2]);
+        if (nn > 1e-8) {
+            meta.cam_elev_deg = std::asin(std::clamp(std::abs(seg.plane_abcd[2]) / nn, 0.0, 1.0))
+                              * 180.0 / 3.14159265358979323846;
+        }
+    }
+    meta.bg_moved = (_last_bg_rot_deg >= 14.0);
+    _last_bg_rot_deg = 0.0;
+    const double ds = (frame.depth_scale > 0.0) ? frame.depth_scale : frame.intrinsics.depth_scale;
+    inspectTopCavityGeometry(frame.depth_z16, seg, frame.intrinsics, ds, meta.open_rim_cand, meta.sees_deep_cavity);
     _snaps.push_back(std::move(meta));
 
     if (_active_pass == 1 && out_st.axisymmetric_low_texture && _distinct_p1 <= 1) {
@@ -2079,6 +2291,7 @@ SmartFrameStatus SmartKeyframeCollector::processFrame(const RgbdFrame& frame) {
             const MotionNoveltyResult mres = estimateMotionVsLastSnap(
                 gray, frame.depth_z16, seg.fg_mask_full, frame.intrinsics, seg.has_table,
                 seg.plane_abcd, (seg.median_depth_m > 0.10) ? seg.median_depth_m : 0.35, seg.vis_centroid_cam);
+            _last_bg_rot_deg = mres.bg_kabsch_ok ? mres.bg_rot_deg : 0.0;
 
             const double s_app_raw = (!app_sig.empty()) ? (1.0 - max_app_sim) / 0.19 : 0.0;
             const double s_geom_raw = (!geom_sig.empty()) ? (1.0 - max_geom_sim) / 0.18 : 0.0;
@@ -2140,7 +2353,13 @@ SmartFrameStatus SmartKeyframeCollector::processFrame(const RgbdFrame& frame) {
                 ? ("📸 Đã chụp thủ công góc #" + std::to_string(_snaps.size()) + " (Lượt " + std::to_string(_active_pass) + ")!")
                 : ("📸 Đã tự chụp góc #" + std::to_string(_snaps.size()) + " (Lượt " + std::to_string(_active_pass) + ")!");
         } else if (held_for_pass2_flip) {
-            st.gate_reason = "🔄 Lượt 2 (Lật đáy): Hãy lật ngửa hoặc đặt nghiêng vật lộ mặt đáy/lòng rỗng rồi rút tay ra!";
+            st.gate_reason = (_is_fixed_tripod && _has_open_top_rim && _cavity_views_p1 < 2)
+                ? "🔄 Lượt 2 (Camera cố định): Đặt vật nằm ngang (kê nhẹ mép miệng cao ~15°–20°), xoay 3–4 góc hướng miệng + 3–4 góc hướng đáy!"
+                : "🔄 Lượt 2 (Lật đáy): Hãy lật ngửa hoặc đặt nghiêng vật lộ mặt đáy/lòng rỗng rồi rút tay ra!";
+        } else if (_active_pass == 1 && _distinct_p1 >= 6 && _has_open_top_rim && _cavity_views_p1 < 2) {
+            st.gate_reason = _is_fixed_tripod
+                ? "🔵 Mở miệng hở (Camera cố định): Bấm [Lật Đáy (L2)], đặt vật nằm ngang (kê nhẹ miệng cao ~15°–20°) & quay soi miệng!"
+                : "🔵 Mở miệng hở: Hãy nâng cao góc camera (50°–65°) chụp thêm 2–3 góc soi thẳng vào miệng vật trước khi [Lật Đáy]!";
         } else if (st.axisymmetric_low_texture && active_count >= 1) {
             if (_active_pass == 1) {
                 st.gate_reason = "🔵 Vật tròn xoay ít họa tiết: Xoay thử 1 vòng kiểm tra quai/nhãn khuất, hoặc bấm [Lật Đáy] / [Ghép & Đúc Mesh]!";
@@ -2162,6 +2381,9 @@ SmartFrameStatus SmartKeyframeCollector::processFrame(const RgbdFrame& frame) {
     st.total_count = static_cast<int>(_snaps.size());
     st.distinct_views_p1 = _distinct_p1;
     st.distinct_views_p2 = _distinct_p2;
+    st.cavity_views_p1 = _cavity_views_p1;
+    st.is_fixed_tripod = _is_fixed_tripod;
+    st.has_open_top_rim = _has_open_top_rim;
     st.total_valid_3d_pts = _unique_valid_pts_p1 + _unique_valid_pts_p2;
 
     const double target_vp = std::max(300.0, static_cast<double>(frame.rgb.cols * frame.rgb.rows) / 45.0);

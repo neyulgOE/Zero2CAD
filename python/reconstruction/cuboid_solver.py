@@ -52,18 +52,27 @@ def _normal_to_face_id(n: np.ndarray) -> int:
 
 def _face_color_distance_and_dh(f1: dict, f2: dict) -> Tuple[float, float, float]:
     """Return (normalized distance, circular hue delta in deg, rgb-chroma diff) between two face descriptors."""
-    if f1["is_white"] != f2["is_white"]:
-        return 3.0, 180.0, 1.5
-    if f1["is_white"] and f2["is_white"]:
-        return 0.05, 0.0, 0.0
-    h1, h2 = float(f1["hue_deg"]), float(f2["hue_deg"])
-    dh = abs(h1 - h2)
-    dh = min(dh, 360.0 - dh)
+    n1 = bool(f1.get("is_white", False) or f1.get("is_neutral", False))
+    n2 = bool(f2.get("is_white", False) or f2.get("is_neutral", False))
+    d_lab = float(np.linalg.norm(f1["lab"] - f2["lab"])) / 28.0
     c1 = f1.get("rgb_chroma", f1["rgb_med"] / max(0.08, float(np.max(f1["rgb_med"]))))
     c2 = f2.get("rgb_chroma", f2["rgb_med"] / max(0.08, float(np.max(f2["rgb_med"]))))
     d_chroma = float(np.linalg.norm(c1 - c2))
-    d_lab = float(np.linalg.norm(f1["lab"] - f2["lab"])) / 34.0
-    d_norm = 0.45 * (dh / 12.0) + 0.40 * (d_chroma / 0.16) + 0.15 * d_lab
+
+    if f1.get("is_white", False) and f2.get("is_white", False):
+        return 0.05, 0.0, 0.0
+    if n1 != n2:
+        # Compare muted/cardboard vs saturated face gently via Lab + chroma
+        if f1.get("is_white", False) != f2.get("is_white", False) and not (f1.get("is_neutral", False) or f2.get("is_neutral", False)):
+            return 3.0, 180.0, 1.5
+        return max(0.85, 0.55 * d_lab + 0.45 * (d_chroma / 0.22)), 90.0, d_chroma
+    if n1 and n2:
+        return 0.65 * d_lab + 0.35 * (d_chroma / 0.22), 0.0, d_chroma
+
+    h1, h2 = float(f1["hue_deg"]), float(f2["hue_deg"])
+    dh = abs(h1 - h2)
+    dh = min(dh, 360.0 - dh)
+    d_norm = 0.45 * (dh / 12.0) + 0.40 * (d_chroma / 0.16) + 0.15 * (d_lab * 28.0 / 34.0)
     return d_norm, dh, d_chroma
 
 
@@ -278,6 +287,7 @@ def _describe_patch_color(
         rgb_med = np.clip(raw_rgb * (0.90 / max(0.35, float(np.max(raw_rgb)))), 0.0, 0.96)
         return {
             "is_white": True,
+            "is_neutral": False,
             "hue_deg": 0.0,
             "lab": np.median(lab_b[white_mask], axis=0).astype(np.float64),
             "rgb_med": rgb_med,
@@ -285,23 +295,47 @@ def _describe_patch_color(
             "groove_frac": groove_frac,
             "px": n_w,
         }
-    if n_c < 30:
+    if n_c >= 30:
+        hc = hsv_b[color_mask, 0].astype(np.float64) * 2.0  # 0..360 deg
+        sc = hsv_b[color_mask, 1].astype(np.float64)
+        rad = np.radians(hc)
+        hue_deg = math.degrees(math.atan2(float(np.sum(sc * np.sin(rad))), float(np.sum(sc * np.cos(rad))))) % 360.0
+        raw_rgb = np.percentile(bgr_b[color_mask][:, ::-1], 70, axis=0).astype(np.float64) / 255.0
+        rgb_med = np.clip(raw_rgb, 0.0, 0.96)
+        rgb_chroma = rgb_med / max(0.08, float(np.max(rgb_med)))
+        return {
+            "is_white": False,
+            "is_neutral": False,
+            "hue_deg": hue_deg,
+            "lab": np.median(lab_b[color_mask], axis=0).astype(np.float64),
+            "rgb_med": rgb_med,
+            "rgb_chroma": rgb_chroma,
+            "groove_frac": groove_frac,
+            "px": n_c,
+        }
+
+    # Neutral / muted / cardboard / dark-gray / black box fallback (fills 65<=S<108 & low-V blindspot)
+    all_valid = hsv_px[:, 2] >= 18
+    if int(np.count_nonzero(all_valid)) < 35:
         return None
-    hc = hsv_b[color_mask, 0].astype(np.float64) * 2.0  # 0..360 deg
-    sc = hsv_b[color_mask, 1].astype(np.float64)
-    rad = np.radians(hc)
-    hue_deg = math.degrees(math.atan2(float(np.sum(sc * np.sin(rad))), float(np.sum(sc * np.cos(rad))))) % 360.0
-    raw_rgb = np.percentile(bgr_b[color_mask][:, ::-1], 70, axis=0).astype(np.float64) / 255.0
-    rgb_med = np.clip(raw_rgb, 0.0, 0.96)
+    bgr_n = bgr_px[all_valid]
+    lab_n = lab_px[all_valid]
+    hsv_n = hsv_px[all_valid]
+    non_glare = ~((hsv_n[:, 2] >= 235) & (hsv_n[:, 1] < 85))
+    if int(np.count_nonzero(non_glare)) >= 30:
+        bgr_n, lab_n = bgr_n[non_glare], lab_n[non_glare]
+    raw_rgb = np.median(bgr_n[:, ::-1], axis=0).astype(np.float64) / 255.0
+    rgb_med = np.clip(raw_rgb, 0.02, 0.96)
     rgb_chroma = rgb_med / max(0.08, float(np.max(rgb_med)))
     return {
         "is_white": False,
-        "hue_deg": hue_deg,
-        "lab": np.median(lab_b[color_mask], axis=0).astype(np.float64),
+        "is_neutral": True,
+        "hue_deg": 0.0,
+        "lab": np.median(lab_n, axis=0).astype(np.float64),
         "rgb_med": rgb_med,
         "rgb_chroma": rgb_chroma,
         "groove_frac": groove_frac,
-        "px": n_c,
+        "px": int(len(bgr_n)),
     }
 
 
@@ -633,7 +667,8 @@ def detect_and_solve_cuboid(
     metas: List[dict],
     K: np.ndarray,
     depth_scale: float,
-) -> Optional[Tuple[o3d.geometry.TriangleMesh, dict]]:
+    pose_prior_only: bool = False,
+) -> Optional[Tuple[Optional[o3d.geometry.TriangleMesh], dict]]:
     """Detect whether keyframes depict a cuboid object and reconstruct it cleanly centered at (0,0,0)."""
     n_kf = len(color_np)
     n_valid_masks = sum(1 for m in masks if m is not None)
@@ -754,6 +789,22 @@ def detect_and_solve_cuboid(
             nearest_k = min(reg_keys, key=lambda rk: abs(rk - i))
             R_ref_canon = analyses[nearest_k]["R_tri"] @ S_map[nearest_k].T
             for S_cand in PROPER_ROTATIONS_24:
+                spans_i = analyses[i]["spans"]
+                dim_mismatch = False
+                for ax_l in (0, 1, 2):
+                    sp_l = float(spans_i[ax_l])
+                    if sp_l >= 0.020:
+                        ax_c = int(np.argmax(np.abs(S_cand[:, ax_l])))
+                        ext_c = float(extents[ax_c])
+                        if ax_l == 0:
+                            if sp_l > 1.25 * ext_c:
+                                dim_mismatch = True
+                                break
+                        elif abs(sp_l - ext_c) > 0.24 * max(sp_l, ext_c):
+                            dim_mismatch = True
+                            break
+                if dim_mismatch:
+                    continue
                 R_cand = analyses[i]["R_tri"] @ S_cand.T
                 matched_w = 0.0
                 conflicts = 0
@@ -835,6 +886,22 @@ def detect_and_solve_cuboid(
             nearest_k = min(reg_keys, key=lambda rk: abs(rk - i))
             R_ref_canon = analyses[nearest_k]["R_tri"] @ S_map[nearest_k].T
             for S_cand in PROPER_ROTATIONS_24:
+                spans_i = analyses[i]["spans"]
+                dim_mismatch = False
+                for ax_l in (0, 1, 2):
+                    sp_l = float(spans_i[ax_l])
+                    if sp_l >= 0.020:
+                        ax_c = int(np.argmax(np.abs(S_cand[:, ax_l])))
+                        ext_c = float(extents[ax_c])
+                        if ax_l == 0:
+                            if sp_l > 1.25 * ext_c:
+                                dim_mismatch = True
+                                break
+                        elif abs(sp_l - ext_c) > 0.24 * max(sp_l, ext_c):
+                            dim_mismatch = True
+                            break
+                if dim_mismatch:
+                    continue
                 cf_main = _normal_to_face_id(S_cand @ LOCAL_FACE_NORMALS[lf_main])
                 if cf_main in canon_faces:
                     continue
@@ -871,6 +938,20 @@ def detect_and_solve_cuboid(
         T[:3, :3] = analyses[i]["R_tri"] @ S_i.T
         T[:3, 3] = c_vols[i]
         cam_poses_in_canon[i] = T
+
+    poses_c2w = {i: np.linalg.inv(T_cam) for i, T_cam in cam_poses_in_canon.items()}
+    if pose_prior_only:
+        info = {
+            "mode": "cuboid_pose_prior",
+            "num_registered_keyframes": len(S_map),
+            "registered_indices": sorted(S_map.keys()),
+            "faces_observed": sorted(canon_faces.keys()),
+            "poses_c2w": poses_c2w,
+            "extents_m": extents.tolist(),
+            "med_inlier": med_inlier,
+            "med_fill": med_fill,
+        }
+        return None, info
 
     mesh, vert_fids = _build_beveled_cuboid_mesh(extents, grid_n=64, bevel_ratio=0.028)
     hand_ratios = [metas[i].get("hand_ratio", 0.0) for i in range(n_kf)]

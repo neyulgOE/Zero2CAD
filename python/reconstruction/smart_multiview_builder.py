@@ -251,6 +251,101 @@ def _fit_table_plane_fast(depth_mm: np.ndarray, K: np.ndarray, depth_scale: floa
     return True, np.array([n[0], n[1], n[2], d], dtype=np.float64)
 
 
+def _filter_through_holes_mask(
+    mask_u8: np.ndarray,
+    bgr_img: np.ndarray,
+    z_m: np.ndarray,
+    has_table: bool,
+    plane_abcd: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+) -> np.ndarray:
+    """Fill IR-dropout / cup-floor holes inside mask while keeping genuine topological through-holes open."""
+    bw = (mask_u8 > 0).astype(np.uint8)
+    fg_px = int(np.count_nonzero(bw))
+    if fg_px < 60:
+        return bw
+
+    h, w = bw.shape
+    padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
+    padded[1:-1, 1:-1] = bw
+    inv = ((padded == 0).astype(np.uint8)) * 255
+    cv2.floodFill(inv, None, (0, 0), 0)
+    holes = (inv[1:-1, 1:-1] > 0).astype(np.uint8)
+    hole_tot = int(np.count_nonzero(holes))
+    if hole_tot == 0 or hole_tot >= int(0.38 * fg_px):
+        return bw
+
+    lab = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2Lab).astype(np.float32)
+    ext_dil = cv2.dilate(bw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    ext_in = cv2.dilate(bw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    ext_ring = (ext_dil > 0) & (ext_in == 0)
+    bg_lab = np.median(lab[ext_ring], axis=0) if int(np.count_nonzero(ext_ring)) >= 20 else np.array([128.0, 128.0, 128.0])
+
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    ys = np.arange(h, dtype=np.float32)[:, None]
+    if has_table:
+        X = (xs - np.float32(cx)) * z_m / np.float32(fx)
+        Y = (ys - np.float32(cy)) * z_m / np.float32(fy)
+        h_tbl = plane_abcd[0] * X + plane_abcd[1] * Y + plane_abcd[2] * z_m + plane_abcd[3]
+    else:
+        h_tbl = None
+
+    num_h, h_labels, stats, _ = cv2.connectedComponentsWithStats(holes, connectivity=8)
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    out = bw.copy()
+
+    for hid in range(1, num_h):
+        h_area = int(stats[hid, cv2.CC_STAT_AREA])
+        h_comp = h_labels == hid
+        if h_area <= 5:
+            out[h_comp] = 1
+            continue
+
+        h_ring = (cv2.dilate(h_comp.astype(np.uint8), k5) > 0) & (bw > 0)
+        rz_ring = z_m[h_ring & (z_m >= 0.10) & (z_m <= 1.25)]
+        if len(rz_ring) == 0:
+            continue
+        z_ring_med = float(np.median(rz_ring))
+        h_ring_p25 = (
+            float(np.percentile(h_tbl[h_ring & (z_m >= 0.10) & (z_m <= 1.25)], 25))
+            if (has_table and h_tbl is not None)
+            else 0.02
+        )
+
+        zh = z_m[h_comp]
+        zero_ir = int(np.count_nonzero(zh <= 0.05))
+        far_bg = int(np.count_nonzero(zh > z_ring_med + 0.025))
+        near_surf = int(np.count_nonzero((zh > 0.05) & (np.abs(zh - z_ring_med) <= 0.022)))
+        table_hit = (
+            int(np.count_nonzero((zh >= 0.10) & (np.abs(h_tbl[h_comp]) < 0.0028)))
+            if (has_table and h_tbl is not None)
+            else 0
+        )
+
+        hole_lab = np.median(lab[h_comp], axis=0)
+        ring_lab = np.median(lab[h_ring], axis=0) if np.any(h_ring) else hole_lab
+        d_bg = float(math.hypot(hole_lab[1] - bg_lab[1], hole_lab[2] - bg_lab[2]) + 0.5 * abs(hole_lab[0] - bg_lab[0]))
+        d_obj = float(math.hypot(hole_lab[1] - ring_lab[1], hole_lab[2] - ring_lab[2]) + 0.5 * abs(hole_lab[0] - ring_lab[0]))
+
+        is_far_through = far_bg >= 0.25 * h_area
+        is_table_through = has_table and (table_hit >= 0.40 * h_area) and (
+            h_ring_p25 >= 0.011 or (d_bg < 14.0 and d_bg + 4.0 < d_obj)
+        )
+        is_sky_through = (zero_ir >= 0.50 * h_area) and (55.0 < hole_lab[0] < 235.0) and (
+            d_bg < 12.0 and d_bg + 6.0 < d_obj
+        )
+
+        if is_far_through or is_table_through or is_sky_through:
+            continue
+        if near_surf >= 0.50 * h_area or zero_ir >= 0.50 * h_area:
+            out[h_comp] = 1
+
+    return out
+
+
 def _auto_segment_cpu(color_bgr: np.ndarray, depth_mm: np.ndarray, K: np.ndarray, depth_scale: float):
     """Fallback/raw-recording CPU zero-click segmenter matching C++ SmartKeyframeCollector."""
     h, w = depth_mm.shape
@@ -281,8 +376,7 @@ def _auto_segment_cpu(color_bgr: np.ndarray, depth_mm: np.ndarray, K: np.ndarray
         cand = valid & win & (small_d >= z_near - 0.025) & (small_d <= z_near + 0.16)
 
     cand_u8 = cand.astype(np.uint8)
-    cand_px = int(np.count_nonzero(cand_u8))
-    if cand_px < 90:
+    if int(np.count_nonzero(cand_u8)) < 90:
         return None, has_table, plane, 0.0
 
     num, labels, stats, centroids = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
@@ -312,19 +406,9 @@ def _auto_segment_cpu(color_bgr: np.ndarray, depth_mm: np.ndarray, K: np.ndarray
         return None, has_table, plane, 0.0
     half_mask = (labels == best_id).astype(np.uint8)
     half_mask = cv2.morphologyEx(half_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    # Fill enclosed interior holes (e.g. hollow cup/mug inner floor sitting near/above table)
-    padded_h = np.zeros((hh + 2, hw + 2), dtype=np.uint8)
-    padded_h[1:-1, 1:-1] = half_mask
-    inv_h = (padded_h == 0).astype(np.uint8) * 255
-    cv2.floodFill(inv_h, None, (0, 0), 0)
-    holes_h = inv_h[1:-1, 1:-1] > 0
-    if np.any(holes_h):
-        if has_table:
-            h_fill = plane[0] * X + plane[1] * Y + plane[2] * small_d + plane[3]
-            holes_h = holes_h & valid & (h_fill >= 0.0028)
-        else:
-            holes_h = holes_h & valid
-        half_mask[holes_h] = 1
+    half_mask = _filter_through_holes_mask(
+        half_mask, small_bgr, small_d, has_table, plane, fx * sx, fy * sy, cx * sx, cy * sy
+    )
     full_mask = cv2.resize(half_mask, (w, h), interpolation=cv2.INTER_NEAREST)
     return full_mask, has_table, plane, 0.0
 
@@ -383,12 +467,14 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
                 "pass_id": int(ent.get("pass_id", 1)),
                 "has_table": bool(ent.get("has_table", False)),
                 "plane_abcd": np.array(ent.get("plane_abcd", [0.0, 0.0, 1.0, 0.0]), dtype=np.float64),
+                "hand_detected": bool(ent.get("hand_detected", False)),
                 "hand_ratio": float(ent.get("hand_ratio", 0.0)),
+                "sharpness": float(ent.get("sharpness", 0.0)),
+                "centroid_cam": np.array(ent.get("centroid_cam", [0.0, 0.0, 0.0]), dtype=np.float64),
+                "obb_half_extents": np.array(ent.get("obb_half_extents", [0.04, 0.04, 0.04]), dtype=np.float64),
             })
         return color_np, depth_np, init_masks, metas
 
-    # Raw recording auto-selector: sample ~64 sharp candidates, filter with YOLOWorld,
-    # then greedily pick up to max_keyframes maximally diverse, clean low-hand views.
     files = sorted(f for f in os.listdir(rgb_dir) if f.endswith(".png") and os.path.isfile(os.path.join(depth_dir, f)))
     if not files:
         raise RuntimeError(f"No RGB-D frames found in {session_dir}")
@@ -438,17 +524,18 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
         v = np.concatenate([hist / max(1e-6, float(np.linalg.norm(hist))), lab_sm / max(1e-6, float(np.linalg.norm(lab_sm)))])
         return v / max(1e-6, float(np.linalg.norm(v)))
 
-    # Keep candidates that have a clean YOLO object box (or fallback if YOLO had zero hits)
     usable = [k for k in range(len(cands)) if tboxes[k] is not None]
     if len(usable) < 4:
         usable = list(range(len(cands)))
 
     sigs = []
     for k in usable:
-        bx = tboxes[k] if tboxes[k] is not None else [cands[k][2].shape[1]//4, cands[k][2].shape[0]//4, (cands[k][2].shape[1]*3)//4, (cands[k][2].shape[0]*3)//4]
+        bx = tboxes[k] if tboxes[k] is not None else [
+            cands[k][2].shape[1] // 4, cands[k][2].shape[0] // 4,
+            (cands[k][2].shape[1] * 3) // 4, (cands[k][2].shape[0] * 3) // 4,
+        ]
         sigs.append(_box_app_sig(cands[k][2], bx))
 
-    # Greedy farthest-point diversity selection preferring clean low-hand views
     selected_pos = [min(range(len(usable)), key=lambda p: hoverlaps[usable[p]])]
     chosen_sigs = [sigs[selected_pos[0]]]
     while len(selected_pos) < min(max_keyframes, len(usable)):
@@ -470,7 +557,7 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
     selected_pos.sort(key=lambda p: usable[p])
     for p in selected_pos:
         k = usable[p]
-        _, fn, bgr, dep, _ = cands[k]
+        _, fn, bgr, dep, sharp = cands[k]
         has_table, plane = _fit_table_plane_fast(dep, K, depth_scale)
         init_m = None
         if tboxes[k] is None:
@@ -483,7 +570,11 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
             "pass_id": 1,
             "has_table": bool(has_table),
             "plane_abcd": plane,
+            "hand_detected": bool(hoverlaps[k] >= 0.08),
             "hand_ratio": float(hoverlaps[k]),
+            "sharpness": float(sharp),
+            "centroid_cam": np.zeros(3, dtype=np.float64),
+            "obb_half_extents": np.array([0.04, 0.04, 0.04], dtype=np.float64),
             "yolo_box": tboxes[k],
             "yolo_conf": float(tconfs[k]),
             "hand_boxes": hboxes_all[k],
@@ -501,9 +592,8 @@ def _refine_masks_stage1_sam2(
     depth_scale: float,
     device: torch.device,
 ) -> List[Optional[np.ndarray]]:
-    """Stage 1: YOLOWorld + SAM2ImagePredictor Dual-Mask (Object MINUS Hand), then free VRAM."""
+    """Stage 1: 3D-Anchored SAM2 Segmentation + Hand Peel + Through-Hole & Thin-Object Protection."""
     n = len(color_np)
-    # Run YOLOWorld first if boxes weren't precomputed by raw selector, then free YOLOWorld before SAM2!
     if any("yolo_box" not in mt for mt in metas):
         tboxes, hboxes_all, _, tconfs = _detect_yolo_targets(color_np, depth_np, depth_scale, K=K, metas=metas)
         for i in range(n):
@@ -534,30 +624,91 @@ def _refine_masks_stage1_sam2(
     xs_grid = np.arange(w, dtype=np.float32)[None, :]
     ys_grid = np.arange(h, dtype=np.float32)[:, None]
 
+    def _peel_sam2_hands(m_obj: np.ndarray, ref_box: List[int], hboxes: List[List[int]], meta: dict) -> np.ndarray:
+        if predictor is None or not hboxes:
+            return m_obj
+        raw_px = max(1, int(np.count_nonzero(m_obj)))
+        hand_union = np.zeros((h, w), dtype=bool)
+        for hb in hboxes:
+            if _box_iou(ref_box, hb) <= 0.0 and _box_overlap_frac_of_a(ref_box, hb) <= 0.0:
+                continue
+            try:
+                mh_p, _, _ = predictor.predict(box=np.array(hb, dtype=np.float32), multimask_output=False)
+                hand_union |= (mh_p[0] > 0.5)
+            except Exception:
+                continue
+        if np.any(hand_union):
+            hand_dil = cv2.dilate(hand_union.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+            ov_px = int(np.count_nonzero((m_obj > 0) & hand_dil))
+            if ov_px > 0:
+                meta["hand_ratio"] = max(float(meta.get("hand_ratio", 0.0)), float(ov_px) / float(raw_px))
+                if meta["hand_ratio"] >= 0.05:
+                    meta["hand_detected"] = True
+                m_obj[hand_dil] = 0
+        return m_obj
+
     for i in range(n):
         bgr = color_np[i]
         dep = depth_np[i]
         meta = metas[i]
         ybox = meta.get("yolo_box")
-        yconf = float(meta.get("yolo_conf", 0.0))
         hboxes = meta.get("hand_boxes") or []
         base_m = init_masks[i]
+        z_m = dep.astype(np.float32) / float(depth_scale)
+        X_cam = (xs_grid - cx) * z_m / fx
+        Y_cam = (ys_grid - cy) * z_m / fy
 
         use_ybox = ybox is not None
         hand_near = False
-        if base_m is not None and int(np.count_nonzero(base_m)) >= 300:
+        has_valid_base = base_m is not None and int(np.count_nonzero(base_m)) >= 300
+
+        if has_valid_base:
             bys, bxs = np.nonzero(base_m > 0)
             base_bbox = [int(bxs.min()), int(bys.min()), int(bxs.max()), int(bys.max())]
             hand_near = any(_box_overlap_frac_of_a(base_bbox, hb) > 0.0 for hb in hboxes)
-            if use_ybox and not (yconf >= 0.38 or _box_iou(ybox, base_bbox) >= 0.25 or hand_near):
-                use_ybox = False
+
+            # Strict 3D Anchor Lock: never let YOLOWorld jump to another object on the table!
+            if use_ybox:
+                iou_base = _box_iou(ybox, base_bbox)
+                v_base = (base_m > 0) & (z_m >= 0.10) & (z_m <= 1.15)
+                if int(np.count_nonzero(v_base)) >= 30:
+                    c_anchor = np.array([
+                        float(np.median(X_cam[v_base])),
+                        float(np.median(Y_cam[v_base])),
+                        float(np.median(z_m[v_base])),
+                    ], dtype=np.float64)
+                else:
+                    c_anchor = np.asarray(meta.get("centroid_cam", [0.0, 0.0, 0.0]), dtype=np.float64)
+
+                yx0, yy0, yx1, yy1 = ybox
+                v_yolo = np.zeros((h, w), dtype=bool)
+                v_yolo[yy0:yy1, yx0:yx1] = True
+                v_yolo &= (z_m >= 0.10) & (z_m <= 1.15)
+                if meta.get("has_table", False):
+                    pl = meta["plane_abcd"]
+                    h_y = pl[0] * X_cam + pl[1] * Y_cam + pl[2] * z_m + pl[3]
+                    if int(np.count_nonzero(v_yolo & (h_y >= 0.004))) >= 30:
+                        v_yolo &= (h_y >= 0.004)
+
+                dist_3d = 999.0
+                if int(np.count_nonzero(v_yolo)) >= 30 and float(np.linalg.norm(c_anchor)) > 0.08:
+                    c_yolo = np.array([
+                        float(np.median(X_cam[v_yolo])),
+                        float(np.median(Y_cam[v_yolo])),
+                        float(np.median(z_m[v_yolo])),
+                    ], dtype=np.float64)
+                    dist_3d = float(np.linalg.norm(c_yolo - c_anchor))
+                elif float(np.linalg.norm(c_anchor)) <= 0.08:
+                    dist_3d = 0.0
+
+                if not (iou_base >= 0.25 and dist_3d <= 0.080):
+                    use_ybox = False
 
         mask_out = None
         if predictor is not None and use_ybox:
             try:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 x0, y0, x1, y1 = ybox
-                # Lower-center & upper-center interior prompts avoid top gripping fingers
                 pts = [[(x0 + x1) // 2, int(y0 + 0.65 * (y1 - y0))],
                        [(x0 + x1) // 2, int(y0 + 0.38 * (y1 - y0))]]
                 predictor.set_image(rgb)
@@ -569,34 +720,22 @@ def _refine_masks_stage1_sam2(
                         multimask_output=True,
                     )
                     m_obj = (masks_p[int(np.argmax(scores_p))] > 0.5).astype(np.uint8)
-                    raw_px = max(1, int(np.count_nonzero(m_obj)))
-                    hand_union = np.zeros((h, w), dtype=bool)
-                    for hb in hboxes:
-                        if _box_iou(ybox, hb) <= 0.0 and _box_overlap_frac_of_a(ybox, hb) <= 0.0:
-                            continue
-                        mh_p, _, _ = predictor.predict(
-                            box=np.array(hb, dtype=np.float32),
-                            multimask_output=False,
-                        )
-                        hand_union |= (mh_p[0] > 0.5)
-                    if np.any(hand_union):
-                        hand_dil = cv2.dilate(hand_union.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
-                        ov_px = int(np.count_nonzero((m_obj > 0) & hand_dil))
-                        meta["hand_ratio"] = float(ov_px) / float(raw_px)
-                        m_obj[hand_dil] = 0
+                    m_obj = _peel_sam2_hands(m_obj, ybox, hboxes, meta)
                 mask_out = m_obj
             except Exception:
                 mask_out = None
 
         if mask_out is None:
-            if base_m is None or int(np.count_nonzero(base_m)) < 300:
-                base_m, has_tbl, pl, hr = _auto_segment_cpu(bgr, dep, K, depth_scale)
+            if not has_valid_base:
+                base_m, has_tbl, pl, _ = _auto_segment_cpu(bgr, dep, K, depth_scale)
                 if base_m is not None:
                     meta["has_table"] = has_tbl
                     meta["plane_abcd"] = pl
-            if base_m is None or int(np.count_nonzero(base_m)) < 300:
+                    has_valid_base = int(np.count_nonzero(base_m)) >= 300
+            if not has_valid_base:
                 refined.append(None)
                 continue
+
             mask_out = (base_m > 0).astype(np.uint8)
             if predictor is not None:
                 try:
@@ -604,7 +743,7 @@ def _refine_masks_stage1_sam2(
                     ys, xs = np.nonzero(mask_out > 0)
                     x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
                     pad_x, pad_y = max(6, int(0.08 * (x1 - x0 + 1))), max(6, int(0.08 * (y1 - y0 + 1)))
-                    box = np.array([max(0, x0 - pad_x), max(0, y0 - pad_y), min(w - 1, x1 + pad_x), min(h - 1, y1 + pad_y)], dtype=np.float32)
+                    box_list = [max(0, x0 - pad_x), max(0, y0 - pad_y), min(w - 1, x1 + pad_x), min(h - 1, y1 + pad_y)]
                     dt = cv2.distanceTransform(mask_out, cv2.DIST_L2, 5)
                     py_pk, px_pk = np.unravel_index(np.argmax(dt), dt.shape)
                     predictor.set_image(rgb)
@@ -612,52 +751,113 @@ def _refine_masks_stage1_sam2(
                         masks_pred, scores, _ = predictor.predict(
                             point_coords=np.array([[int(px_pk), int(py_pk)]], dtype=np.float32),
                             point_labels=np.array([1], dtype=np.int32),
-                            box=box,
+                            box=np.array(box_list, dtype=np.float32),
                             multimask_output=True,
                         )
-                    best_m, best_sc = mask_out, -1.0
-                    base_b = mask_out > 0
-                    for cand_m, s_val in zip(masks_pred, scores):
-                        cb = cand_m > 0.5
-                        area_ratio = float(np.count_nonzero(cb)) / float(max(1, np.count_nonzero(base_b)))
-                        if area_ratio < 0.35 or area_ratio > 2.6:
-                            continue
-                        inter = float(np.count_nonzero(cb & base_b))
-                        union = float(np.count_nonzero(cb | base_b))
-                        sc = 0.7 * (inter / max(1.0, union)) + 0.3 * float(s_val)
-                        if sc > best_sc:
-                            best_sc = sc
-                            best_m = cb.astype(np.uint8)
-                    mask_out = best_m
+                        best_m, best_sc = mask_out, -1.0
+                        base_b = mask_out > 0
+                        for cand_m, s_val in zip(masks_pred, scores):
+                            cb = cand_m > 0.5
+                            area_ratio = float(np.count_nonzero(cb)) / float(max(1, np.count_nonzero(base_b)))
+                            if area_ratio < 0.35 or area_ratio > 2.6:
+                                continue
+                            inter = float(np.count_nonzero(cb & base_b))
+                            union = float(np.count_nonzero(cb | base_b))
+                            sc = 0.7 * (inter / max(1.0, union)) + 0.3 * float(s_val)
+                            if sc > best_sc:
+                                best_sc = sc
+                                best_m = cb.astype(np.uint8)
+                        mask_out = _peel_sam2_hands(best_m, box_list, hboxes, meta)
                 except Exception:
                     pass
 
-        # Subtract exact tabletop plane inliers so SAM2 boundary never leaks onto the table,
-        # while preserving enclosed deep interior floors (inner_core >= 2.8 mm above table).
-        z_m = dep.astype(np.float32) / float(depth_scale)
+        # Normal + CIE Lab Consensus Tabletop Subtraction (protects thin/flat brackets, plates & bevel bases!)
         inner_core = cv2.erode((mask_out > 0).astype(np.uint8), np.ones((9, 9), np.uint8), iterations=1) > 0
-        if meta.get("has_table", False):
-            pl = meta["plane_abcd"]
-            X = (xs_grid - cx) * z_m / fx
-            Y = (ys_grid - cy) * z_m / fy
-            height = pl[0] * X + pl[1] * Y + pl[2] * z_m + pl[3]
-            on_table = (z_m > 0.08) & (((~inner_core) & (height < 0.0055)) | (inner_core & (height < 0.0028)))
-            mask_out[on_table] = 0
-            if base_m is not None and int(np.count_nonzero(base_m)) >= 300 and not hand_near:
-                base_dil = cv2.dilate((base_m > 0).astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1)
-                mask_out[(z_m > 0.08) & (~inner_core) & (height < 0.012) & (base_dil == 0)] = 0
+        lab_full = cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
 
-        # 3D foreground depth-cluster clamp removes background/arm tails while keeping deep cup interiors
-        vd_fg = z_m[(mask_out > 0) & (z_m >= 0.12) & (z_m <= 0.90)]
-        if len(vd_fg) >= 200:
+        if meta.get("has_table", False):
+            pl = np.asarray(meta["plane_abcd"], dtype=np.float64)
+            n_tbl = pl[:3] / max(1e-9, float(np.linalg.norm(pl[:3])))
+            height = pl[0] * X_cam + pl[1] * Y_cam + pl[2] * z_m + pl[3]
+
+            bg_dil = cv2.dilate((mask_out > 0).astype(np.uint8), np.ones((15, 15), np.uint8), iterations=1) == 0
+            tbl_sample = bg_dil & (z_m >= 0.14) & (z_m <= 0.75) & (np.abs(height) <= 0.0065)
+            has_tbl_color = int(np.count_nonzero(tbl_sample)) >= 60
+            if has_tbl_color:
+                tbl_lab = np.median(lab_full[tbl_sample], axis=0)
+                de_tbl = np.sqrt(
+                    0.25 * (lab_full[:, :, 0] - tbl_lab[0]) ** 2
+                    + (lab_full[:, :, 1] - tbl_lab[1]) ** 2
+                    + (lab_full[:, :, 2] - tbl_lab[2]) ** 2
+                )
+            else:
+                de_tbl = np.zeros((h, w), dtype=np.float32)
+
+            nrm_local = _compute_cam_normal_map_smooth(dep, mask_out, fx, fy, cx, cy, depth_scale)
+            nrm_len = np.linalg.norm(nrm_local, axis=-1)
+            cos_tbl = (
+                nrm_local[:, :, 0] * float(n_tbl[0])
+                + nrm_local[:, :, 1] * float(n_tbl[1])
+                + nrm_local[:, :, 2] * float(n_tbl[2])
+            )
+            looks_like_table = ((nrm_len < 0.5) | (cos_tbl > 0.90)) & ((not has_tbl_color) | (de_tbl < 14.0))
+
+            hard_under = (z_m > 0.08) & (((~inner_core) & (height < 0.0015)) | (inner_core & (height < 0.0010)))
+            contact_band = (z_m > 0.08) & (~inner_core) & (height >= 0.0015) & (height < 0.0065) & looks_like_table
+            mask_out[hard_under | contact_band] = 0
+
+            if has_valid_base and not hand_near:
+                base_dil = cv2.dilate((base_m > 0).astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1)
+                mask_out[(z_m > 0.08) & (~inner_core) & (height < 0.012) & (base_dil == 0) & looks_like_table] = 0
+
+        # Dynamic 3D foreground depth-cluster clamp (adapts to elongated objects up to 42 cm)
+        vd_fg = z_m[(mask_out > 0) & (z_m >= 0.12) & (z_m <= 0.95)]
+        if len(vd_fg) >= 150:
             z_p15 = float(np.percentile(vd_fg, 15))
-            far_bleed = (z_m > 0.08) & ((z_m > z_p15 + 0.165) | (z_m < z_p15 - 0.045))
+            z_med = float(np.median(vd_fg))
+            obb_full = 2.0 * np.asarray(meta.get("obb_half_extents", [0.04, 0.04, 0.04]), dtype=np.float64)
+            ys_m, xs_m = np.nonzero(mask_out > 0)
+            span_2d_m = (
+                max((xs_m.max() - xs_m.min()) / fx, (ys_m.max() - ys_m.min()) / fy) * z_med
+                if len(xs_m) > 20
+                else 0.08
+            )
+            max_span_z = float(np.clip(max(0.165, 1.6 * float(np.max(obb_full)), 1.35 * span_2d_m), 0.165, 0.42))
+            far_bleed = (z_m > 0.08) & ((z_m > z_p15 + max_span_z) | (z_m < z_p15 - 0.045))
             mask_out[far_bleed] = 0
 
+        # Carve SAM2-hallucinated empty-sky through-holes (e.g. >5m air inside mug handle where z_m == 0)
+        zero_in_fg = ((mask_out > 0) & (z_m <= 0.05)).astype(np.uint8)
+        if int(np.count_nonzero(zero_in_fg)) >= 45:
+            ext_bg = (cv2.dilate((mask_out > 0).astype(np.uint8), np.ones((15, 15), np.uint8)) > 0) & (
+                cv2.dilate((mask_out > 0).astype(np.uint8), np.ones((5, 5), np.uint8)) == 0
+            )
+            obj_ir = (mask_out > 0) & (z_m > 0.08)
+            if int(np.count_nonzero(ext_bg)) >= 30 and int(np.count_nonzero(obj_ir)) >= 60:
+                bg_l = np.median(lab_full[ext_bg], axis=0)
+                ob_l = np.median(lab_full[obj_ir], axis=0)
+                nz_n, nz_lbl, nz_st, _ = cv2.connectedComponentsWithStats(zero_in_fg, connectivity=8)
+                for zid in range(1, nz_n):
+                    if int(nz_st[zid, cv2.CC_STAT_AREA]) < 45:
+                        continue
+                    z_comp = nz_lbl == zid
+                    if has_valid_base and float(np.mean(base_m[z_comp] > 0)) > 0.25:
+                        continue
+                    zl = np.median(lab_full[z_comp], axis=0)
+                    d_b = math.hypot(zl[1] - bg_l[1], zl[2] - bg_l[2]) + 0.5 * abs(zl[0] - bg_l[0])
+                    d_o = math.hypot(zl[1] - ob_l[1], zl[2] - ob_l[2]) + 0.5 * abs(zl[0] - ob_l[0])
+                    if 50.0 < zl[0] < 235.0 and d_b < 11.0 and (d_b + 6.0 < d_o):
+                        mask_out[z_comp] = 0
+
+        # Ensure any remaining enclosed holes respect depth/Lab through-hole verification
+        mask_out = _filter_through_holes_mask(
+            mask_out, bgr, z_m, bool(meta.get("has_table", False)),
+            np.asarray(meta.get("plane_abcd", [0.0, 0.0, 1.0, 0.0]), dtype=np.float64),
+            fx, fy, cx, cy,
+        )
         mask_out = _keep_largest_2d_component(mask_out, min_px=300)
         refined.append(mask_out)
 
-    # Unload SAM2 cleanly before loading SuperPoint + LightGlue!
     if predictor is not None:
         del predictor
     gc.collect()
@@ -3516,6 +3716,8 @@ def build_smart_multiview_mesh(
     voxel: float = 0.0018,
     max_keyframes: int = 30,
     report_path: Optional[str] = None,
+    pipeline_version: str = "v3",
+    target_tris: int = 8000,
 ) -> dict:
     t0 = time.perf_counter()
     if torch.cuda.is_available():
@@ -3539,23 +3741,6 @@ def build_smart_multiview_mesh(
         raise RuntimeError("Fewer than 2 valid masked keyframes after Stage 1.")
 
     raw_depth_np = [d.copy() for d in depth_np]
-    dpf = DepthPreFilter(
-        surface_smoothing="normal", gap_filling="normal", noise_removal="strong",
-        outlier_removal_level=1, normal_outlier_removal="normal",
-        edge_artifact_removal=True, depth_min_mm=80.0, depth_max_mm=1200.0,
-    )
-    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-    for i in valid_ids:
-        depth_np[i] = dpf.process_frame(depth_np[i], mask=masks[i], fx=fx, fy=fy, cx=cx, cy=cy)
-        zm_i = depth_np[i].astype(np.float32) / float(depth_scale)
-        vd_i = zm_i[(masks[i] > 0) & (zm_i >= 0.10) & (zm_i <= 0.95)]
-        if len(vd_i) >= 150:
-            zp15 = float(np.percentile(vd_i, 15))
-            bad_d = (masks[i] > 0) & (zm_i > 0.05) & ((zm_i > zp15 + 0.165) | (zm_i < zp15 - 0.045))
-            if np.any(bad_d):
-                masks[i][bad_d] = 0
-                masks[i] = _keep_largest_2d_component(masks[i], min_px=300)
-    valid_ids = [i for i, m in enumerate(masks) if m is not None]
     clean_px = [int(np.count_nonzero(masks[i] > 0)) for i in valid_ids if not metas[i].get("hand_detected", False)]
     if len(clean_px) >= 2:
         med_clean_px = float(np.median(clean_px))
@@ -3568,9 +3753,185 @@ def build_smart_multiview_mesh(
                 print(f"   [Stage 1] Pruned hand/arm outlier keyframe #{i} ({px_i} px vs median {med_clean_px:.0f} px)")
         valid_ids = [i for i, m in enumerate(masks) if m is not None]
     if len(valid_ids) < 2:
-        raise RuntimeError("Fewer than 2 valid masked keyframes after depth cluster clamp.")
+        raise RuntimeError("Fewer than 2 valid masked keyframes after Stage 1 QC.")
+    print(f"   [Stage 1] Topology-safe 3D-anchored masks done in {time.perf_counter() - t1:.2f}s ({len(valid_ids)}/{n_kf} valid)")
+
+    # ── Stage 2: Uncertainty-Weighted Screened Poisson Depth-Normal Integration ──
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    stage2_normals: Dict[int, np.ndarray] = {}
+    stage2_confs: Dict[int, np.ndarray] = {}
+    if pipeline_version == "v3":
+        from depth_normal_integrator import integrate_multiview_depth_normals
+
+        depth_np, stage2_normals, stage2_confs, _s2_diag = integrate_multiview_depth_normals(
+            color_np=color_np,
+            depth_np=raw_depth_np,
+            masks=masks,
+            K=K,
+            depth_scale=depth_scale,
+            valid_indices=valid_ids,
+            normal_backend="auto",
+            device=device,
+        )
+    else:
+        dpf = DepthPreFilter(
+            surface_smoothing="normal", gap_filling="normal", noise_removal="strong",
+            outlier_removal_level=1, normal_outlier_removal="normal",
+            edge_artifact_removal=True, depth_min_mm=80.0, depth_max_mm=1200.0,
+        )
+        for i in valid_ids:
+            depth_np[i] = dpf.process_frame(depth_np[i], mask=masks[i], fx=fx, fy=fy, cx=cx, cy=cy)
+
     _stabilize_session_table_planes(depth_np, metas, K, depth_scale, fg_masks=masks)
-    print(f"   [Stage 1] Masks & depth prefilter done in {time.perf_counter() - t1:.2f}s ({len(valid_ids)}/{n_kf} valid)")
+
+    if pipeline_version == "v3":
+        from multicue_pose_estimator import estimate_multicue_poses
+        from surfel_pose_ba import optimize_and_reconstruct_surfel_ba
+
+        # Cuboid runs strictly in Pose-Prior mode (never overwrites open cavities, recesses or hybrid shapes!)
+        cuboid_prior_info = None
+        cuboid_prior = detect_and_solve_cuboid(
+            color_np, depth_np, masks, metas, K, depth_scale, pose_prior_only=True
+        )
+        if cuboid_prior is not None:
+            _, cuboid_prior_info = cuboid_prior
+
+        helper_fns = {
+            "make_o3d_cloud": _make_o3d_cloud,
+            "extract_and_match_stage2": _extract_and_match_stage2,
+            "refine_pair_icp": _refine_pair_icp,
+            "mean_nn_color_error": _mean_nn_color_error,
+            "projective_surface_score": _projective_surface_score,
+            "solve_geometric_pair_6dof": _solve_geometric_pair_6dof,
+            "solve_component_pgo": _solve_component_pgo,
+            "merge_component_by_flip_and_fpfh": _merge_component_by_flip_and_fpfh,
+            "solve_kabsch": _solve_kabsch,
+            "ransac_kabsch_3d": _ransac_kabsch_3d,
+            "compute_cam_normal_map": _compute_cam_normal_map,
+        }
+        T_w_from_cam, passes_merged, virtual_surfels, s3_diag = estimate_multicue_poses(
+            color_np=color_np,
+            depth_np=depth_np,
+            stage2_normals=stage2_normals,
+            masks=masks,
+            metas=metas,
+            K=K,
+            K_o3d=K_o3d,
+            depth_scale=depth_scale,
+            valid_ids=valid_ids,
+            device=device,
+            helper_fns=helper_fns,
+            cuboid_prior_info=cuboid_prior_info,
+        )
+
+        t4 = time.perf_counter()
+        mesh, T_w_from_cam, s4_diag = optimize_and_reconstruct_surfel_ba(
+            color_np=color_np,
+            depth_np=depth_np,
+            raw_depth_np=raw_depth_np,
+            stage2_normals=stage2_normals,
+            stage2_confs=stage2_confs,
+            masks=masks,
+            metas=metas,
+            T_w_from_cam=T_w_from_cam,
+            virtual_surfels=virtual_surfels,
+            passes_merged=passes_merged,
+            K=K,
+            depth_scale=depth_scale,
+            voxel=voxel,
+            device=device,
+            tight_prior=(int(s3_diag.get("cuboid_prior_edges", 0)) > 0),
+        )
+        reg_ids = sorted(T_w_from_cam.keys())
+        _cad_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cad_postprocess"))
+        if _cad_dir not in sys.path:
+            sys.path.insert(0, _cad_dir)
+        from crystallize_cad import canonicalize_area_weighted, crystallize_mesh_hybrid
+
+        bake_inputs = {
+            "reg_ids": reg_ids,
+            "T_w_from_cam": T_w_from_cam,
+            "color_np": color_np,
+            "depth_np": depth_np,
+            "masks": masks,
+            "metas": metas,
+            "K": K,
+            "depth_scale": depth_scale,
+        }
+        mesh, s5_diag = crystallize_mesh_hybrid(
+            mesh=mesh,
+            target_tris=target_tris,
+            smooth=True,
+            snap_primitives=True,
+            snap_radius_mm=2.2,
+            ortho_tol_deg=4.0,
+            canonicalize=False,  # Align Z-up first, then canonicalize_area_weighted
+            bake_inputs=bake_inputs,
+            known_watertight=bool(s4_diag.get("watertight", False)),
+        )
+        tsdf_mode = "v3_hybrid_brep"
+        is_wt_final = bool(s5_diag.get("watertight", False))
+        print(
+            f"   [Stage 5] Hybrid B-Rep ({s5_diag['elapsed_sec']:.2f}s): "
+            f"planes={s5_diag['planes_snapped']}, cyl={s5_diag['cylinders_snapped']}, "
+            f"cone={s5_diag['cones_snapped']}, sph={s5_diag['spheres_snapped']}, "
+            f"bspline={s5_diag['bsplines_snapped']}, free={s5_diag['freeform_patches']} | "
+            f"datums={s5_diag['datums_ortho_locked']} | seams={s5_diag['seam_verts_snapped']} | "
+            f"tris={len(mesh.triangles)} | WT={is_wt_final}"
+        )
+
+        # Align Z-up using first registered Pass-1 table normal & canonicalize metric center (0,0,0)
+        pass1_table_refs = [idx for idx in reg_ids if metas[idx]["pass_id"] == 1 and metas[idx]["has_table"]]
+        if pass1_table_refs:
+            ref_i = pass1_table_refs[0]
+            n_world = T_w_from_cam[ref_i][:3, :3] @ metas[ref_i]["plane_abcd"][:3]
+            n_world /= max(1e-9, float(np.linalg.norm(n_world)))
+            z_target = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            v_cr = np.cross(n_world, z_target)
+            s_cr = float(np.linalg.norm(v_cr))
+            c_dot = float(np.dot(n_world, z_target))
+            if s_cr > 1e-6:
+                vx = np.array([[0.0, -v_cr[2], v_cr[1]], [v_cr[2], 0.0, -v_cr[0]], [-v_cr[1], v_cr[0], 0.0]])
+                R_up = np.eye(3) + vx + (vx @ vx) * ((1.0 - c_dot) / (s_cr * s_cr))
+                mesh.rotate(R_up, center=(0.0, 0.0, 0.0))
+            elif c_dot < -0.99:
+                mesh.rotate(np.diag([1.0, -1.0, -1.0]), center=(0.0, 0.0, 0.0))
+
+        mesh = canonicalize_area_weighted(mesh)
+
+        verts_c = np.asarray(mesh.vertices)
+        extents_mm = ((verts_c.max(axis=0) - verts_c.min(axis=0)) * 1000.0).tolist()
+        os.makedirs(os.path.dirname(os.path.abspath(out_ply)), exist_ok=True)
+        o3d.io.write_triangle_mesh(out_ply, mesh, write_ascii=False)
+
+        peak_vram_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if torch.cuda.is_available() else 0.0
+        elapsed_sec = time.perf_counter() - t0
+        report = {
+            "ok": True,
+            "mode": tsdf_mode,
+            "output_ply": os.path.abspath(out_ply),
+            "num_input_keyframes": n_kf,
+            "num_registered_keyframes": len(reg_ids),
+            "passes_merged": passes_merged,
+            "vertices": len(mesh.vertices),
+            "triangles": len(mesh.triangles),
+            "watertight": is_wt_final,
+            "extents_mm": [round(float(x), 2) for x in extents_mm],
+            "peak_vram_mb": round(float(peak_vram_mb), 1),
+            "elapsed_sec": round(float(elapsed_sec), 2),
+            "tsdf_stage_sec": round(float(time.perf_counter() - t4), 2),
+            "stage3_diag": s3_diag,
+            "stage4_diag": s4_diag,
+            "stage5_diag": s5_diag,
+        }
+        rep_file = report_path or os.path.join(os.path.dirname(os.path.abspath(out_ply)), "smart_scan_report.json")
+        with open(rep_file, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+        print(
+            f"[SmartBuilder-v3] Done in {report['elapsed_sec']:.2f}s | Peak VRAM={report['peak_vram_mb']:.1f} MB | "
+            f"WT={report['watertight']} | Registered={len(reg_ids)}/{n_kf} | Size={report['extents_mm']} mm -> {out_ply}"
+        )
+        return report
 
     # Early Cuboid Gate: for clean planar cuboids (fixed-camera turns OR 2-pass tabletop orbit),
     # solve exact volumetric cuboid pose & multi-view textures before loading SuperPoint+LightGlue.
@@ -4124,6 +4485,10 @@ def main():
     parser.add_argument("--voxel", type=float, default=0.0018, help="TSDF voxel size in meters")
     parser.add_argument("--max-keyframes", type=int, default=30, help="Maximum keyframes to fuse")
     parser.add_argument("--report", default=None, help="Optional output JSON report path")
+    parser.add_argument("--pipeline-version", choices=["v3", "v2"], default="v3",
+                        help="Pipeline generation ('v3' enables Screened Poisson Depth-Normal & topology-safe masks)")
+    parser.add_argument("--target-tris", type=int, default=8000,
+                        help="Target triangle budget for Stage-5 Hybrid B-Rep CAD decimation")
     args = parser.parse_args()
 
     build_smart_multiview_mesh(
@@ -4132,6 +4497,8 @@ def main():
         voxel=args.voxel,
         max_keyframes=args.max_keyframes,
         report_path=args.report,
+        pipeline_version=args.pipeline_version,
+        target_tris=args.target_tris,
     )
 
 

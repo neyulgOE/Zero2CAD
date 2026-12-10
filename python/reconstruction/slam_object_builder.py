@@ -509,8 +509,9 @@ def main():
                         help="Chế độ xoay vật trên tay 360° (bóc da tay YCrCb & Object-Centric masked GLOMAP SfM)")
     parser.add_argument("--sfm-keyframes", type=int, default=90,
                         help="Số keyframe lấy mẫu đều cho GLOMAP Global SfM (mặc định 90)")
-    parser.add_argument("--depth-refiner", type=str, default="promptda", choices=["promptda", "prefilter", "none"],
-                        help="Bộ lọc depth trước TSDF: 'promptda' (Clamped ±5mm trên keyframe), 'prefilter', hoặc 'none'")
+    parser.add_argument("--depth-refiner", type=str, default="promptda",
+                        choices=["poisson_normal", "promptda", "prefilter", "none"],
+                        help="Bộ lọc depth trước TSDF: 'poisson_normal' (Stage 2 Screened Poisson), 'promptda', 'prefilter', hoặc 'none'")
 
     # Bước 4.5: Pose-Guided Multi-View Depth Fusion
     parser.add_argument("--multiview-depth-fusion", action=argparse.BooleanOptionalAction, default=False,
@@ -605,7 +606,7 @@ def main():
 
     # ── 2.5. Input Depth Pre-filtering ───────────────────────────────────────
     dataset_depth_scale = load_depth_scale(args.dataset_dir)
-    raw_depth_np = [d.copy() for d in depth_np] if args.depth_refiner == "promptda" else depth_np
+    raw_depth_np = [d.copy() for d in depth_np] if args.depth_refiner in ("promptda", "poisson_normal") else depth_np
     need_prefilter = (
         args.depth_prefilter
         and (args.depth_refiner == "prefilter" or args.manual_turntable or args.pose_backend == "pgo")
@@ -1159,16 +1160,53 @@ def main():
                           f"rmse={_glc_diag.get('rmse_mm', 'N/A')}mm)")
                 trusted_indices = sorted(list(valid_frames))
 
-        try:
-            with open(report_path, "r", encoding="utf-8") as _rf:
-                _rep = json.load(_rf)
-        except Exception:
-            _rep = {}
-        _rep["trusted_indices"] = trusted_indices
-        _rep["world_verified_indices_after_step7"] = sorted(list(world_verified_indices))
-        _rep["pgo_diagnostics"] = pgo_diagnostics
-        with open(report_path, "w", encoding="utf-8") as _rf:
-            json.dump(_rep, _rf, indent=2)
+        def _sync_tracking_report():
+            try:
+                with open(report_path, "r", encoding="utf-8") as _rf:
+                    _rep_cur = json.load(_rf)
+            except Exception:
+                _rep_cur = {}
+            _rep_cur["trusted_indices"] = sorted(list(world_verified_indices))
+            _rep_cur["world_verified_indices_after_step7"] = sorted(list(world_verified_indices))
+            _rep_cur["pgo_diagnostics"] = pgo_diagnostics
+            with open(report_path, "w", encoding="utf-8") as _rf:
+                json.dump(_rep_cur, _rf, indent=2)
+
+        _sync_tracking_report()
+
+        # ── STEP 8: Progressive CoTracker3 Recovery for low-texture tracking gaps ──
+        if args.cotracker_recovery:
+            _first_tr = min(world_verified_indices) if world_verified_indices else n_frames
+            _missing_masked = [
+                f for f in range(_first_tr + 1, n_frames)
+                if masks[f] is not None and f not in world_verified_indices
+            ]
+            if len(_missing_masked) >= 4:
+                print(f"   -> (STEP 8) Phát hiện {len(_missing_masked)} frames mất dấu có mask hợp lệ -> chạy CoTracker3 Recovery...")
+                for _hop in range(6):
+                    _rec_map = _run_cotracker_recovery(
+                        args.dataset_dir,
+                        args.cotracker_n_points,
+                        args.cotracker_min_inliers,
+                        args.cotracker_inlier_thr_mm / 1000.0,
+                        optimized_poses,
+                    )
+                    _newly_added = [
+                        fidx for fidx in sorted(_rec_map.keys())
+                        if 0 <= fidx < n_frames and masks[fidx] is not None and fidx not in world_verified_indices
+                    ]
+                    if not _newly_added:
+                        break
+                    for _fidx in _newly_added:
+                        optimized_poses[_fidx] = _rec_map[_fidx]
+                        world_verified_indices.add(_fidx)
+                        if "node_degree" in pgo_diagnostics:
+                            pgo_diagnostics["node_degree"][_fidx] = max(
+                                2, int(pgo_diagnostics["node_degree"].get(_fidx, 0))
+                            )
+                    trusted_indices = sorted(list(world_verified_indices))
+                    _sync_tracking_report()
+                    print(f"      [CoTracker3 Hop {_hop + 1}] Khôi phục thêm {len(_newly_added)} frames (tổng trusted={len(trusted_indices)}).")
 
     export_debug_stage(args.dataset_dir, "final_strict_pool",
                        sorted(world_verified_indices) if 'world_verified_indices' in locals() else trusted_indices,
@@ -1241,7 +1279,21 @@ def main():
     # Bước 4.5: Depth Refinement (Clamped-Only PromptDA trên keyframe hoặc Multi-View Fusion)
     fused_depths = {}
     used_promptda = False
-    if args.depth_refiner == "promptda" and len(fuse_indices) >= 1:
+    if args.depth_refiner == "poisson_normal" and len(fuse_indices) >= 1:
+        from depth_normal_integrator import integrate_multiview_depth_normals
+        print(f"4.5. Screened Poisson Depth-Normal Integration (frames={len(fuse_indices)})...")
+        _sp_depths, _, _, _sp_info = integrate_multiview_depth_normals(
+            color_np=color_np,
+            depth_np=raw_depth_np,
+            masks=masks,
+            K=intrinsic.intrinsic_matrix,
+            depth_scale=dataset_depth_scale,
+            valid_indices=fuse_indices,
+        )
+        if _sp_info.get("ok"):
+            fused_depths = {idx: _sp_depths[idx] for idx in fuse_indices if masks[idx] is not None}
+            used_promptda = True
+    elif args.depth_refiner == "promptda" and len(fuse_indices) >= 1:
         from promptda_refiner import refine_depths_promptda_clamped
         print(f"4.5. Clamped-Only PromptDA Depth Refinement (frames={len(fuse_indices)}, clamp=±5mm)...")
         _pda_depths, _pda_info = refine_depths_promptda_clamped(
@@ -1382,8 +1434,12 @@ def main():
 
     print(f"   Done: integrated={integrated} skipped={skipped}")
 
-    # Bước 5.5: GPU Pure Silhouette Carving (tắt mặc định, chỉ bật thủ công cho bàn xoay điện)
-    enable_silhouette_carve = bool(args.voxel_clipping)
+    # Bước 5.5: GPU Pure Silhouette Carving (tự bật cho --manual-turntable khi không truyền cờ, hoặc theo cờ CLI)
+    enable_silhouette_carve = (
+        bool(args.manual_turntable)
+        if args.voxel_clipping is None
+        else bool(args.voxel_clipping)
+    )
     if enable_silhouette_carve:
         from voxel_refiner import carve_tsdf_by_silhouette
         print(f"5.5. GPU Silhouette Carving (K={args.voxel_keyframes}, "

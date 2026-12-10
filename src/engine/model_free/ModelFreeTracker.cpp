@@ -1029,8 +1029,8 @@ ObjectPose ModelFreeTracker::processFrame(const RgbdFrame& frame) {
 
         if (min_angle_deg >= _cfg.map_growth_angle_deg || trans_parallax >= 0.035 || _fused_keyframes < 3) {
             _tsdf.integrateFrame(frame.rgb, frame.depth_z16, fg_mask, intr, _R_co, _t_co);
-            if (_cfg.enable_visual_hull && (_fused_keyframes % 3 == 0)) {
-                _tsdf.carveVisualHull(fg_mask, intr, _R_co, _t_co, 4);
+            if (_cfg.enable_visual_hull) {
+                _tsdf.carveVisualHull(fg_mask, intr, _R_co, _t_co, 4, 2);
             }
             _tsdf.extractSurfaceCloud(_model_pts, _model_normals, &_bbox_min_obj, &_bbox_max_obj, 2);
             _obj_diag_m = std::clamp(cv::norm(_bbox_max_obj - _bbox_min_obj), 0.05, 2.6 * _init_obj_radius_m);

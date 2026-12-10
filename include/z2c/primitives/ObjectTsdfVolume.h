@@ -45,7 +45,8 @@ public:
                         const CameraIntrinsics& intr,
                         const cv::Matx33d& R_cam_from_obj,
                         const cv::Vec3d& t_cam_from_obj,
-                        int bg_margin_px = 3);
+                        int bg_margin_px = 3,
+                        int min_out_views = 1);
 
     // Extracts triangle surface via Marching Cubes / Surface Nets.
     // If color_by_coverage=true, colors multi-angle verified regions emerald green and single-view areas amber.
@@ -80,6 +81,7 @@ private:
     int _act_min_x = 128, _act_min_y = 128, _act_min_z = 128;
     int _act_max_x = -1,  _act_max_y = -1,  _act_max_z = -1;
     std::vector<Voxel> _voxels;
+    std::vector<uint8_t> _carve_counts;
 };
 
 } // namespace z2c

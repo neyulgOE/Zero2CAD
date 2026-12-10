@@ -132,19 +132,17 @@ def load_frame_filenames(dataset_dir):
             return json.load(f).get("filenames", [])
     return []  # Fallback: caller must use sequential filenames
 
-def find_untrusted_windows(trusted_set, total_frames, min_window=8):
+def find_untrusted_windows(trusted_set, total_frames, min_window=4):
     """
-    Find contiguous windows of frames NOT in trusted_set.
-    Expands the window to include at least one trusted frame before (and after if possible)
-    so CoTracker can anchor them.
+    Find the next contiguous untrusted failure window anchored by at least a trusted
+    preceding frame (skips unanchored leading frames before the target enters view).
     """
     untrusted = [f for f in range(total_frames) if f not in trusted_set]
     if not untrusted:
         return []
-        
+
     windows = []
-    rs = untrusted[0]
-    re = untrusted[0]
+    rs = re = untrusted[0]
     for f in untrusted[1:]:
         if f == re + 1:
             re = f
@@ -152,31 +150,31 @@ def find_untrusted_windows(trusted_set, total_frames, min_window=8):
             windows.append((rs, re))
             rs = re = f
     windows.append((rs, re))
-    
+
     expanded = []
     for ws, we in windows:
-        start_anchor = ws
+        if (we - ws + 1) < min_window:
+            continue
+        start_anchor = None
         for i in range(ws - 1, -1, -1):
             if i in trusted_set:
                 start_anchor = i
                 break
+        if start_anchor is None:
+            # Skip unanchored leading frames before first verified SLAM pose
+            continue
+
         end_anchor = we
         for i in range(we + 1, total_frames):
             if i in trusted_set:
                 end_anchor = i
                 break
-        # Remove artificial padding. CoTracker works fine without it, 
-        # and we MUST guarantee start_anchor is actually trusted!
-        if start_anchor not in trusted_set:
-            print(f"   [WARN] start_anchor {start_anchor} is not trusted!")
-        # To avoid pose drift from long tracking chains, cap window to 15 frames.
-        # The outer while-True loop in slam_object_builder.py will call us again
-        # after each hop, progressively recovering the full failure zone.
+
         if end_anchor - start_anchor + 1 > 15:
             end_anchor = start_anchor + 14
-            print(f"   [INFO] Window {start_anchor}-{end_anchor+14} capped to 15 frames (hop-based recovery).")
+            print(f"   [INFO] Window {start_anchor}-{we} capped to 15 frames (hop-based recovery).")
         expanded.append((start_anchor, end_anchor))
-        break  # Process only ONE window per invocation for iterative recovery
+        break  # Process ONE anchored window per invocation for progressive hop recovery
     return expanded
 
 
@@ -376,10 +374,16 @@ def main():
     def get_mask(idx):
         if idx in mask_cache:
             return mask_cache[idx]
-        p = os.path.join(recon_dir, f"{idx:06d}_mask.png")
-        if os.path.exists(p):
-            mask_cache[idx] = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
-            return mask_cache[idx]
+        cands = []
+        if filenames and idx < len(filenames):
+            stem = os.path.splitext(filenames[idx])[0]
+            cands.append(f"{stem}_mask.png")
+        cands.append(f"{idx:06d}_mask.png")
+        for mn in cands:
+            p = os.path.join(recon_dir, mn)
+            if os.path.exists(p):
+                mask_cache[idx] = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+                return mask_cache[idx]
         return None
 
     all_results = []

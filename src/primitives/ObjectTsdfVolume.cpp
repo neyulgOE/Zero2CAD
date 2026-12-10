@@ -18,6 +18,7 @@ void ObjectTsdfVolume::reset(int resolution, double voxel_size_m) {
     _act_min_x = _act_min_y = _act_min_z = _res;
     _act_max_x = _act_max_y = _act_max_z = -1;
     _voxels.assign(static_cast<size_t>(_res) * _res * _res, Voxel{});
+    _carve_counts.assign(static_cast<size_t>(_res) * _res * _res, 0);
 }
 
 int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
@@ -94,6 +95,9 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
                 }
 
                 if (std::abs(sdf) <= 1.5 * _voxel_size_m) {
+                    if (_carve_counts[base + x] > 0) {
+                        --_carve_counts[base + x];
+                    }
                     vox.octant_mask |= oct_flag;
                     if (has_rgb) {
                         const cv::Vec3b c = bgr.at<cv::Vec3b>(v, u); // BGR -> store RGB
@@ -115,7 +119,8 @@ int ObjectTsdfVolume::carveVisualHull(const cv::Mat& fg_mask_u8,
                                       const CameraIntrinsics& intr,
                                       const cv::Matx33d& R_cam_from_obj,
                                       const cv::Vec3d& t_cam_from_obj,
-                                      int bg_margin_px) {
+                                      int bg_margin_px,
+                                      int min_out_views) {
     if (fg_mask_u8.empty() || !intr.valid() || _act_max_x < _act_min_x) return 0;
 
     cv::Mat safe_fg;
@@ -133,6 +138,7 @@ int ObjectTsdfVolume::carveVisualHull(const cv::Mat& fg_mask_u8,
     const double fy = intr.fy;
     const double cx = intr.principalX();
     const double cy = intr.principalY();
+    const int req_views = std::max(1, min_out_views);
 
     const int z0 = std::max(0, _act_min_z - 2), z1 = std::min(_res - 1, _act_max_z + 2);
     const int y0 = std::max(0, _act_min_y - 2), y1 = std::min(_res - 1, _act_max_y + 2);
@@ -146,7 +152,8 @@ int ObjectTsdfVolume::carveVisualHull(const cv::Mat& fg_mask_u8,
             const double py = (y + 0.5) * _voxel_size_m - _half_extent_m;
             size_t base = (static_cast<size_t>(z) * _res + static_cast<size_t>(y)) * _res;
             for (int x = x0; x <= x1; ++x) {
-                Voxel& vox = _voxels[base + x];
+                const size_t v_idx = base + static_cast<size_t>(x);
+                Voxel& vox = _voxels[v_idx];
                 if (vox.weight == 0 || vox.tsdf >= 8192) continue;
 
                 const double px = (x + 0.5) * _voxel_size_m - _half_extent_m;
@@ -155,8 +162,15 @@ int ObjectTsdfVolume::carveVisualHull(const cv::Mat& fg_mask_u8,
                 const int u = static_cast<int>(std::round(pc[0] * fx / pc[2] + cx));
                 const int v = static_cast<int>(std::round(pc[1] * fy / pc[2] + cy));
                 if (u >= 0 && u < W && v >= 0 && v < H && safe_fg.at<uint8_t>(v, u) == 0) {
-                    vox.tsdf = 32767;
-                    ++carved;
+                    uint8_t cnt = _carve_counts[v_idx];
+                    if (cnt < 250) {
+                        cnt = static_cast<uint8_t>(cnt + 1);
+                        _carve_counts[v_idx] = cnt;
+                    }
+                    if (static_cast<int>(cnt) >= req_views) {
+                        vox.tsdf = 32767;
+                        ++carved;
+                    }
                 }
             }
         }
@@ -193,6 +207,27 @@ CanonicalMesh ObjectTsdfVolume::extractMesh(bool color_by_coverage, uint16_t min
         {0, 4}, {1, 5}, {2, 6}, {3, 7}
     };
 
+    auto sampleGrad = [&](int gx, int gy, int gz) -> cv::Vec3d {
+        const int xm = std::max(0, gx - 1), xp = std::min(_res - 1, gx + 1);
+        const int ym = std::max(0, gy - 1), yp = std::min(_res - 1, gy + 1);
+        const int zm = std::max(0, gz - 1), zp = std::min(_res - 1, gz + 1);
+        const Voxel& vc = _voxels[idx(gx, gy, gz)];
+        const double dc = static_cast<double>(vc.tsdf);
+        const Voxel& vxm = _voxels[idx(xm, gy, gz)], &vxp = _voxels[idx(xp, gy, gz)];
+        const Voxel& vym = _voxels[idx(gx, ym, gz)], &vyp = _voxels[idx(gx, yp, gz)];
+        const Voxel& vzm = _voxels[idx(gx, gy, zm)], &vzp = _voxels[idx(gx, gy, zp)];
+
+        const double dx = ((vxp.weight > 0 ? static_cast<double>(vxp.tsdf) : dc) -
+                           (vxm.weight > 0 ? static_cast<double>(vxm.tsdf) : dc)) / std::max(1, xp - xm);
+        const double dy = ((vyp.weight > 0 ? static_cast<double>(vyp.tsdf) : dc) -
+                           (vym.weight > 0 ? static_cast<double>(vym.tsdf) : dc)) / std::max(1, yp - ym);
+        const double dz = ((vzp.weight > 0 ? static_cast<double>(vzp.tsdf) : dc) -
+                           (vzm.weight > 0 ? static_cast<double>(vzm.tsdf) : dc)) / std::max(1, zp - zm);
+        const cv::Vec3d g(dx, dy, dz);
+        const double gn = cv::norm(g);
+        return (gn > 1e-6) ? (g * (1.0 / gn)) : cv::Vec3d(0.0, 0.0, 0.0);
+    };
+
     for (int z = z0; z <= z1; ++z) {
         for (int y = y0; y <= y1; ++y) {
             for (int x = x0; x <= x1; ++x) {
@@ -221,28 +256,77 @@ CanonicalMesh ObjectTsdfVolume::extractMesh(bool color_by_coverage, uint16_t min
                 }
                 if (!all_valid || neg_cnt == 0 || pos_cnt == 0) continue;
 
+                cv::Vec3d corner_grads[8];
+                for (int c = 0; c < 8; ++c) {
+                    corner_grads[c] = sampleGrad(x + kCornerOff[c][0],
+                                                 y + kCornerOff[c][1],
+                                                 z + kCornerOff[c][2]);
+                }
+
+                cv::Vec3d edge_pts[12];
+                cv::Vec3d edge_nrms[12];
                 cv::Vec3d p_sum(0.0, 0.0, 0.0);
                 int cross_cnt = 0;
                 for (const auto& e : kCellEdges) {
                     const int c0 = e[0];
                     const int c1 = e[1];
                     if ((d[c0] < 0.0f) != (d[c1] < 0.0f)) {
-                        const double t_alpha = d[c0] / (d[c0] - d[c1] + 1e-12f);
+                        const double denom = static_cast<double>(d[c0]) - static_cast<double>(d[c1]);
+                        const double t_alpha = (std::abs(denom) > 1e-12)
+                                                   ? std::clamp(static_cast<double>(d[c0]) / denom, 0.0, 1.0)
+                                                   : 0.5;
                         const cv::Vec3d p0 = voxelCenterObj(x + kCornerOff[c0][0],
                                                             y + kCornerOff[c0][1],
                                                             z + kCornerOff[c0][2]);
                         const cv::Vec3d p1 = voxelCenterObj(x + kCornerOff[c1][0],
                                                             y + kCornerOff[c1][1],
                                                             z + kCornerOff[c1][2]);
-                        p_sum += p0 + t_alpha * (p1 - p0);
+                        const cv::Vec3d pe = p0 + t_alpha * (p1 - p0);
+                        cv::Vec3d ne = (1.0 - t_alpha) * corner_grads[c0] + t_alpha * corner_grads[c1];
+                        const double nn = cv::norm(ne);
+                        if (nn > 1e-6) ne *= (1.0 / nn);
+
+                        edge_pts[cross_cnt] = pe;
+                        edge_nrms[cross_cnt] = ne;
+                        p_sum += pe;
                         ++cross_cnt;
                     }
                 }
                 if (cross_cnt == 0) continue;
 
+                const cv::Vec3d mass_pt = p_sum * (1.0 / static_cast<double>(cross_cnt));
+                constexpr double kLambdaQef = 0.06;
+                cv::Matx33d A_qef(kLambdaQef, 0.0, 0.0,
+                                  0.0, kLambdaQef, 0.0,
+                                  0.0, 0.0, kLambdaQef);
+                cv::Vec3d b_qef(0.0, 0.0, 0.0);
+
+                for (int k = 0; k < cross_cnt; ++k) {
+                    const cv::Vec3d& ne = edge_nrms[k];
+                    if (ne.dot(ne) < 0.25) continue;
+                    const double rhs = ne.dot(edge_pts[k] - mass_pt);
+                    for (int r = 0; r < 3; ++r) {
+                        b_qef[r] += ne[r] * rhs;
+                        for (int c = 0; c < 3; ++c) {
+                            A_qef(r, c) += ne[r] * ne[c];
+                        }
+                    }
+                }
+
+                cv::Vec3d dx_qef(0.0, 0.0, 0.0);
+                cv::Vec3d v_opt = mass_pt;
+                if (cv::solve(A_qef, b_qef, dx_qef, cv::DECOMP_CHOLESKY)) {
+                    const cv::Vec3d c_min = voxelCenterObj(x, y, z);
+                    const cv::Vec3d c_max = voxelCenterObj(x + 1, y + 1, z + 1);
+                    const double pad = 0.15 * _voxel_size_m;
+                    for (int a = 0; a < 3; ++a) {
+                        v_opt[a] = std::clamp(mass_pt[a] + dx_qef[a], c_min[a] - pad, c_max[a] + pad);
+                    }
+                }
+
                 const int vid = static_cast<int>(mesh.vertices.size());
                 cell_vert_id[subIdx(x, y, z)] = vid;
-                mesh.vertices.push_back(p_sum * (1.0 / cross_cnt));
+                mesh.vertices.push_back(v_opt);
 
                 if (color_by_coverage) {
                     const int oct_views = __builtin_popcount(oct_union);

@@ -796,7 +796,7 @@ SmartKeyframeCollector::SegmentationResult SmartKeyframeCollector::segmentZeroCl
         }
     }
 
-    // Morphological close + internal depth-dropout hole fill
+    // Morphological close + topology-safe depth/Lab-verified hole fill (preserves through-holes!)
     cv::morphologyEx(best_half, best_half, cv::MORPH_CLOSE,
                      cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
     {
@@ -808,7 +808,115 @@ SmartKeyframeCollector::SegmentationResult SmartKeyframeCollector::segmentZeroCl
         cv::Mat holes = inv(cv::Rect(1, 1, hw, hh));
         const int hole_px = cv::countNonZero(holes);
         if (hole_px > 0 && hole_px < static_cast<int>(0.35 * best_cluster.size())) {
-            cv::bitwise_or(best_half, holes, best_half);
+            cv::Mat small_lab;
+            cv::cvtColor(small_bgr, small_lab, cv::COLOR_BGR2Lab);
+
+            cv::Mat ext_dil, ext_in, ext_ring;
+            cv::dilate(best_half, ext_dil, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(15, 15)));
+            cv::dilate(best_half, ext_in, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+            cv::subtract(ext_dil, ext_in, ext_ring);
+            const cv::Scalar bg_lab_mean = (cv::countNonZero(ext_ring) >= 20)
+                                               ? cv::mean(small_lab, ext_ring)
+                                               : cv::Scalar(128, 128, 128);
+
+            cv::Mat hole_labels;
+            const int n_hcomp = cv::connectedComponents(holes, hole_labels, 8, CV_32S);
+            const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+
+            for (int hid = 1; hid < n_hcomp; ++hid) {
+                cv::Mat h_mask = (hole_labels == hid);
+                const int h_area = cv::countNonZero(h_mask);
+                if (h_area <= 0) continue;
+                if (h_area <= 5) {
+                    best_half.setTo(255, h_mask);
+                    continue;
+                }
+
+                cv::Mat h_dil, h_ring;
+                cv::dilate(h_mask, h_dil, k5);
+                cv::bitwise_and(h_dil, best_half, h_ring);
+
+                std::vector<double> ring_zs, ring_hs;
+                ring_zs.reserve(128);
+                ring_hs.reserve(128);
+                for (int y = 0; y < hh; ++y) {
+                    const uint8_t* rrow = h_ring.ptr<uint8_t>(y);
+                    const uint16_t* drow = small_depth.ptr<uint16_t>(y);
+                    const auto* prow = pts_3d.ptr<cv::Vec3f>(y);
+                    const uint8_t* vrow = valid_depth.ptr<uint8_t>(y);
+                    for (int x = 0; x < hw; ++x) {
+                        if (!rrow[x]) continue;
+                        const double rz = intr.compensateDepthM(static_cast<double>(drow[x]) * dscale);
+                        if (rz >= 0.10 && rz <= 1.25) {
+                            ring_zs.push_back(rz);
+                            if (has_table && vrow[x]) {
+                                const cv::Vec3f& p3 = prow[x];
+                                ring_hs.push_back(plane_abcd[0] * p3[0] + plane_abcd[1] * p3[1] +
+                                                  plane_abcd[2] * p3[2] + plane_abcd[3]);
+                            }
+                        }
+                    }
+                }
+                if (ring_zs.empty()) continue;
+                std::nth_element(ring_zs.begin(), ring_zs.begin() + ring_zs.size() / 2, ring_zs.end());
+                const double z_ring_med = ring_zs[ring_zs.size() / 2];
+                double h_ring_p25 = 0.02;
+                if (!ring_hs.empty()) {
+                    const size_t idx25 = ring_hs.size() / 4;
+                    std::nth_element(ring_hs.begin(), ring_hs.begin() + idx25, ring_hs.end());
+                    h_ring_p25 = ring_hs[idx25];
+                }
+
+                int zero_ir_px = 0, far_bg_px = 0, near_surf_px = 0, table_hit_px = 0;
+                for (int y = 0; y < hh; ++y) {
+                    const uint8_t* hrow = h_mask.ptr<uint8_t>(y);
+                    const uint16_t* drow = small_depth.ptr<uint16_t>(y);
+                    const auto* prow = pts_3d.ptr<cv::Vec3f>(y);
+                    const uint8_t* vrow = valid_depth.ptr<uint8_t>(y);
+                    for (int x = 0; x < hw; ++x) {
+                        if (!hrow[x]) continue;
+                        const double rz = intr.compensateDepthM(static_cast<double>(drow[x]) * dscale);
+                        if (rz <= 0.05) {
+                            ++zero_ir_px;
+                        } else if (rz > z_ring_med + 0.025) {
+                            ++far_bg_px;
+                        } else if (std::abs(rz - z_ring_med) <= 0.022) {
+                            ++near_surf_px;
+                        }
+                        if (has_table && vrow[x]) {
+                            const cv::Vec3f& p3 = prow[x];
+                            const double ht = plane_abcd[0] * p3[0] + plane_abcd[1] * p3[1] +
+                                              plane_abcd[2] * p3[2] + plane_abcd[3];
+                            if (std::abs(ht) < 0.0028) {
+                                ++table_hit_px;
+                            }
+                        }
+                    }
+                }
+
+                const cv::Scalar hole_lab = cv::mean(small_lab, h_mask);
+                const cv::Scalar ring_lab = (cv::countNonZero(h_ring) > 0)
+                                                ? cv::mean(small_lab, h_ring)
+                                                : hole_lab;
+                const double d_bg = std::hypot(hole_lab[1] - bg_lab_mean[1], hole_lab[2] - bg_lab_mean[2]) +
+                                    0.5 * std::abs(hole_lab[0] - bg_lab_mean[0]);
+                const double d_obj = std::hypot(hole_lab[1] - ring_lab[1], hole_lab[2] - ring_lab[2]) +
+                                     0.5 * std::abs(hole_lab[0] - ring_lab[0]);
+
+                const bool is_far_through = (far_bg_px * 4 >= h_area);
+                const bool is_table_through = has_table && (table_hit_px * 5 >= h_area * 2) &&
+                                              (h_ring_p25 >= 0.011 || (d_bg < 14.0 && d_bg + 4.0 < d_obj));
+                const bool is_sky_through = (zero_ir_px * 2 >= h_area) &&
+                                            (hole_lab[0] > 55.0 && hole_lab[0] < 235.0) &&
+                                            (d_bg < 12.0 && d_bg + 6.0 < d_obj);
+
+                if (is_far_through || is_table_through || is_sky_through) {
+                    continue; // Keep genuine through-hole open (mug handle, ring, bracket cutout)
+                }
+                if (near_surf_px * 2 >= h_area || zero_ir_px * 2 >= h_area) {
+                    best_half.setTo(255, h_mask);
+                }
+            }
         }
     }
 
@@ -1538,41 +1646,53 @@ bool SmartKeyframeCollector::detectAxisymmetricLowTexture(const cv::Mat& gray,
     std::vector<double> d_perp, radii;
     d_perp.reserve(nsamps.size());
     radii.reserve(nsamps.size());
-    double mean_h = 0.0, mean_r = 0.0;
+    constexpr int kNumSlices = 8;
+    const double h_min_s = 0.15 * H_obj;
+    const double h_span_s = std::max(0.010, 0.70 * H_obj);
+    std::array<std::vector<double>, kNumSlices> slice_radii;
+
     for (const auto& s : nsamps) {
         const double dx = s.px - cx_0;
         const double dy = s.py - cy_0;
         d_perp.push_back(std::abs(s.tx * dx + s.ty * dy));
         const double r = std::hypot(dx, dy);
         radii.push_back(r);
-        mean_h += s.hz;
-        mean_r += r;
+        const int bi = std::clamp(
+            static_cast<int>(std::floor((s.hz - h_min_s) / h_span_s * kNumSlices)),
+            0, kNumSlices - 1);
+        slice_radii[bi].push_back(r);
     }
-    const double inv_n = 1.0 / static_cast<double>(nsamps.size());
-    mean_h *= inv_n;
-    mean_r *= inv_n;
-    double var_h = 0.0, cov_hr = 0.0;
-    for (size_t k = 0; k < nsamps.size(); ++k) {
-        const double dh = nsamps[k].hz - mean_h;
-        var_h += dh * dh;
-        cov_hr += dh * (radii[k] - mean_r);
+
+    std::vector<double> slice_rmses;
+    slice_rmses.reserve(kNumSlices);
+    for (int bi = 0; bi < kNumSlices; ++bi) {
+        auto& sr = slice_radii[bi];
+        if (sr.size() < 6) continue;
+        const size_t smid = sr.size() / 2;
+        std::nth_element(sr.begin(), sr.begin() + smid, sr.end());
+        const double r_smed = sr[smid];
+        double sq_sum = 0.0;
+        for (double rv : sr) {
+            const double dr = rv - r_smed;
+            sq_sum += dr * dr;
+        }
+        slice_rmses.push_back(std::sqrt(sq_sum / static_cast<double>(sr.size())));
     }
-    const double slope = (var_h > 1e-9) ? (cov_hr / var_h) : 0.0;
-    const double intercept = mean_r - slope * mean_h;
-    double cone_sq = 0.0;
-    for (size_t k = 0; k < nsamps.size(); ++k) {
-        const double err = radii[k] - (slope * nsamps[k].hz + intercept);
-        cone_sq += err * err;
-    }
-    const double cone_rmse = std::sqrt(cone_sq * inv_n);
+    const int min_req_slices = (H_obj < 0.045) ? 2 : 3;
+    if (static_cast<int>(slice_rmses.size()) < min_req_slices) return false;
+
+    std::sort(slice_rmses.begin(), slice_rmses.end());
+    const double med_slice_rmse = slice_rmses[slice_rmses.size() / 2];
+    const double p85_slice_rmse = slice_rmses[std::min(slice_rmses.size() - 1, (slice_rmses.size() * 85) / 100)];
 
     const size_t mid = d_perp.size() / 2;
     std::nth_element(d_perp.begin(), d_perp.begin() + mid, d_perp.end());
     std::nth_element(radii.begin(), radii.begin() + mid, radii.end());
     const double r_med = radii[mid];
-    if (r_med < 0.012 || r_med > 0.15) return false;
+    if (r_med < 0.012 || r_med > 0.16) return false;
     return (d_perp[mid] <= std::max(0.0046, 0.16 * r_med)) &&
-           (cone_rmse <= std::max(0.0030, 0.095 * r_med));
+           (med_slice_rmse <= std::max(0.0028, 0.075 * r_med)) &&
+           (p85_slice_rmse <= std::max(0.0038, 0.105 * r_med));
 }
 
 void SmartKeyframeCollector::writeIntrinsicsLocked(const CameraIntrinsics& intr) const {
@@ -1960,18 +2080,28 @@ SmartFrameStatus SmartKeyframeCollector::processFrame(const RgbdFrame& frame) {
                 gray, frame.depth_z16, seg.fg_mask_full, frame.intrinsics, seg.has_table,
                 seg.plane_abcd, (seg.median_depth_m > 0.10) ? seg.median_depth_m : 0.35, seg.vis_centroid_cam);
 
-            double s_app = (!app_sig.empty()) ? (1.0 - max_app_sim) / 0.19 : 0.0;
-            double s_geom = (!geom_sig.empty()) ? (1.0 - max_geom_sim) / 0.18 : 0.0;
+            const double s_app_raw = (!app_sig.empty()) ? (1.0 - max_app_sim) / 0.19 : 0.0;
+            const double s_geom_raw = (!geom_sig.empty()) ? (1.0 - max_geom_sim) / 0.18 : 0.0;
+            double s_app = s_app_raw;
+            double s_geom = s_geom_raw;
             const double s_fg = mres.fg_kabsch_ok ? std::max(mres.fg_rot_deg / 16.0, mres.fg_trans_m / 0.040) : 0.0;
             const double s_bg = mres.bg_kabsch_ok ? std::max(mres.bg_rot_deg / 16.0, mres.bg_trans_m / 0.045) : 0.0;
-            // Static-object ORB veto: suppress light/mask jitter duplicates when 3D keypoints agree object hasn't rotated
-            // (never veto distinct solid color / texture faces where appearance similarity is genuinely low).
+
+            const bool protrusion_revealed =
+                (active_count >= 1 && _ref_obj_max_xy_m > 0.015 && !hand_blocking &&
+                 (_ever_axisym_p1 || !mres.fg_kabsch_ok || mres.fg_rot_deg >= 12.0) &&
+                 curr_max_xy > _ref_obj_max_xy_m * 1.12);
+
+            // Static-object ORB veto: suppress light/mask jitter duplicates, but never suppress
+            // a rear handle/spout rotating into the silhouette or novel rear face graphics!
             const bool orb_static_veto =
+                !protrusion_revealed &&
                 mres.fg_kabsch_ok && mres.fg_inliers >= 6 &&
                 (!mres.bg_kabsch_ok || mres.bg_rot_deg < 6.0) &&
                 mres.fg_rot_deg < 12.0 && mres.fg_trans_m < 0.025 &&
                 !mres.coaster_kabsch_ok &&
                 (app_sig.empty() || max_app_sim >= 0.65);
+
             const double s_turn = (mres.fg_turnover && !orb_static_veto &&
                                    (app_sig.empty() || max_app_sim < 0.84) &&
                                    (geom_sig.empty() || max_geom_sim < 0.88))
@@ -1979,18 +2109,27 @@ SmartFrameStatus SmartKeyframeCollector::processFrame(const RgbdFrame& frame) {
                                       : 0.0;
             const double s_obb = (!orb_static_veto && obb_rotated && (geom_sig.empty() || max_geom_sim < 0.965)) ? (obb_axis_deg / 18.0) : 0.0;
             const double s_coast = mres.coaster_kabsch_ok ? (mres.coaster_rot_deg / 16.0) : 0.0;
+            const double s_prot = protrusion_revealed ? 1.15 : 0.0;
 
             if (orb_static_veto) {
                 s_app = std::min(s_app, 0.75);
                 s_geom = std::min(s_geom, 0.75);
             }
 
-            st.novelty_score = std::clamp(std::max({s_app, s_geom, s_fg, s_bg, s_turn, s_obb, s_coast}), 0.0, 2.0);
+            st.novelty_score = std::clamp(std::max({s_app, s_geom, s_fg, s_bg, s_turn, s_obb, s_coast, s_prot}), 0.0, 2.0);
             is_distinct = (st.novelty_score >= 0.80);
             accept_novel = manual_accepted ? true : (st.novelty_score >= 1.0);
+
+            const bool hidden_feature_revealed =
+                protrusion_revealed || (!orb_static_veto && (s_geom_raw >= 1.10 || s_app_raw >= 1.15));
+            if (hidden_feature_revealed && _active_pass == 1) {
+                _ever_axisym_p1 = false;
+                st.axisymmetric_low_texture = false;
+            }
             if (!manual_accepted && _active_pass == 1 && st.axisymmetric_low_texture &&
                 active_count >= 1 && !mres.coaster_kabsch_ok &&
-                (!mres.bg_kabsch_ok || mres.bg_rot_deg < 14.0)) {
+                (!mres.bg_kabsch_ok || mres.bg_rot_deg < 14.0) &&
+                !hidden_feature_revealed) {
                 accept_novel = false;
             }
         }
@@ -2004,7 +2143,7 @@ SmartFrameStatus SmartKeyframeCollector::processFrame(const RgbdFrame& frame) {
             st.gate_reason = "🔄 Lượt 2 (Lật đáy): Hãy lật ngửa hoặc đặt nghiêng vật lộ mặt đáy/lòng rỗng rồi rút tay ra!";
         } else if (st.axisymmetric_low_texture && active_count >= 1) {
             if (_active_pass == 1) {
-                st.gate_reason = "🔵 Vật tròn xoay ít họa tiết: Lượt 1 đã đủ biên dạng — bấm [Lật Đáy] để quét đáy hoặc [Ghép & Đúc Mesh]!";
+                st.gate_reason = "🔵 Vật tròn xoay ít họa tiết: Xoay thử 1 vòng kiểm tra quai/nhãn khuất, hoặc bấm [Lật Đáy] / [Ghép & Đúc Mesh]!";
             } else {
                 st.gate_reason = "🔵 Vật tròn xoay ít họa tiết: Đã đủ Lượt 1 & Mặt đáy — bấm [Ghép & Đúc Mesh] ngay!";
             }

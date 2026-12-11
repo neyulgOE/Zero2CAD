@@ -964,6 +964,27 @@ def detect_and_solve_cuboid(
         cam_poses_in_canon, color_np, depth_np, masks, hand_ratios, K, depth_scale,
     )
 
+    from scipy.spatial import cKDTree
+    v_canon = np.asarray(mesh.vertices, dtype=np.float64)
+    per_view_res_mm: Dict[str, float] = {}
+    mesh_obs_cov = 0.0
+    if len(v_canon) > 0:
+        tree_mesh = cKDTree(v_canon)
+        obs_hit = np.zeros(len(v_canon), dtype=bool)
+        for i in sorted(S_map.keys()):
+            pts_i = analyses[i]["P"]
+            if len(pts_i) == 0:
+                continue
+            step_i = max(1, len(pts_i) // 600)
+            pts_sub = pts_i[::step_i]
+            T_w_c = poses_c2w[i]
+            pts_w = pts_sub @ T_w_c[:3, :3].T + T_w_c[:3, 3]
+            dists, _ = tree_mesh.query(pts_w)
+            per_view_res_mm[str(i)] = round(float(np.median(dists) * 1000.0), 2)
+            d_v, _ = cKDTree(pts_w).query(v_canon, distance_upper_bound=0.008)
+            obs_hit |= np.isfinite(d_v)
+        mesh_obs_cov = round(float(np.mean(obs_hit)), 4)
+
     # Rotate canonical mesh so observed tabletop normal (if available) points along +Z up cleanly
     tbl_refs = [i for i in S_map.keys() if metas[i].get("has_table", False)]
     if tbl_refs:
@@ -988,5 +1009,7 @@ def detect_and_solve_cuboid(
         "num_registered_keyframes": len(S_map),
         "registered_indices": sorted(S_map.keys()),
         "faces_observed": sorted(canon_faces.keys()),
+        "per_view_residual_mm": per_view_res_mm,
+        "mesh_observed_coverage": mesh_obs_cov,
     }
     return mesh, info

@@ -34,14 +34,17 @@ class DepthPreFilter:
         self.depth_min_mm = float(depth_min_mm)
         self.depth_max_mm = float(depth_max_mm)
 
-    def process_frame(self, depth_raw, mask=None, fx=386.65, fy=386.65, cx=326.09, cy=240.78):
+    def process_frame(self, depth_raw, mask=None, fx=386.65, fy=386.65, cx=326.09, cy=240.78, depth_scale: float = 1000.0):
         """
-        Xử lý 1 frame depth (đơn vị mm, uint16 hoặc float32).
+        Xử lý 1 frame depth (trả về cùng đơn vị/dtype gốc theo depth_scale).
         Nếu truyền `mask` (từ SAM2), tính năng Gap Filling sẽ lấp kín các lỗ thủng
         cục bộ (depth=0 do vùng màu đen hấp thụ IR) bên trong vật thể.
         """
+        if depth_scale <= 0.0 or not np.isfinite(depth_scale):
+            raise ValueError(f"Invalid depth_scale={depth_scale}")
         orig_dtype = depth_raw.dtype
-        d = depth_raw.astype(np.float32).copy()
+        mm_per_unit = np.float32(1000.0 / float(depth_scale))
+        d = depth_raw.astype(np.float32) * mm_per_unit
 
         # ── 1. Depth Range Gate (Depth Lower / Upper Limit) ─────────────────
         valid = (d >= self.depth_min_mm) & (d <= self.depth_max_mm)
@@ -89,9 +92,10 @@ class DepthPreFilter:
             min_island_px = {1: 25, 2: 60, 3: 120}.get(self.outlier_removal_level, 60)
             d = self._remove_small_depth_islands(d, min_island_px)
 
+        d_out = d / mm_per_unit
         if orig_dtype == np.uint16:
-            return np.clip(np.round(d), 0, 65535).astype(np.uint16)
-        return d
+            return np.clip(np.round(d_out), 0, 65535).astype(np.uint16)
+        return d_out.astype(orig_dtype if np.issubdtype(orig_dtype, np.floating) else np.float32)
 
     def _fill_internal_gaps(self, d, mask, max_radius=7):
         """

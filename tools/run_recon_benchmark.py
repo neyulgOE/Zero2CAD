@@ -58,11 +58,14 @@ def _min_obb_extent_mm(path: str):
 
 def run_session(sess: dict, out_dir: str, pipeline_version: str, python_exe: str):
     out_ply = os.path.join(out_dir, f"{sess['name']}.ply")
-    if os.path.exists(out_ply):
-        os.remove(out_ply)
+    report_json = os.path.join(out_dir, f"{sess['name']}_report.json")
+    for stale in (out_ply, report_json):
+        if os.path.exists(stale):
+            os.remove(stale)
     log_path = os.path.join(out_dir, f"{sess['name']}.log")
     cmd = [python_exe, os.path.join(ROOT, "python", "reconstruction", "smart_multiview_builder.py"),
-           _abs(sess["session_dir"]), "--output", out_ply, "--pipeline-version", pipeline_version] + STUDIO_ARGS
+           _abs(sess["session_dir"]), "--output", out_ply, "--report", report_json,
+           "--pipeline-version", pipeline_version] + STUDIO_ARGS
     t0 = time.perf_counter()
     proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     elapsed = time.perf_counter() - t0
@@ -89,6 +92,17 @@ def score(sess: dict, out_ply: str):
     if not obb_ext:
         return {"error": "unable to compute mesh OBB extents"}
     res["min_obb_extent_mm"] = [round(x, 1) for x in obb_ext]
+
+    rep_path = out_ply[:-4] + "_report.json" if out_ply.endswith(".ply") else out_ply + "_report.json"
+    if os.path.isfile(rep_path):
+        try:
+            with open(rep_path, "r", encoding="utf-8") as rf:
+                rep = json.load(rf)
+            for k in ("quality_status", "quality_reasons", "registration_ratio", "passes_merged", "median_view_residual_mm"):
+                if k in rep:
+                    res[k] = rep[k]
+        except Exception:
+            pass
 
     if sess.get("cad"):
         cad_pts, _ = ev.load_points(_abs(sess["cad"]), sess.get("cad_unit", "mm"))
@@ -166,17 +180,37 @@ def compare(cur: dict, base: dict, expected_names: Optional[List[str]] = None):
             continue
 
         verdict = "="
+        extent_label = f"extent_err {ex_b} -> {ex_c}"
         if ch_c is not None and ch_b is not None:
             if ch_c > ch_b + MAX_CHAMFER_REGRESSION_MM:
                 verdict, ok = "REGRESSION(chamfer)", False
             elif ch_c < ch_b - MAX_CHAMFER_REGRESSION_MM:
                 verdict = "better"
-        if ex_c is not None and ex_b is not None:
+        if (
+            sc_b.get("watertight") is False
+            and sc_c.get("watertight") is False
+            and sc_b.get("min_obb_extent_mm")
+            and sc_c.get("min_obb_extent_mm")
+        ):
+            obb_b = np.asarray(sorted(sc_b["min_obb_extent_mm"]), dtype=np.float64)
+            obb_c = np.asarray(sorted(sc_c["min_obb_extent_mm"]), dtype=np.float64)
+            mean_shrink = float(np.mean(obb_b - obb_c))
+            max_axis_shrink = float(np.max(obb_b - obb_c))
+            if mean_shrink > MAX_EXTENT_REGRESSION_MM or max_axis_shrink > 2.0 * MAX_EXTENT_REGRESSION_MM:
+                verdict, ok = "REGRESSION(extent_obb)", False
+            elif mean_shrink < -MAX_EXTENT_REGRESSION_MM and verdict == "=":
+                verdict = "better"
+            extent_label = f"min_obb {np.round(obb_b, 1).tolist()} -> {np.round(obb_c, 1).tolist()}"
+        elif ex_c is not None and ex_b is not None:
             if ex_c > ex_b + MAX_EXTENT_REGRESSION_MM:
                 verdict, ok = "REGRESSION(extent)", False
             elif ex_c < ex_b - MAX_EXTENT_REGRESSION_MM and verdict == "=":
                 verdict = "better"
-        lines.append(f"{name:18s} chamfer {ch_b} -> {ch_c} | extent_err {ex_b} -> {ex_c} | {verdict}")
+        if sc_b.get("watertight") is True and sc_c.get("watertight") is False:
+            verdict, ok = "REGRESSION(non-watertight)", False
+        if sc_b.get("quality_status") == "complete" and sc_c.get("quality_status") not in (None, "complete"):
+            verdict, ok = "REGRESSION(quality_status)", False
+        lines.append(f"{name:18s} chamfer {ch_b} -> {ch_c} | {extent_label} | {verdict}")
     return ok, lines
 
 

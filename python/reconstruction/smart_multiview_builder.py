@@ -460,6 +460,21 @@ def _load_intrinsics(session_dir: str, allow_default: bool = False):
     return intr_o3d, intr_o3d.intrinsic_matrix.copy(), depth_scale
 
 
+def _validate_loaded_rgbd_pair(bgr: Optional[np.ndarray], dep: Optional[np.ndarray], src_label: str) -> None:
+    if bgr is None or bgr.ndim != 3 or bgr.shape[2] != 3 or bgr.dtype != np.uint8:
+        raise ValueError(f"Invalid or unreadable RGB image '{src_label}'.")
+    if dep is None or dep.ndim != 2 or dep.dtype not in (np.uint16, np.float32, np.float64):
+        dt_desc = "None" if dep is None else f"shape={dep.shape}, dtype={dep.dtype}"
+        raise ValueError(f"Invalid or unsupported depth image '{src_label}' ({dt_desc}); expected 2D uint16/float32.")
+    if bgr.shape[:2] != dep.shape[:2]:
+        raise ValueError(
+            f"RGB/depth shape mismatch for '{src_label}': rgb={bgr.shape[:2]} vs depth={dep.shape[:2]}."
+        )
+    valid_d = np.isfinite(dep) & (dep > 0)
+    if int(np.count_nonzero(valid_d)) < 50:
+        raise ValueError(f"Depth frame '{src_label}' has fewer than 50 valid positive pixels.")
+
+
 def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: float, max_keyframes: int):
     rgb_dir = os.path.join(session_dir, "rgb")
     depth_dir = os.path.join(session_dir, "depth_raw")
@@ -471,23 +486,46 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
         with open(manifest_path, encoding="utf-8") as f:
             man = json.load(f)
         entries = man.get("keyframes", [])
+        if not isinstance(entries, list) or len(entries) == 0:
+            raise RuntimeError(f"Manifest '{manifest_path}' contains no keyframes.")
+        declared_passes = sorted({int(e.get("pass_id", 1)) for e in entries})
         if max_keyframes > 0 and len(entries) > max_keyframes:
-            idx_sel = np.linspace(0, len(entries) - 1, max_keyframes).round().astype(int)
-            entries = [entries[i] for i in np.unique(idx_sel)]
+            idx_sel = set(int(i) for i in np.unique(np.linspace(0, len(entries) - 1, max_keyframes).round().astype(int)))
+            # Ensure downsampling never drops an entire pass declared in smart_manifest.json
+            sel_passes = {int(entries[i].get("pass_id", 1)) for i in idx_sel}
+            missing_p = [p for p in declared_passes if p not in sel_passes]
+            if missing_p:
+                by_pass_counts: Dict[int, List[int]] = {}
+                for ii in sorted(idx_sel):
+                    by_pass_counts.setdefault(int(entries[ii].get("pass_id", 1)), []).append(ii)
+                for p in missing_p:
+                    p_indices = [ii for ii, ent in enumerate(entries) if int(ent.get("pass_id", 1)) == p]
+                    if p_indices:
+                        donor_p = max(by_pass_counts.keys(), key=lambda kp: len(by_pass_counts[kp]))
+                        if len(by_pass_counts[donor_p]) > 1:
+                            drop_idx = by_pass_counts[donor_p].pop(len(by_pass_counts[donor_p]) // 2)
+                            idx_sel.remove(drop_idx)
+                        pick = p_indices[len(p_indices) // 2]
+                        idx_sel.add(pick)
+                        by_pass_counts.setdefault(p, []).append(pick)
+            entries = [entries[i] for i in sorted(idx_sel)]
         for ent in entries:
             fn = ent["filename"]
+            dfn = ent.get("depth_filename", fn)
             cf = os.path.join(rgb_dir, fn)
-            df = os.path.join(depth_dir, fn)
+            df = os.path.join(depth_dir, dfn)
             if not (os.path.isfile(cf) and os.path.isfile(df)):
-                continue
+                raise RuntimeError(f"Manifest keyframe '{fn}' is missing RGB ('{cf}') or depth ('{df}') file.")
             bgr = cv2.imread(cf, cv2.IMREAD_COLOR)
             dep = cv2.imread(df, cv2.IMREAD_UNCHANGED)
-            if bgr is None or dep is None:
-                continue
+            _validate_loaded_rgbd_pair(bgr, dep, fn)
             mf = os.path.join(init_mask_dir, fn)
-            m = cv2.imread(mf, cv2.IMREAD_GRAYSCALE) if os.path.isfile(mf) else None
-            if m is not None:
-                m = (m > 127).astype(np.uint8)
+            m = None
+            if os.path.isfile(mf):
+                m_raw = cv2.imread(mf, cv2.IMREAD_GRAYSCALE)
+                if m_raw is None or m_raw.shape[:2] != dep.shape[:2]:
+                    raise ValueError(f"Corrupt or size-mismatched init mask '{mf}' for '{fn}'.")
+                m = (m_raw > 127).astype(np.uint8)
             color_np.append(bgr)
             depth_np.append(dep)
             init_masks.append(m)
@@ -502,8 +540,14 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
                 "centroid_cam": np.array(ent.get("centroid_cam", [0.0, 0.0, 0.0]), dtype=np.float64),
                 "obb_half_extents": np.array(ent.get("obb_half_extents", [0.04, 0.04, 0.04]), dtype=np.float64),
             })
+        loaded_passes = sorted({m["pass_id"] for m in metas})
+        missing_loaded = sorted(set(declared_passes) - set(loaded_passes))
+        if missing_loaded:
+            raise RuntimeError(f"Manifest pass(es) {missing_loaded} produced zero valid keyframes.")
         return color_np, depth_np, init_masks, metas
 
+    if not (os.path.isdir(rgb_dir) and os.path.isdir(depth_dir)):
+        raise RuntimeError(f"Missing rgb/ or depth_raw/ directories in '{session_dir}'.")
     files = sorted(f for f in os.listdir(rgb_dir) if f.endswith(".png") and os.path.isfile(os.path.join(depth_dir, f)))
     if not files:
         raise RuntimeError(f"No RGB-D frames found in {session_dir}")
@@ -525,19 +569,22 @@ def _load_or_select_keyframes(session_dir: str, K: np.ndarray, depth_scale: floa
             fn = files[idx]
             bgr = cv2.imread(os.path.join(rgb_dir, fn), cv2.IMREAD_COLOR)
             dep = cv2.imread(os.path.join(depth_dir, fn), cv2.IMREAD_UNCHANGED)
-            if bgr is None or dep is None:
-                continue
+            _validate_loaded_rgbd_pair(bgr, dep, fn)
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             small = cv2.resize(gray, (160, 120), interpolation=cv2.INTER_AREA)
             motion = float(np.mean(cv2.absdiff(small, prev_small))) if prev_small is not None else 0.0
             prev_small = small
-            sharp = float(cv2.Laplacian(gray[40:-40, 60:-60], cv2.CV_64F).var())
+            my, mx = min(40, gray.shape[0] // 6), min(60, gray.shape[1] // 6)
+            roi_g = gray[my : gray.shape[0] - my, mx : gray.shape[1] - mx] if (my > 0 and mx > 0) else gray
+            sharp = float(cv2.Laplacian(roi_g, cv2.CV_64F).var()) if roi_g.size > 0 else 0.0
             sc = sharp - 10.0 * motion
             if sc > best_sc:
                 best_sc = sc
                 best_c = (idx, fn, bgr, dep, sharp)
         if best_c is not None:
             cands.append(best_c)
+    if len(cands) < 2:
+        raise RuntimeError(f"Only {len(cands)} valid RGB-D frames available in '{session_dir}'; need at least 2.")
 
     cand_bgrs = [c[2] for c in cands]
     cand_deps = [c[3] for c in cands]
@@ -926,15 +973,31 @@ def _ransac_kabsch_3d(pts_src: np.ndarray, pts_dst: np.ndarray, inlier_thresh: f
         idx = rng.choice(n, size=3, replace=False)
         s3 = pts_src[idx]
         d3 = pts_dst[idx]
-        # Skip collinear or distance-inconsistent triplets before SVD
-        ds01 = np.linalg.norm(s3[1] - s3[0])
-        dd01 = np.linalg.norm(d3[1] - d3[0])
+        # Skip degenerate, distance-inconsistent, or collinear/nearly-collinear triplets before SVD
+        v_s01 = s3[1] - s3[0]
+        v_s02 = s3[2] - s3[0]
+        ds01 = float(np.linalg.norm(v_s01))
+        dd01 = float(np.linalg.norm(d3[1] - d3[0]))
         if ds01 < 0.012 or abs(ds01 - dd01) > inlier_thresh * 2.0:
             continue
-        ds02 = np.linalg.norm(s3[2] - s3[0])
-        dd02 = np.linalg.norm(d3[2] - d3[0])
+        ds02 = float(np.linalg.norm(v_s02))
+        dd02 = float(np.linalg.norm(d3[2] - d3[0]))
         if ds02 < 0.012 or abs(ds02 - dd02) > inlier_thresh * 2.0:
             continue
+        ds12 = float(np.linalg.norm(s3[2] - s3[1]))
+        dd12 = float(np.linalg.norm(d3[2] - d3[1]))
+        if ds12 < 0.012 or abs(ds12 - dd12) > inlier_thresh * 2.0:
+            continue
+        area2_s = float(np.linalg.norm(np.cross(v_s01, v_s02)))
+        alt_s = area2_s / max(ds01, ds02, ds12)
+        sin_s = area2_s / max(1e-12, ds01 * ds02)
+        if alt_s < 0.008 or sin_s < 0.15:
+            continue
+        area2_d = float(np.linalg.norm(np.cross(d3[1] - d3[0], d3[2] - d3[0])))
+        alt_d = area2_d / max(dd01, dd02, dd12)
+        if alt_d < 0.008 or abs(alt_s - alt_d) > inlier_thresh * 2.0:
+            continue
+
         R, t = _solve_kabsch(s3, d3)
         err = np.linalg.norm((pts_src @ R.T + t) - pts_dst, axis=1)
         inl = err < inlier_thresh
@@ -944,6 +1007,12 @@ def _ransac_kabsch_3d(pts_src: np.ndarray, pts_dst: np.ndarray, inlier_thresh: f
             best_inl = inl
 
     if best_inl is None or best_cnt < min_inliers:
+        return None, best_cnt, 999.0
+
+    # Reject rank-deficient (1D collinear) consensus sets before final SVD
+    inl_pts = pts_src[best_inl]
+    _, sv_inl, _ = np.linalg.svd(inl_pts - inl_pts.mean(axis=0), full_matrices=False)
+    if len(sv_inl) < 2 or float(sv_inl[1]) < 0.004 * math.sqrt(float(len(inl_pts))):
         return None, best_cnt, 999.0
 
     R_ref, t_ref = _solve_kabsch(pts_src[best_inl], pts_dst[best_inl])
@@ -1197,19 +1266,20 @@ def _extract_and_match_stage2(
 
 def _make_o3d_cloud(bgr: np.ndarray, dep_mm: np.ndarray, K_o3d, depth_scale: float,
                     mask: Optional[np.ndarray], scene_mode: bool, voxel: float = 0.0025):
-    d = dep_mm.copy().astype(np.float32)
+    d_m = dep_mm.astype(np.float32) / float(depth_scale)
+    d_m[~np.isfinite(d_m)] = 0.0
     if scene_mode:
-        d[(d < 100.0) | (d > 1150.0)] = 0.0
+        d_m[(d_m < 0.10) | (d_m > 1.15)] = 0.0
     else:
         if mask is not None:
-            d[mask == 0] = 0.0
-        d[(d < 100.0) | (d > 1100.0)] = 0.0
+            d_m[mask == 0] = 0.0
+        d_m[(d_m < 0.10) | (d_m > 1.10)] = 0.0
 
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
         o3d.geometry.Image(rgb),
-        o3d.geometry.Image(d.astype(np.uint16)),
-        depth_scale=float(depth_scale),
+        o3d.geometry.Image(d_m),
+        depth_scale=1.0,
         depth_trunc=1.20,
         convert_rgb_to_intensity=False,
     )
@@ -3388,45 +3458,46 @@ def _try_build_textured_or_handled_revolved_mesh(
                     if un_mesh is not None:
                         full_mesh = un_mesh
 
+    from scipy.spatial import cKDTree
+    per_view_res_mm: Dict[str, float] = {}
+    vv_raw = np.asarray(full_mesh.vertices, dtype=np.float64)
+    if len(vv_raw) > 0:
+        tree_raw = cKDTree(vv_raw)
+        for f in aligned:
+            pm = f["pts_m"]
+            if len(pm) == 0:
+                continue
+            step_i = max(1, len(pm) // 600)
+            dists, _ = tree_raw.query(pm[::step_i])
+            per_view_res_mm[str(f["idx"])] = round(float(np.median(dists) * 1000.0), 2)
+
     vv_f = np.asarray(full_mesh.vertices)
     bmin, bmax = vv_f.min(axis=0), vv_f.max(axis=0)
     full_mesh.translate(-0.5 * (bmin + bmax))
     full_mesh.compute_vertex_normals()
 
-    verts_c = np.asarray(full_mesh.vertices)
-    extents_mm = ((verts_c.max(axis=0) - verts_c.min(axis=0)) * 1000.0).tolist()
-    os.makedirs(os.path.dirname(os.path.abspath(out_ply)), exist_ok=True)
-    o3d.io.write_triangle_mesh(out_ply, full_mesh, write_ascii=False)
-
-    peak_vram_mb = (
-        torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-        if torch.cuda.is_available() else 0.0
-    )
-    elapsed_sec = time.perf_counter() - t0
     merged_pids = sorted({metas[i]["pass_id"] for i in reg_ids})
-    report = {
-        "ok": True,
-        "mode": mode_str,
-        "output_ply": os.path.abspath(out_ply),
-        "num_input_keyframes": n_kf,
-        "num_registered_keyframes": len(reg_ids),
-        "passes_merged": merged_pids,
-        "vertices": len(full_mesh.vertices),
-        "triangles": len(full_mesh.triangles),
-        "extents_mm": [round(float(x), 2) for x in extents_mm],
-        "peak_vram_mb": round(float(peak_vram_mb), 1),
-        "elapsed_sec": round(float(elapsed_sec), 2),
-        "tsdf_stage_sec": round(time.perf_counter() - t_solve, 2),
-    }
-    rep_file = report_path or os.path.join(os.path.dirname(os.path.abspath(out_ply)), "smart_scan_report.json")
-    with open(rep_file, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
-    print(
-        f"[SmartBuilder] ✅ Revolved Vessel ({mode_str}) in {report['elapsed_sec']:.2f}s | "
-        f"BodyWT={mug_body.is_watertight()} | Closed={full_mesh.is_edge_manifold(allow_boundary_edges=False)} | Registered={len(reg_ids)}/{n_kf} | "
-        f"Size={report['extents_mm']} mm | Mesh -> {out_ply}"
+    input_passes = sorted({int(m.get("pass_id", 1)) for m in metas})
+    return _evaluate_and_finalize_quality_report(
+        mode=mode_str,
+        title=f"Revolved Vessel ({mode_str})",
+        mesh=full_mesh,
+        out_ply=out_ply,
+        report_path=report_path,
+        n_input_kf=n_kf,
+        n_valid_stage1_kf=len(valid_ids),
+        reg_ids=sorted(reg_ids),
+        input_passes=input_passes,
+        passes_merged=merged_pids,
+        num_verified_edges=None,
+        num_graph_components=1,
+        num_mesh_components_raw=1,
+        per_view_residual_mm=per_view_res_mm,
+        mesh_observed_coverage=None,
+        extra_fields=None,
+        t0=t0,
+        stage_sec=time.perf_counter() - t_solve,
     )
-    return report
 
 
 def _try_build_axisymmetric_lathe_mesh(
@@ -3849,42 +3920,206 @@ def _try_build_axisymmetric_lathe_mesh(
     ao = np.where(is_inner_v, 0.94, 1.0)[:, None]
     mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(v_cols * ao, 0.0, 1.0))
 
+    from scipy.spatial import cKDTree
+    per_view_res_mm: Dict[str, float] = {}
+    vv_raw = np.asarray(vv, dtype=np.float64)
+    if len(vv_raw) > 0:
+        tree_raw = cKDTree(vv_raw)
+        for kf in combined_raw_kfs:
+            pt_k = kf["pts_t"]
+            if len(pt_k) == 0:
+                continue
+            step_k = max(1, len(pt_k) // 600)
+            dists, _ = tree_raw.query(pt_k[::step_k])
+            per_view_res_mm[str(kf["idx"])] = round(float(np.median(dists) * 1000.0), 2)
+
     bmin, bmax = vv.min(axis=0), vv.max(axis=0)
     mesh.translate(-0.5 * (bmin + bmax))
     mesh.compute_vertex_normals()
 
-    verts_c = np.asarray(mesh.vertices)
-    extents_mm = ((verts_c.max(axis=0) - verts_c.min(axis=0)) * 1000.0).tolist()
-    os.makedirs(os.path.dirname(os.path.abspath(out_ply)), exist_ok=True)
-    o3d.io.write_triangle_mesh(out_ply, mesh, write_ascii=False)
+    reg_indices = sorted(kf["idx"] for kf in combined_raw_kfs)
+    input_passes = sorted({int(m.get("pass_id", 1)) for m in metas})
+    return _evaluate_and_finalize_quality_report(
+        mode="axisymmetric_thin_shell",
+        title="Axisymmetric Thin-Shell Lathe",
+        mesh=mesh,
+        out_ply=out_ply,
+        report_path=report_path,
+        n_input_kf=n_kf,
+        n_valid_stage1_kf=len(valid_ids),
+        reg_ids=reg_indices,
+        input_passes=input_passes,
+        passes_merged=merged_pids,
+        num_verified_edges=None,
+        num_graph_components=1,
+        num_mesh_components_raw=1,
+        per_view_residual_mm=per_view_res_mm,
+        mesh_observed_coverage=None,
+        extra_fields=None,
+        t0=t0,
+        stage_sec=time.perf_counter() - t_lathe,
+    )
+
+
+def _evaluate_and_finalize_quality_report(
+    mode: str,
+    title: str,
+    mesh: o3d.geometry.TriangleMesh,
+    out_ply: str,
+    report_path: Optional[str],
+    n_input_kf: int,
+    n_valid_stage1_kf: int,
+    reg_ids: List[int],
+    input_passes: List[int],
+    passes_merged: List[int],
+    num_verified_edges: Optional[int],
+    num_graph_components: int,
+    num_mesh_components_raw: int,
+    per_view_residual_mm: Dict[str, float],
+    mesh_observed_coverage: Optional[float],
+    extra_fields: Optional[dict],
+    t0: float,
+    stage_sec: float,
+) -> dict:
+    """Enforce geometric completeness & consistency gates, classify complete/partial/failed, and emit report."""
+    rep_file = report_path or os.path.join(os.path.dirname(os.path.abspath(out_ply)), "smart_scan_report.json")
+    os.makedirs(os.path.dirname(os.path.abspath(rep_file)), exist_ok=True)
 
     peak_vram_mb = (
         torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
         if torch.cuda.is_available() else 0.0
     )
     elapsed_sec = time.perf_counter() - t0
-    reg_indices = sorted(kf["idx"] for kf in combined_raw_kfs)
+    n_reg = len(reg_ids)
+    reg_ratio = round(float(n_reg) / float(max(1, n_input_kf)), 4)
+    in_passes_s = sorted(set(int(p) for p in input_passes))
+    merged_s = sorted(set(int(p) for p in passes_merged))
+
+    res_vals = [float(v) for v in per_view_residual_mm.values() if np.isfinite(v)]
+    median_res_mm = round(float(np.median(res_vals)), 2) if res_vals else None
+    max_res_mm = round(float(np.max(res_vals)), 2) if res_vals else None
+
+    n_verts = len(mesh.vertices) if mesh is not None else 0
+    n_tris = len(mesh.triangles) if mesh is not None else 0
+    watertight = bool(mesh.is_watertight()) if n_tris > 0 else False
+    edge_manifold_closed = bool(mesh.is_edge_manifold(allow_boundary_edges=False)) if n_tris > 0 else False
+
+    fail_reasons: List[str] = []
+    if n_reg < 2:
+        fail_reasons.append(f"insufficient_registered_views:{n_reg}")
+    if num_verified_edges is not None and num_verified_edges < 1:
+        fail_reasons.append("no_verified_pose_graph_edges")
+    if n_tris == 0 or n_verts == 0:
+        fail_reasons.append("empty_mesh")
+    if median_res_mm is not None and median_res_mm > 15.0:
+        fail_reasons.append(f"excessive_depth_residual_mm:{median_res_mm}")
+
+    if fail_reasons:
+        if os.path.exists(out_ply):
+            os.remove(out_ply)
+        fail_report = {
+            "ok": False,
+            "quality_status": "failed",
+            "quality_reasons": fail_reasons,
+            "mode": mode,
+            "output_ply": None,
+            "watertight": False,
+            "edge_manifold_closed": False,
+            "num_input_keyframes": int(n_input_kf),
+            "num_valid_keyframes": int(n_valid_stage1_kf),
+            "num_registered_keyframes": int(n_reg),
+            "registration_ratio": reg_ratio,
+            "input_passes": in_passes_s,
+            "passes_merged": merged_s,
+            "num_verified_edges": num_verified_edges,
+            "num_graph_components": int(num_graph_components),
+            "num_mesh_components_raw": int(num_mesh_components_raw),
+            "mesh_observed_coverage": mesh_observed_coverage,
+            "median_view_residual_mm": median_res_mm,
+            "max_view_residual_mm": max_res_mm,
+            "per_view_residual_mm": per_view_residual_mm,
+            "vertices": int(n_verts),
+            "triangles": int(n_tris),
+            "extents_mm": [],
+            "peak_vram_mb": round(float(peak_vram_mb), 1),
+            "elapsed_sec": round(float(elapsed_sec), 2),
+            "tsdf_stage_sec": round(float(stage_sec), 2),
+        }
+        if extra_fields:
+            fail_report.update(extra_fields)
+        with open(rep_file, "w", encoding="utf-8") as f:
+            json.dump(fail_report, f, indent=2)
+        raise RuntimeError(f"Reconstruction failed quality gate ({', '.join(fail_reasons)}).")
+
+    partial_reasons: List[str] = []
+    if not watertight:
+        partial_reasons.append("non_watertight_mesh")
+    missing_passes = sorted(set(in_passes_s) - set(merged_s))
+    if missing_passes and (
+        mode.startswith("tsdf_")
+        or (mode == "cuboid_volumetric" and len((extra_fields or {}).get("faces_observed", [])) < 5)
+    ):
+        partial_reasons.append(f"unmerged_passes:{missing_passes}")
+    if reg_ratio < 0.35:
+        partial_reasons.append(f"low_registration_ratio:{reg_ratio:.2f}")
+    if median_res_mm is not None and median_res_mm > 6.5:
+        partial_reasons.append(f"high_depth_residual_mm:{median_res_mm}")
+    if mode == "cuboid_volumetric" and len((extra_fields or {}).get("faces_observed", [])) < 4:
+        partial_reasons.append("cuboid_fewer_than_4_faces")
+    if mode.startswith("tsdf_") and mesh_observed_coverage is not None:
+        if mesh_observed_coverage < 0.55:
+            partial_reasons.append(f"low_mesh_observed_coverage:{mesh_observed_coverage:.2f}")
+        elif len(merged_s) < 2 and mesh_observed_coverage < 0.72:
+            partial_reasons.append(f"single_pass_incomplete_coverage:{mesh_observed_coverage:.2f}")
+
+    quality_status = "partial" if partial_reasons else "complete"
+    ok_flag = (quality_status == "complete")
+
+    verts_c = np.asarray(mesh.vertices)
+    extents_mm = ((verts_c.max(axis=0) - verts_c.min(axis=0)) * 1000.0).tolist()
+    os.makedirs(os.path.dirname(os.path.abspath(out_ply)), exist_ok=True)
+    o3d.io.write_triangle_mesh(out_ply, mesh, write_ascii=False)
+
     report = {
-        "ok": True,
-        "mode": "axisymmetric_thin_shell",
+        "ok": ok_flag,
+        "quality_status": quality_status,
+        "quality_reasons": partial_reasons,
+        "mode": mode,
         "output_ply": os.path.abspath(out_ply),
-        "num_input_keyframes": n_kf,
-        "num_registered_keyframes": len(reg_indices),
-        "passes_merged": merged_pids,
-        "vertices": len(mesh.vertices),
-        "triangles": len(mesh.triangles),
+        "watertight": watertight,
+        "edge_manifold_closed": edge_manifold_closed,
+        "num_input_keyframes": int(n_input_kf),
+        "num_valid_keyframes": int(n_valid_stage1_kf),
+        "num_registered_keyframes": int(n_reg),
+        "registration_ratio": reg_ratio,
+        "input_passes": in_passes_s,
+        "passes_merged": merged_s,
+        "num_verified_edges": num_verified_edges,
+        "num_graph_components": int(num_graph_components),
+        "num_mesh_components_raw": int(num_mesh_components_raw),
+        "mesh_observed_coverage": mesh_observed_coverage,
+        "median_view_residual_mm": median_res_mm,
+        "max_view_residual_mm": max_res_mm,
+        "per_view_residual_mm": per_view_residual_mm,
+        "vertices": int(n_verts),
+        "triangles": int(n_tris),
         "extents_mm": [round(float(x), 2) for x in extents_mm],
         "peak_vram_mb": round(float(peak_vram_mb), 1),
         "elapsed_sec": round(float(elapsed_sec), 2),
-        "tsdf_stage_sec": round(time.perf_counter() - t_lathe, 2),
+        "tsdf_stage_sec": round(float(stage_sec), 2),
     }
-    rep_file = report_path or os.path.join(os.path.dirname(os.path.abspath(out_ply)), "smart_scan_report.json")
+    if extra_fields:
+        report.update(extra_fields)
     with open(rep_file, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
+
+    icon = "✅" if ok_flag else "⚠"
+    status_tag = "[COMPLETE]" if ok_flag else f"[PARTIAL: {','.join(partial_reasons)}]"
     print(
-        f"[SmartBuilder] ✅ Axisymmetric Thin-Shell Lathe in {report['elapsed_sec']:.2f}s | "
-        f"Watertight={mesh.is_watertight()} | Registered={len(reg_indices)}/{n_kf} | "
-        f"Passes={merged_pids} | Size={report['extents_mm']} mm | Mesh -> {out_ply}"
+        f"[SmartBuilder] {icon} {title} {status_tag} in {report['elapsed_sec']:.2f}s | "
+        f"Peak VRAM={report['peak_vram_mb']:.1f} MB | WT={watertight} | "
+        f"Registered={n_reg}/{n_input_kf} ({reg_ratio:.0%}) | Passes={merged_s}/{in_passes_s} | "
+        f"MedRes={median_res_mm}mm | Size={report['extents_mm']} mm | Mesh -> {out_ply}"
     )
     return report
 
@@ -3967,7 +4202,8 @@ def build_smart_multiview_mesh(
             edge_artifact_removal=True, depth_min_mm=80.0, depth_max_mm=1200.0,
         )
         for i in valid_ids:
-            depth_np[i] = dpf.process_frame(depth_np[i], mask=masks[i], fx=fx, fy=fy, cx=cx, cy=cy)
+            depth_np[i] = dpf.process_frame(
+                depth_np[i], mask=masks[i], fx=fx, fy=fy, cx=cx, cy=cy, depth_scale=depth_scale)
 
     _stabilize_session_table_planes(depth_np, metas, K, depth_scale, fg_masks=masks)
 
@@ -4094,11 +4330,16 @@ def build_smart_multiview_mesh(
         peak_vram_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0) if torch.cuda.is_available() else 0.0
         elapsed_sec = time.perf_counter() - t0
         report = {
-            "ok": True,
+            "ok": bool(is_wt_final),
+            "quality_status": "complete" if is_wt_final else "partial",
+            "quality_reasons": [] if is_wt_final else ["non_watertight_mesh"],
             "mode": tsdf_mode,
             "output_ply": os.path.abspath(out_ply),
             "num_input_keyframes": n_kf,
+            "num_valid_keyframes": len(valid_ids),
             "num_registered_keyframes": len(reg_ids),
+            "registration_ratio": round(float(len(reg_ids)) / float(max(1, n_kf)), 4),
+            "input_passes": sorted({int(m.get("pass_id", 1)) for m in metas}),
             "passes_merged": passes_merged,
             "vertices": len(mesh.vertices),
             "triangles": len(mesh.triangles),
@@ -4130,40 +4371,29 @@ def build_smart_multiview_mesh(
         bmax = verts_c.max(axis=0)
         mesh.translate(-0.5 * (bmin + bmax))
         mesh.compute_vertex_normals()
-        verts_c = np.asarray(mesh.vertices)
-        extents_mm = ((verts_c.max(axis=0) - verts_c.min(axis=0)) * 1000.0).tolist()
-        os.makedirs(os.path.dirname(os.path.abspath(out_ply)), exist_ok=True)
-        o3d.io.write_triangle_mesh(out_ply, mesh, write_ascii=False)
-        peak_vram_mb = (
-            torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-            if torch.cuda.is_available() else 0.0
+        reg_indices = list(cinfo.get("registered_indices", valid_ids))
+        input_passes = sorted({int(m.get("pass_id", 1)) for m in metas})
+        merged_passes = sorted({int(metas[idx].get("pass_id", 1)) for idx in reg_indices})
+        return _evaluate_and_finalize_quality_report(
+            mode="cuboid_volumetric",
+            title=f"Cuboid solved (Faces={len(cinfo['faces_observed'])}/6)",
+            mesh=mesh,
+            out_ply=out_ply,
+            report_path=report_path,
+            n_input_kf=n_kf,
+            n_valid_stage1_kf=len(valid_ids),
+            reg_ids=reg_indices,
+            input_passes=input_passes,
+            passes_merged=merged_passes,
+            num_verified_edges=None,
+            num_graph_components=1,
+            num_mesh_components_raw=1,
+            per_view_residual_mm=cinfo.get("per_view_residual_mm", {}),
+            mesh_observed_coverage=cinfo.get("mesh_observed_coverage"),
+            extra_fields={"faces_observed": cinfo["faces_observed"]},
+            t0=t0,
+            stage_sec=0.0,
         )
-        elapsed_sec = time.perf_counter() - t0
-        reg_indices = cinfo.get("registered_indices", valid_ids)
-        report = {
-            "ok": True,
-            "mode": "cuboid_volumetric",
-            "output_ply": os.path.abspath(out_ply),
-            "num_input_keyframes": n_kf,
-            "num_registered_keyframes": int(cinfo["num_registered_keyframes"]),
-            "passes_merged": sorted({metas[idx]["pass_id"] for idx in reg_indices}),
-            "faces_observed": cinfo["faces_observed"],
-            "vertices": len(mesh.vertices),
-            "triangles": len(mesh.triangles),
-            "extents_mm": [round(float(x), 2) for x in extents_mm],
-            "peak_vram_mb": round(float(peak_vram_mb), 1),
-            "elapsed_sec": round(float(elapsed_sec), 2),
-            "tsdf_stage_sec": 0.0,
-        }
-        rep_file = report_path or os.path.join(os.path.dirname(os.path.abspath(out_ply)), "smart_scan_report.json")
-        with open(rep_file, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-        print(
-            f"[SmartBuilder] ✅ Cuboid solved in {report['elapsed_sec']:.2f}s | Peak VRAM={report['peak_vram_mb']:.1f} MB | "
-            f"Registered={report['num_registered_keyframes']}/{n_kf} | Faces={len(cinfo['faces_observed'])}/6 | "
-            f"Size={report['extents_mm']} mm | Mesh -> {out_ply}"
-        )
-        return report
 
     # ── Stage 2: SuperPoint + LightGlue All-Pairs -> Unload ──
     t2 = time.perf_counter()
@@ -4446,7 +4676,31 @@ def build_smart_multiview_mesh(
             print(f"   [Stage 3] Skipped unaligned component ({len(comp)} views, fit={m_fit:.3f}, rmse={m_rmse*1000:.2f}mm)")
 
     passes_merged = sorted(set(passes_merged))
-    print(f"   [Stage 3] Registered {len(T_w_from_cam)}/{n_kf} keyframes in {time.perf_counter() - t3:.2f}s")
+    input_passes = sorted({int(m.get("pass_id", 1)) for m in metas})
+    reg_ids = sorted(T_w_from_cam.keys())
+    print(f"   [Stage 3] Registered {len(reg_ids)}/{n_kf} keyframes in {time.perf_counter() - t3:.2f}s")
+
+    if len(edges) < 1 or len(reg_ids) < 2:
+        _evaluate_and_finalize_quality_report(
+            mode="tsdf_failed",
+            title="Pose Graph Registration Failed",
+            mesh=o3d.geometry.TriangleMesh(),
+            out_ply=out_ply,
+            report_path=report_path,
+            n_input_kf=n_kf,
+            n_valid_stage1_kf=len(valid_ids),
+            reg_ids=reg_ids,
+            input_passes=input_passes,
+            passes_merged=passes_merged,
+            num_verified_edges=len(edges),
+            num_graph_components=len(components),
+            num_mesh_components_raw=0,
+            per_view_residual_mm={},
+            mesh_observed_coverage=0.0,
+            extra_fields=None,
+            t0=t0,
+            stage_sec=0.0,
+        )
 
     # ── Stage 4: ScalableTSDFVolume + Thin-Wall Adaptive Guard + Clean Centered Metric Mesh ──
     t4 = time.perf_counter()
@@ -4479,41 +4733,61 @@ def build_smart_multiview_mesh(
         sdf_trunc=eff_trunc,
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
     )
-    reg_ids = sorted(T_w_from_cam.keys())
     if len(reg_ids) >= 3:
+        trans_clouds: Dict[int, o3d.geometry.PointCloud] = {}
+        for j in reg_ids:
+            if pcds_obj[j] is not None and len(pcds_obj[j].points) > 0:
+                pc_j = o3d.geometry.PointCloud(pcds_obj[j])
+                pc_j.transform(T_w_from_cam[j])
+                trans_clouds[j] = pc_j
+        crit_f2m = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=20)
+        anchor_id = reg_ids[0]
         for _f2m_it in range(2):
-            model_pcd = o3d.geometry.PointCloud()
-            for idx in reg_ids:
-                if pcds_obj[idx] is None:
-                    continue
-                pc = o3d.geometry.PointCloud(pcds_obj[idx])
-                pc.transform(T_w_from_cam[idx])
-                model_pcd += pc
-            if len(model_pcd.points) < 60:
+            if len(trans_clouds) < 2:
                 break
-            model_pcd = model_pcd.voxel_down_sample(0.0022)
-            model_pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.010, max_nn=30))
-            crit_f2m = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=20)
-            anchor_id = reg_ids[0]
             for idx in reg_ids:
                 if idx == anchor_id or pcds_obj[idx] is None or len(pcds_obj[idx].points) < 50:
                     continue
+                loo_pcd = o3d.geometry.PointCloud()
+                for j in reg_ids:
+                    if j != idx and j in trans_clouds:
+                        loo_pcd += trans_clouds[j]
+                if len(loo_pcd.points) < 60:
+                    continue
+                loo_pcd = loo_pcd.voxel_down_sample(0.0022)
+                loo_pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.010, max_nn=30))
                 T0 = T_w_from_cam[idx]
+                ev_before = o3d.pipelines.registration.evaluate_registration(
+                    pcds_obj[idx], loo_pcd, 0.007, T0)
                 r1 = o3d.pipelines.registration.registration_icp(
-                    pcds_obj[idx], model_pcd, 0.007, T0,
+                    pcds_obj[idx], loo_pcd, 0.007, T0,
                     o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit_f2m)
                 T_new = np.asarray(r1.transformation, dtype=np.float64)
                 try:
                     r2 = o3d.pipelines.registration.registration_icp(
-                        pcds_obj[idx], model_pcd, 0.0045, T_new,
+                        pcds_obj[idx], loo_pcd, 0.0045, T_new,
                         o3d.pipelines.registration.TransformationEstimationForColoredICP(), crit_f2m)
                     if r2.fitness >= 0.40:
                         T_new = np.asarray(r2.transformation, dtype=np.float64)
                 except RuntimeError:
                     pass
+                ev_after = o3d.pipelines.registration.evaluate_registration(
+                    pcds_obj[idx], loo_pcd, 0.007, T_new)
                 rot_cos_f2m = 0.5 * (float(np.trace(T0[:3, :3].T @ T_new[:3, :3])) - 1.0)
-                if r1.fitness >= 0.45 and np.linalg.norm(T_new[:3, 3] - T0[:3, 3]) <= 0.012 and rot_cos_f2m >= math.cos(math.radians(6.0)):
+                improved_cross = (
+                    ev_after.fitness > ev_before.fitness + 0.01
+                    or (ev_after.fitness >= ev_before.fitness - 0.01 and ev_after.inlier_rmse <= ev_before.inlier_rmse + 1e-4)
+                )
+                if (
+                    ev_after.fitness >= 0.35
+                    and improved_cross
+                    and np.linalg.norm(T_new[:3, 3] - T0[:3, 3]) <= 0.012
+                    and rot_cos_f2m >= math.cos(math.radians(6.0))
+                ):
                     T_w_from_cam[idx] = T_new
+                    pc_upd = o3d.geometry.PointCloud(pcds_obj[idx])
+                    pc_upd.transform(T_new)
+                    trans_clouds[idx] = pc_upd
 
     # Gentle diffuse white-point lift across general TSDF RGB frames if scene is backlit/underexposed
     tsdf_fg_vals = []
@@ -4531,9 +4805,10 @@ def build_smart_multiview_mesh(
 
     for idx in reg_ids:
         mask_u8 = (masks[idx] > 0).astype(np.uint8)
-        d = depth_np[idx].copy().astype(np.float32)
-        d[mask_u8 == 0] = 0.0
-        d[(d < 100.0) | (d > 1100.0)] = 0.0
+        d_m = depth_np[idx].astype(np.float32) / float(depth_scale)
+        d_m[~np.isfinite(d_m)] = 0.0
+        d_m[mask_u8 == 0] = 0.0
+        d_m[(d_m < 0.10) | (d_m > 1.10)] = 0.0
         rgb_f = cv2.cvtColor(color_np[idx], cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         if tsdf_exp_gain > 1.02:
             x_r = rgb_f * tsdf_exp_gain
@@ -4541,8 +4816,8 @@ def build_smart_multiview_mesh(
         rgb = np.clip(rgb_f * 255.0, 0.0, 255.0).astype(np.uint8)
         rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
             o3d.geometry.Image(rgb),
-            o3d.geometry.Image(d.astype(np.uint16)),
-            depth_scale=float(depth_scale),
+            o3d.geometry.Image(d_m),
+            depth_scale=1.0,
             depth_trunc=1.15,
             convert_rgb_to_intensity=False,
         )
@@ -4555,7 +4830,30 @@ def build_smart_multiview_mesh(
     mesh.remove_duplicated_vertices()
     mesh.remove_non_manifold_edges()
     if len(mesh.triangles) == 0:
-        raise RuntimeError("Extracted TSDF mesh has 0 triangles.")
+        _evaluate_and_finalize_quality_report(
+            mode="tsdf_failed",
+            title="TSDF Empty Mesh",
+            mesh=mesh,
+            out_ply=out_ply,
+            report_path=report_path,
+            n_input_kf=n_kf,
+            n_valid_stage1_kf=len(valid_ids),
+            reg_ids=reg_ids,
+            input_passes=input_passes,
+            passes_merged=passes_merged,
+            num_verified_edges=len(edges),
+            num_graph_components=len(components),
+            num_mesh_components_raw=0,
+            per_view_residual_mm={},
+            mesh_observed_coverage=0.0,
+            extra_fields=None,
+            t0=t0,
+            stage_sec=time.perf_counter() - t4,
+        )
+    _, raw_comp_counts, _ = mesh.cluster_connected_triangles()
+    raw_cc_arr = np.asarray(raw_comp_counts)
+    n_large_cc = int(np.count_nonzero(raw_cc_arr >= 20))
+    num_mesh_components_raw = n_large_cc if n_large_cc > 0 else (1 if len(raw_cc_arr) > 0 else 0)
     mesh = _keep_main_mesh_component(mesh)
     if _is_mechanical_planar_mesh(mesh):
         mesh = _bilateral_crease_smooth(mesh, normal_iters=4, vertex_iters=6, sigma_deg=25.0)
@@ -4564,6 +4862,28 @@ def build_smart_multiview_mesh(
         mesh = mesh.filter_smooth_taubin(number_of_iterations=4)
         tsdf_mode = "tsdf_freeform"
     mesh.compute_vertex_normals()
+
+    # Evaluate Mesh-to-Depth reprojection residual & observed vertex coverage in world frame before Z-up alignment
+    from scipy.spatial import cKDTree
+    per_view_res_mm: Dict[str, float] = {}
+    mesh_obs_cov = 0.0
+    v_world = np.asarray(mesh.vertices, dtype=np.float64)
+    if len(v_world) > 0:
+        tree_w = cKDTree(v_world)
+        obs_hit = np.zeros(len(v_world), dtype=bool)
+        for idx in reg_ids:
+            if pcds_obj[idx] is None or len(pcds_obj[idx].points) == 0:
+                continue
+            pts_l = np.asarray(pcds_obj[idx].points, dtype=np.float64)
+            step_i = max(1, len(pts_l) // 800)
+            pts_sub = pts_l[::step_i]
+            T_wc = T_w_from_cam[idx]
+            pts_w = pts_sub @ T_wc[:3, :3].T + T_wc[:3, 3]
+            dists, _ = tree_w.query(pts_w)
+            per_view_res_mm[str(idx)] = round(float(np.median(dists) * 1000.0), 2)
+            d_v, _ = cKDTree(pts_w).query(v_world, distance_upper_bound=0.006)
+            obs_hit |= np.isfinite(d_v)
+        mesh_obs_cov = round(float(np.mean(obs_hit)), 4)
 
     # Align Z-up using first registered Pass-1 table normal (if present), then center at exact 3D OBB center
     pass1_table_refs = [idx for idx in reg_ids if metas[idx]["pass_id"] == 1 and metas[idx]["has_table"]]
@@ -4630,39 +4950,26 @@ def build_smart_multiview_mesh(
     mesh.translate(-center)
     mesh.compute_vertex_normals()
 
-    verts_c = np.asarray(mesh.vertices)
-    extents_mm = ((verts_c.max(axis=0) - verts_c.min(axis=0)) * 1000.0).tolist()
-    os.makedirs(os.path.dirname(os.path.abspath(out_ply)), exist_ok=True)
-    o3d.io.write_triangle_mesh(out_ply, mesh, write_ascii=False)
-
-    peak_vram_mb = (
-        torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-        if torch.cuda.is_available() else 0.0
+    return _evaluate_and_finalize_quality_report(
+        mode=tsdf_mode,
+        title=f"TSDF ({tsdf_mode})",
+        mesh=mesh,
+        out_ply=out_ply,
+        report_path=report_path,
+        n_input_kf=n_kf,
+        n_valid_stage1_kf=len(valid_ids),
+        reg_ids=reg_ids,
+        input_passes=input_passes,
+        passes_merged=passes_merged,
+        num_verified_edges=len(edges),
+        num_graph_components=len(components),
+        num_mesh_components_raw=num_mesh_components_raw,
+        per_view_residual_mm=per_view_res_mm,
+        mesh_observed_coverage=mesh_obs_cov,
+        extra_fields=None,
+        t0=t0,
+        stage_sec=time.perf_counter() - t4,
     )
-    elapsed_sec = time.perf_counter() - t0
-    report = {
-        "ok": True,
-        "mode": tsdf_mode,
-        "output_ply": os.path.abspath(out_ply),
-        "num_input_keyframes": n_kf,
-        "num_registered_keyframes": len(reg_ids),
-        "passes_merged": passes_merged,
-        "vertices": len(mesh.vertices),
-        "triangles": len(mesh.triangles),
-        "extents_mm": [round(float(x), 2) for x in extents_mm],
-        "peak_vram_mb": round(float(peak_vram_mb), 1),
-        "elapsed_sec": round(float(elapsed_sec), 2),
-        "tsdf_stage_sec": round(float(time.perf_counter() - t4), 2),
-    }
-    rep_file = report_path or os.path.join(os.path.dirname(os.path.abspath(out_ply)), "smart_scan_report.json")
-    with open(rep_file, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
-
-    print(
-        f"[SmartBuilder] ✅ Done in {report['elapsed_sec']:.2f}s | Peak VRAM={report['peak_vram_mb']:.1f} MB | "
-        f"Registered={len(reg_ids)}/{n_kf} | Size={report['extents_mm']} mm | Mesh -> {out_ply}"
-    )
-    return report
 
 
 def main():
@@ -4680,9 +4987,11 @@ def main():
                         help="Target triangle budget for Stage-5 Hybrid B-Rep CAD decimation")
     parser.add_argument("--allow-default-intrinsics", action="store_true", default=False,
                         help="Explicitly allow uncalibrated fallback D435 intrinsics when intrinsics.json is absent")
+    parser.add_argument("--require-complete", action="store_true", default=False,
+                        help="Exit non-zero (code 3) if reconstruction quality_status is 'partial' instead of 'complete'")
     args = parser.parse_args()
 
-    build_smart_multiview_mesh(
+    rep = build_smart_multiview_mesh(
         session_dir=args.session_dir,
         out_ply=args.output,
         voxel=args.voxel,
@@ -4692,6 +5001,13 @@ def main():
         target_tris=args.target_tris,
         allow_default_intrinsics=args.allow_default_intrinsics,
     )
+    if args.require_complete and rep.get("quality_status") != "complete":
+        print(
+            f"[SmartBuilder] Reconstruction did not reach 'complete' status: "
+            f"{rep.get('quality_status')} ({rep.get('quality_reasons')})",
+            file=sys.stderr,
+        )
+        sys.exit(3)
 
 
 if __name__ == "__main__":

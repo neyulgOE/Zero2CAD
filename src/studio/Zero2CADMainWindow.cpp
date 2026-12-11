@@ -14,6 +14,7 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
@@ -37,6 +38,23 @@ namespace z2c {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
+
+void readSmartReportQuality(const QString& report_json_path, QString& out_status, QString& out_reasons) {
+    out_status.clear();
+    out_reasons.clear();
+    QFile f(report_json_path);
+    if (!f.open(QIODevice::ReadOnly)) return;
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) return;
+    const QJsonObject obj = doc.object();
+    out_status = obj.value("quality_status").toString();
+    const QJsonArray reasons = obj.value("quality_reasons").toArray();
+    QStringList list;
+    for (const QJsonValue& v : reasons) {
+        if (v.isString()) list << v.toString();
+    }
+    out_reasons = list.join(", ");
+}
 
 void fillEulerDeg(ObjectPose& p) {
     const double sy = std::sqrt(p.R(0, 0) * p.R(0, 0) + p.R(1, 0) * p.R(1, 0));
@@ -2682,7 +2700,7 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
         for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[Smart3D] " + line.trimmed());
     });
     connect(_smart_build_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, out_ply, session_dir, name](int code, QProcess::ExitStatus) {
+            [this, out_ply, report_json, session_dir, name](int code, QProcess::ExitStatus) {
                 if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
                 if (_bar_smart_build) _bar_smart_build->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
@@ -2702,11 +2720,22 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
                         _lbl_saved_mesh_path->setText("💾 Đã lưu: " + (rel.startsWith("..") ? out_ply : rel));
                         _lbl_saved_mesh_path->setToolTip(out_ply);
                     }
-                    if (_lbl_live_scan_hint) {
-                        _lbl_live_scan_hint->setStyleSheet("color:#4ade80; font-size:11px; font-weight:700;");
-                        _lbl_live_scan_hint->setText("🎉 Hoàn tất Mesh 6 mặt chuẩn tâm OBB! Sẵn sàng chuẩn hóa CAD hoặc Train AI.");
+                    QString q_status, q_reasons;
+                    readSmartReportQuality(report_json, q_status, q_reasons);
+                    if (q_status == "partial") {
+                        if (_lbl_live_scan_hint) {
+                            _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:700;");
+                            _lbl_live_scan_hint->setText(
+                                "⚠ Mesh một phần (Partial — hở mặt hoặc thiếu Lượt 2): hãy chụp thêm góc chồng lấn trước khi chuẩn hóa CAD/Train AI.");
+                        }
+                        appendLog("⚠ Mesh chỉ đạt mức PARTIAL (" + q_reasons + "): " + out_ply);
+                    } else {
+                        if (_lbl_live_scan_hint) {
+                            _lbl_live_scan_hint->setStyleSheet("color:#4ade80; font-size:11px; font-weight:700;");
+                            _lbl_live_scan_hint->setText("🎉 Hoàn tất Mesh 6 mặt chuẩn tâm OBB! Sẵn sàng chuẩn hóa CAD hoặc Train AI.");
+                        }
+                        appendLog("🎉 Đúc Mesh 6 mặt thành công: " + out_ply);
                     }
-                    appendLog("🎉 Đúc Mesh 6 mặt thành công: " + out_ply);
                 } else {
                     if (_lbl_live_scan_hint) {
                         _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:600;");
@@ -2847,7 +2876,7 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
         for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[SfM] " + line.trimmed());
     });
     connect(_offline_recon_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, out_ply](int code, QProcess::ExitStatus) {
+            [this, out_ply, report_path, mode](int code, QProcess::ExitStatus) {
                 _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
                 _bar_offline_prog->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
@@ -2857,7 +2886,15 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
                     _viewport_3d->loadMeshFile(out_ply);
                     populateOfflineMeshesList();
                     populateCadFilesList();
-                    appendLog("🎉 Dựng Mesh Offline hoàn tất: " + out_ply);
+                    QString q_status, q_reasons;
+                    if (mode == "smart_multiview") {
+                        readSmartReportQuality(report_path, q_status, q_reasons);
+                    }
+                    if (q_status == "partial") {
+                        appendLog("⚠ Dựng Mesh Offline đạt mức PARTIAL (" + q_reasons + "): " + out_ply);
+                    } else {
+                        appendLog("🎉 Dựng Mesh Offline hoàn tất: " + out_ply);
+                    }
                 } else if (code != 0) {
                     appendLog("⚠ Dựng Mesh Offline kết thúc với mã " + QString::number(code) + " (mở Nhật ký để xem chi tiết).");
                 } else {

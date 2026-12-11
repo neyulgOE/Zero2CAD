@@ -215,6 +215,15 @@ if(Z2C_BUILD_TESTS)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
     set_tests_properties(z2c_replay_integration_tests PROPERTIES LABELS "integration" TIMEOUT 120)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.venv_v2/bin/python")
+        add_test(
+            NAME z2c_python_recon_tests
+            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/.venv_v2/bin/python" -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_*.py" -v
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(z2c_python_recon_tests PROPERTIES LABELS "python" TIMEOUT 90)
+    endif()
 endif()
 
 # ─── LAYER 4: Unified Desktop Application (Zero2CADStudio) ───────────────────

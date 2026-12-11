@@ -1005,6 +1005,13 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
 
     _last_obs = curr_obs;
     _last_depth_cov = eta_depth;
+    if (curr_obs.valid) {
+        cand.observability_valid = true;
+        cand.weak_rot_axis_count = curr_obs.weak_rot_count;
+        cand.weak_trans_axis_count = curr_obs.weak_trans_count;
+        cand.rot_cond_ratio = curr_obs.rot_cond_ratio;
+        cand.trans_cond_ratio = curr_obs.trans_cond_ratio;
+    }
     _state = TrackState::TRACKING;
     _track_pose = cand;
     _lost_streak = 0;

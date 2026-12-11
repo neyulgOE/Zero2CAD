@@ -197,6 +197,12 @@ set_target_properties(eval_bag_pose PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}
 target_link_options(eval_bag_pose PRIVATE "-Wl,--disable-new-dtags")
 z2c_apply_simd(eval_bag_pose)
 
+add_executable(bench_cad_pose_6dof tools/bench_cad_pose_6dof.cpp)
+target_link_libraries(bench_cad_pose_6dof PRIVATE z2c_engine)
+set_target_properties(bench_cad_pose_6dof PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}" INSTALL_RPATH "${Z2C_RUNTIME_RPATH}")
+target_link_options(bench_cad_pose_6dof PRIVATE "-Wl,--disable-new-dtags")
+z2c_apply_simd(bench_cad_pose_6dof)
+
 # ─── Automated Unit & Architecture Tests ─────────────────────────────────────
 if(Z2C_BUILD_TESTS)
     enable_testing()
@@ -208,6 +214,9 @@ if(Z2C_BUILD_TESTS)
 
     add_test(NAME z2c_unit_tests COMMAND z2c_unit_tests --unit-only)
     set_tests_properties(z2c_unit_tests PROPERTIES LABELS "unit" TIMEOUT 30)
+
+    add_test(NAME z2c_cad_pose_6dof_bench COMMAND bench_cad_pose_6dof --assert-gates)
+    set_tests_properties(z2c_cad_pose_6dof_bench PROPERTIES LABELS "unit;benchmark" TIMEOUT 60)
 
     add_test(
         NAME z2c_replay_integration_tests

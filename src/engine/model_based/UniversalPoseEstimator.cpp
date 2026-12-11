@@ -3368,25 +3368,31 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
         return best_pose;
     }
 
-    // 1. Cosine similarity matching (obs_i -> cad_j)
+    // 1. Cosine similarity matching (obs_i -> cad_j) + 2nd-best margin tracking
     std::vector<int> matches(N, 0);
     std::vector<float> top_scores(N, 0.0f);
+    std::vector<float> margins(N, 0.0f);
     float max_best_sim = -2.0f;
     for (size_t i = 0; i < N; ++i) {
         const float* o_vec = &obs_desc[i * _desc_dim];
         float best_sim = -2.0f;
+        float second_sim = -2.0f;
         int best_j = 0;
         for (size_t j = 0; j < M; ++j) {
             const float* c_vec = &_cad_descriptors[j * _desc_dim];
             float dot = 0.0f;
             for (size_t d = 0; d < _desc_dim; ++d) dot += o_vec[d] * c_vec[d];
             if (dot > best_sim) {
+                second_sim = best_sim;
                 best_sim = dot;
                 best_j = static_cast<int>(j);
+            } else if (dot > second_sim) {
+                second_sim = dot;
             }
         }
         matches[i] = best_j;
         top_scores[i] = best_sim;
+        margins[i] = (M > 1) ? std::max(0.0f, best_sim - second_sim) : 1.0f;
         if (best_sim > max_best_sim) max_best_sim = best_sim;
     }
 
@@ -3396,6 +3402,16 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
     for (size_t i = 0; i < N; ++i) {
         centroid_to_obs[matches[i]].push_back(static_cast<int>(i));
     }
+    double sum_cnt_sq = 0.0;
+    for (const auto& kv : centroid_to_obs) {
+        const double c = static_cast<double>(kv.second.size());
+        sum_cnt_sq += c * c;
+    }
+    const double n_eff_centroids = (sum_cnt_sq > 0.0)
+        ? (static_cast<double>(N) * static_cast<double>(N) / sum_cnt_sq)
+        : 0.0;
+    const float corr_uniqueness_ratio = static_cast<float>(
+        n_eff_centroids / static_cast<double>(std::max<size_t>(1, std::min(N, M))));
 
     std::vector<int> nms_indices;
     nms_indices.reserve(N);
@@ -3413,6 +3429,11 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
         nms_indices.resize(N);
         for (size_t i = 0; i < N; ++i) nms_indices[i] = static_cast<int>(i);
     }
+    double margin_sum = 0.0;
+    for (int idx : nms_indices) margin_sum += static_cast<double>(margins[idx]);
+    const float corr_mean_margin = static_cast<float>(margin_sum / static_cast<double>(std::max<size_t>(1, nms_indices.size())));
+    best_pose.corr_uniqueness_ratio = corr_uniqueness_ratio;
+    best_pose.corr_mean_margin = corr_mean_margin;
 
     const double density_factor = (M <= 160) ? 0.085 : ((M <= 320) ? 0.062 : 0.048);
     const double inlier_thresh = _is_floor_standing
@@ -3420,7 +3441,7 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
         : std::clamp(_real_bounding_diag_m * density_factor, 0.015, 0.045);
 
     int best_inliers = 0;
-    double best_err_sum = 0.0;
+    double best_err_sum = 1e18;
     std::vector<uint8_t> best_mask(N, 0);
 
     cv::Vec3d obs_center(0.0, 0.0, 0.0);
@@ -3565,11 +3586,13 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
     std::mt19937 rng(1337);
     std::vector<float> sample_weights(nms_indices.size());
     for (size_t i = 0; i < nms_indices.size(); ++i) {
-        const float sc = top_scores[nms_indices[i]];
+        const int obs_idx = nms_indices[i];
+        const float sc = top_scores[obs_idx];
+        const float margin_boost = 0.65f + 0.35f * std::clamp(margins[obs_idx] / 0.15f, 0.0f, 1.0f);
         if (_is_floor_standing) {
-            sample_weights[i] = std::pow(std::max(0.001f, sc), 1.5f);
+            sample_weights[i] = std::pow(std::max(0.001f, sc), 1.5f) * margin_boost;
         } else {
-            sample_weights[i] = std::max(0.01f, std::exp((sc - max_best_sim) / 0.10f));
+            sample_weights[i] = std::max(0.01f, std::exp((sc - max_best_sim) / 0.10f)) * margin_boost;
         }
     }
 
@@ -3680,7 +3703,7 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
             }
         }
 
-        if (inliers > best_inliers) {
+        if (inliers > best_inliers || (inliers == best_inliers && err_sum < best_err_sum)) {
             best_inliers = inliers;
             best_err_sum = err_sum;
             best_mask = std::move(mask);
@@ -3693,7 +3716,7 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
         }
     }
 
-    // 5. Final Least-Squares Kabsch Refit on ALL RANSAC inliers
+    // 5. Final Least-Squares Kabsch Refit on ALL RANSAC inliers + recompute stats
     if (best_pose.valid && best_inliers >= 6) {
         cv::Vec3d p_mean(0.0, 0.0, 0.0), q_mean(0.0, 0.0, 0.0);
         int cnt = 0;
@@ -3726,8 +3749,31 @@ ObjectPose UniversalPoseEstimator::solveRansacKabsch(const std::vector<cv::Vec3f
                 cv::Vec3d t_refit = p_mean - R_refit * q_mean;
                 if (isCandidateRotationValid(R_refit) && isInTargetWorkspace(t_refit) &&
                     passesClusterContainment(R_refit, t_refit)) {
-                    best_pose.R = R_refit;
-                    best_pose.t = t_refit;
+                    int refit_inliers = 0;
+                    double refit_err_sum = 0.0;
+                    std::vector<uint8_t> refit_mask(N, 0);
+                    for (size_t i = 0; i < N; ++i) {
+                        const cv::Vec3d pred = R_refit * cv::Vec3d(_cad_centroids[matches[i]]) + t_refit;
+                        const double e = cv::norm(pred - cv::Vec3d(obs_pts[i]));
+                        if (e <= inlier_thresh) {
+                            ++refit_inliers;
+                            refit_err_sum += e * e;
+                            refit_mask[i] = 1;
+                        }
+                    }
+                    const double cur_mean_sq = best_err_sum / std::max(1, best_inliers);
+                    const double ref_mean_sq = refit_err_sum / std::max(1, refit_inliers);
+                    const bool refit_better =
+                        (refit_inliers > best_inliers) ||
+                        (refit_inliers == best_inliers && refit_err_sum <= best_err_sum) ||
+                        (refit_inliers >= std::max(6, best_inliers - 1) && ref_mean_sq <= cur_mean_sq);
+                    if (refit_better) {
+                        best_pose.R = R_refit;
+                        best_pose.t = t_refit;
+                        best_inliers = refit_inliers;
+                        best_err_sum = refit_err_sum;
+                        best_mask = std::move(refit_mask);
+                    }
                 }
             }
         }
@@ -4552,11 +4598,13 @@ void UniversalPoseEstimator::refineMultiScaleMeshICP(const std::vector<cv::Vec3f
                                   nullptr, 0.0, &pol_obs, &fg_normals, nullptr, nullptr, 0.0, diag);
         if (isInTargetWorkspace(t_pol) && cv::norm((R_pol * cad_mid + t_pol) - c_fg) <= max_center_drift + 0.35 * diag) {
             auto pol_cons = evaluateBidirectionalConsensus(R_pol, t_pol, diag, _mesh_pts, _mesh_normals, fg_pts, fx, fy, cx, cy, img_w, img_h, false, &fg_normals, &depth_z16, d_scale_fine);
+            if (pol_obs.valid) {
+                last_icp_obs = pol_obs;
+            }
             if (pol_cons.score >= best_cons.score - 0.005) {
                 R_final = R_pol;
                 t_final = t_pol;
                 final_cons = pol_cons;
-                last_icp_obs = pol_obs;
             }
         }
     }
@@ -4597,7 +4645,7 @@ void UniversalPoseEstimator::refineMultiScaleMeshICP(const std::vector<cv::Vec3f
             runPointToPlaneIcpGeneric(pose.R, pose.t, _mesh_pts, _mesh_normals, fg_pts,
                                       polish_fg_stride, polish_mesh_stride, {polish_scales.back()}, 2,
                                       fx, fy, cx, cy, img_w, img_h, R_stab, t_stab,
-                                      &R_keep, 0.015 * diag * diag, nullptr, &fg_normals, nullptr, &t_keep, 0.008, diag);
+                                      &R_keep, 0.015 * diag * diag, &last_icp_obs, &fg_normals, nullptr, &t_keep, 0.008, diag);
             if (isInTargetWorkspace(t_stab)) {
                 pose.R = R_stab;
                 pose.t = t_stab;
@@ -4613,6 +4661,13 @@ void UniversalPoseEstimator::refineMultiScaleMeshICP(const std::vector<cv::Vec3f
         }
     }
 
+    if (last_icp_obs.valid) {
+        pose.observability_valid = true;
+        pose.weak_rot_axis_count = last_icp_obs.weak_rot_count;
+        pose.weak_trans_axis_count = last_icp_obs.weak_trans_count;
+        pose.rot_cond_ratio = last_icp_obs.rot_cond_ratio;
+        pose.trans_cond_ratio = last_icp_obs.trans_cond_ratio;
+    }
     const int surf_inliers = static_cast<int>(std::round(final_cons.fwd_fit * static_cast<double>(fg_pts.size())));
     pose.rmse_m = final_cons.rmse_m;
     pose.inlier_ratio = final_cons.fwd_fit;
@@ -5705,6 +5760,13 @@ PoseRefinerCallbacks UniversalPoseEstimator::makeTrackerCallbacks() const
             }
         }
         if (out_obs) *out_obs = obs_info;
+        if (obs_info.valid) {
+            cand.observability_valid = true;
+            cand.weak_rot_axis_count = obs_info.weak_rot_count;
+            cand.weak_trans_axis_count = obs_info.weak_trans_count;
+            cand.rot_cond_ratio = obs_info.rot_cond_ratio;
+            cand.trans_cond_ratio = obs_info.trans_cond_ratio;
+        }
 
         if (!_is_floor_standing && !_is_so2_rot_symmetric && obs_info.has_weak_rot_axis && !rgb.empty() && !_mesh_pts.empty()) {
             const int rw = rgb.cols;
@@ -7614,6 +7676,96 @@ cv::Vec3d UniversalPoseEstimator::rotationMatrixToEulerDeg(const cv::Matx33d& R,
         while (yaw < -90.0) yaw += 180.0;
     }
     return cv::Vec3d(roll, pitch, yaw);
+}
+
+bool UniversalPoseEstimator::configureSyntheticCad(const std::string& model_name,
+                                                   const std::vector<cv::Vec3f>& mesh_pts,
+                                                   const std::vector<cv::Vec3f>& mesh_normals,
+                                                   const std::vector<cv::Vec3f>& cad_centroids,
+                                                   const std::vector<float>& cad_descriptors,
+                                                   size_t desc_dim,
+                                                   int symmetry_code,
+                                                   bool is_floor_standing)
+{
+    if (mesh_pts.size() < 16 || mesh_normals.size() != mesh_pts.size() ||
+        cad_centroids.size() < 8 || desc_dim == 0 ||
+        cad_descriptors.size() != cad_centroids.size() * desc_dim) {
+        return false;
+    }
+    _model_name = model_name;
+    _mesh_pts = mesh_pts;
+    _mesh_normals = mesh_normals;
+    _cad_centroids = cad_centroids;
+    _cad_descriptors = cad_descriptors;
+    _desc_dim = desc_dim;
+    _num_cad_samples = cad_centroids.size();
+    _num_obs_points = 1024;
+    _symmetry_code = symmetry_code;
+    _is_floor_standing = is_floor_standing;
+    _topology_type = is_floor_standing ? "FLOOR_STANDING" : "COMPLEX_SOLID";
+    _has_surface_colors = false;
+    _mesh_colors_rgb.clear();
+    _cad_feature_edges.clear();
+    _protrusion_indices.clear();
+
+    cv::Vec3d mn(1e9, 1e9, 1e9), mx(-1e9, -1e9, -1e9);
+    for (const auto& p : _mesh_pts) {
+        for (int k = 0; k < 3; ++k) {
+            mn[k] = std::min(mn[k], static_cast<double>(p[k]));
+            mx[k] = std::max(mx[k], static_cast<double>(p[k]));
+        }
+    }
+    _cad_min = mn;
+    _cad_max = mx;
+    _half_w = 0.5 * (mx[0] - mn[0]);
+    _half_l = 0.5 * (mx[1] - mn[1]);
+    _bot_z = mn[2];
+    _top_z = mx[2];
+    _real_bounding_diag_m = std::max(0.05, cv::norm(_cad_max - _cad_min));
+
+    _tracker_symmetry_matrices.clear();
+    _tracker_symmetry_matrices.push_back(cv::Matx33d::eye());
+    if (_symmetry_code >= 1) {
+        _tracker_symmetry_matrices.push_back(cv::Matx33d(-1, 0, 0, 0, -1, 0, 0, 0, 1));
+    }
+    detectSo2RotationalSymmetry();
+    _tracker.configure(_real_bounding_diag_m, _cad_min, _cad_max, _is_floor_standing, _tracker_symmetry_matrices);
+    _initialized = true;
+    return true;
+}
+
+ObjectPose UniversalPoseEstimator::estimateFromDescriptors(const std::vector<cv::Vec3f>& obs_pts,
+                                                           const std::vector<float>& obs_desc,
+                                                           const cv::Mat& depth_z16,
+                                                           const CameraIntrinsics& intr,
+                                                           bool run_icp,
+                                                           const cv::Vec4d& floor_plane,
+                                                           bool has_floor) const
+{
+    ObjectPose pose;
+    if (!_initialized || obs_pts.size() < 16) return pose;
+
+    pose = solveRansacKabsch(obs_pts, obs_desc, floor_plane, has_floor);
+    if (!pose.valid) return pose;
+
+    const float saved_uniq = pose.corr_uniqueness_ratio;
+    const float saved_margin = pose.corr_mean_margin;
+    const int w = (!depth_z16.empty()) ? depth_z16.cols : intr.width;
+    const int h = (!depth_z16.empty()) ? depth_z16.rows : intr.height;
+
+    if (run_icp) {
+        refineMultiScaleMeshICP(obs_pts, pose, intr, depth_z16, &floor_plane, has_floor);
+    }
+    if (!depth_z16.empty() && depth_z16.type() == CV_16UC1 && w > 0 && h > 0) {
+        pose.bbox_2d = projectCadBoundingBox(pose.R, pose.t, intr, w, h, &pose.corners_2d);
+        if (run_icp) {
+            rescorePoseUnclipped(pose, obs_pts, depth_z16, intr, w, h, false);
+        }
+    }
+    pose.corr_uniqueness_ratio = saved_uniq;
+    pose.corr_mean_margin = saved_margin;
+    pose.valid_depth_pts = static_cast<int>(obs_pts.size());
+    return pose;
 }
 
 } // namespace tmcad

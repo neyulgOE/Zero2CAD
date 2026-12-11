@@ -32,6 +32,13 @@ struct ObjectPose {
     double floor_pitch_deg{0.0};
     bool sparse_depth_fallback{false};
     bool rgb_sil_strong{false};
+    bool observability_valid{false};
+    int weak_rot_axis_count{0};
+    int weak_trans_axis_count{0};
+    double rot_cond_ratio{1.0};
+    double trans_cond_ratio{1.0};
+    float corr_uniqueness_ratio{0.0f};
+    float corr_mean_margin{0.0f};
 
     // Unified Zero2CAD tracking & crystallization fields
     int instance_id{0};

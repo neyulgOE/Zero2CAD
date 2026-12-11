@@ -30,6 +30,24 @@ public:
         return loadUniversalProfile(profile_json_path);
     }
 
+    // Configure an in-memory CAD model & run descriptor-seeded 6DoF estimation (for testing & benchmarking)
+    bool configureSyntheticCad(const std::string& model_name,
+                               const std::vector<cv::Vec3f>& mesh_pts,
+                               const std::vector<cv::Vec3f>& mesh_normals,
+                               const std::vector<cv::Vec3f>& cad_centroids,
+                               const std::vector<float>& cad_descriptors,
+                               size_t desc_dim,
+                               int symmetry_code = 0,
+                               bool is_floor_standing = false);
+
+    ObjectPose estimateFromDescriptors(const std::vector<cv::Vec3f>& obs_pts,
+                                       const std::vector<float>& obs_desc,
+                                       const cv::Mat& depth_z16,
+                                       const CameraIntrinsics& intr,
+                                       bool run_icp = true,
+                                       const cv::Vec4d& floor_plane = cv::Vec4d(0.0, 0.0, 0.0, 0.0),
+                                       bool has_floor = false) const;
+
     ObjectPose estimate(const cv::Mat& rgb,
                         const cv::Mat& depth_z16,
                         const CameraIntrinsics& intr,

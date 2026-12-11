@@ -1,5 +1,6 @@
 #include "CADMaskMatcher.h"
 #include "TemporalPoseTracker.h"
+#include "UniversalPoseEstimator.h"
 #include "z2c/cad/CADHierarchyBuilder.h"
 #include "z2c/engine/ModelFreeTracker.h"
 #include "z2c/engine/SceneGraphManager.h"
@@ -1532,6 +1533,170 @@ int main(int argc, char** argv) {
                 return 51;
             }
             std::cout << "[PASS] Suite 12: TemporalPoseTracker Post-Filter Re-Evaluation & Verified Fallback\n";
+        }
+
+        // =========================================================================
+        // 13. CAD2Pose RANSAC Refit Stats, Correspondence Quality & Per-Axis Observability
+        // =========================================================================
+        {
+            constexpr size_t kD = 16;
+            auto makeDesc16 = [&](const cv::Vec3f& p, const cv::Vec3f& n, std::vector<float>& dst) {
+                const float x = p[0] * 18.0f, y = p[1] * 18.0f, z = p[2] * 18.0f;
+                const float raw[kD] = {
+                    std::sin(x + 0.3f), std::cos(y - 0.5f), std::sin(z + 0.7f),
+                    std::sin(1.7f * x - 1.1f * y), std::cos(1.3f * y + 1.5f * z), std::sin(1.9f * z - 0.9f * x),
+                    std::cos(2.3f * x + 0.4f), std::sin(2.1f * y + 0.8f), std::cos(2.5f * z - 0.2f),
+                    n[0], n[1], n[2], std::sin(x + y + z), std::cos(x - y + 1.4f * z),
+                    10.0f * (p[0] * n[1] - p[1] * n[0]), std::cos(1.5f * (0.5f * x + 0.8f * y - z))
+                };
+                float nrm = 0.0f;
+                for (float v : raw) nrm += v * v;
+                nrm = std::max(1e-6f, std::sqrt(nrm));
+                for (float v : raw) dst.push_back(v / nrm);
+            };
+            auto appendBox = [](std::vector<cv::Vec3f>& pts, std::vector<cv::Vec3f>& nrms,
+                                const cv::Vec3f& c, const cv::Vec3f& h, int n) {
+                for (int a = 0; a < n; ++a) {
+                    for (int b = 0; b < n; ++b) {
+                        const float u = -h[0] + 2.0f * h[0] * a / std::max(1, n - 1);
+                        const float v = -h[1] + 2.0f * h[1] * b / std::max(1, n - 1);
+                        pts.push_back(c + cv::Vec3f(u, v,  h[2])); nrms.emplace_back(0, 0,  1);
+                        pts.push_back(c + cv::Vec3f(u, v, -h[2])); nrms.emplace_back(0, 0, -1);
+                        const float uy = -h[1] + 2.0f * h[1] * a / std::max(1, n - 1);
+                        const float vz = -h[2] + 2.0f * h[2] * b / std::max(1, n - 1);
+                        pts.push_back(c + cv::Vec3f( h[0], uy, vz)); nrms.emplace_back( 1, 0, 0);
+                        pts.push_back(c + cv::Vec3f(-h[0], uy, vz)); nrms.emplace_back(-1, 0, 0);
+                        pts.push_back(c + cv::Vec3f(u,  h[1], vz)); nrms.emplace_back(0,  1, 0);
+                        pts.push_back(c + cv::Vec3f(u, -h[1], vz)); nrms.emplace_back(0, -1, 0);
+                    }
+                }
+            };
+
+            std::vector<cv::Vec3f> br_pts, br_nrms, br_cent;
+            std::vector<float> br_desc;
+            appendBox(br_pts, br_nrms, cv::Vec3f(0.0f, 0.0f, -0.028f), cv::Vec3f(0.048f, 0.032f, 0.012f), 11);
+            appendBox(br_pts, br_nrms, cv::Vec3f(-0.034f, 0.010f, 0.018f), cv::Vec3f(0.014f, 0.022f, 0.036f), 9);
+            const size_t cstep = std::max<size_t>(1, br_pts.size() / 110);
+            for (size_t i = 0; i < br_pts.size(); i += cstep) {
+                br_cent.push_back(br_pts[i]);
+                makeDesc16(br_pts[i], br_nrms[i], br_desc);
+            }
+
+            tmcad::UniversalPoseEstimator est_br;
+            if (!est_br.configureSyntheticCad("asym_lbracket", br_pts, br_nrms, br_cent, br_desc, kD, 0, false)) {
+                std::cerr << "[FAIL] Suite 13 configureSyntheticCad(asym_lbracket) failed\n";
+                return 52;
+            }
+
+            CameraIntrinsics intr13;
+            intr13.width = 320; intr13.height = 240;
+            intr13.fx = 320.0; intr13.fy = 320.0;
+            intr13.cx = 160.0; intr13.cy = 120.0;
+            intr13.ppx = 160.0; intr13.ppy = 120.0;
+            intr13.depth_scale = 0.001;
+
+            const cv::Matx33d R_gt(0.8660254, -0.3535534,  0.3535534,
+                                   0.4330127,  0.8838835, -0.1767767,
+                                  -0.2500000,  0.3061862,  0.9185587);
+            const cv::Vec3d t_gt(0.02, -0.01, 0.44);
+
+            auto renderObs = [&](const std::vector<cv::Vec3f>& pts,
+                                 const std::vector<cv::Vec3f>& nrms,
+                                 const cv::Matx33d& R_g, const cv::Vec3d& t_g,
+                                 std::vector<cv::Vec3f>& obs_p,
+                                 std::vector<float>& obs_d,
+                                 cv::Mat& dep) {
+                obs_p.clear(); obs_d.clear();
+                dep = cv::Mat::zeros(240, 320, CV_16UC1);
+                for (size_t i = 0; i < pts.size(); ++i) {
+                    const cv::Vec3d pc = R_g * cv::Vec3d(pts[i]) + t_g;
+                    const cv::Vec3d nc = R_g * cv::Vec3d(nrms[i]);
+                    if (pc[2] < 0.12 || nc.dot(pc) >= -0.05 * cv::norm(pc)) continue;
+                    const int u = static_cast<int>(std::round(intr13.fx * pc[0] / pc[2] + intr13.cx));
+                    const int v = static_cast<int>(std::round(intr13.fy * pc[1] / pc[2] + intr13.cy));
+                    if (u < 1 || u >= 319 || v < 1 || v >= 239) continue;
+                    const uint16_t dm = static_cast<uint16_t>(std::lround(pc[2] * 1000.0));
+                    uint16_t& pix = dep.at<uint16_t>(v, u);
+                    if (pix == 0 || dm < pix) pix = dm;
+                    obs_p.emplace_back(static_cast<float>(pc[0]), static_cast<float>(pc[1]), static_cast<float>(pc[2]));
+                    makeDesc16(pts[i], nrms[i], obs_d);
+                }
+            };
+
+            std::vector<cv::Vec3f> obs_br;
+            std::vector<float> desc_br;
+            cv::Mat dep_br;
+            renderObs(br_pts, br_nrms, R_gt, t_gt, obs_br, desc_br, dep_br);
+
+            // 13a. RANSAC + Kabsch refit stats & accuracy (run_icp=false)
+            tmcad::ObjectPose p_ransac = est_br.estimateFromDescriptors(obs_br, desc_br, dep_br, intr13, false);
+            const double dR_tr = (R_gt.t() * p_ransac.R)(0, 0) + (R_gt.t() * p_ransac.R)(1, 1) + (R_gt.t() * p_ransac.R)(2, 2);
+            const double rot_err_13a = std::acos(std::clamp(0.5 * (dR_tr - 1.0), -1.0, 1.0)) * 180.0 / 3.14159265358979323846;
+            const double trans_err_13a = cv::norm(p_ransac.t - t_gt) * 1000.0;
+            if (!p_ransac.valid || trans_err_13a > 3.0 || rot_err_13a > 3.0 || p_ransac.rmse_m <= 0.0) {
+                std::cerr << "[FAIL] Suite 13a RANSAC refit failed: valid=" << p_ransac.valid
+                          << " trans_mm=" << trans_err_13a << " rot_deg=" << rot_err_13a << "\n";
+                return 53;
+            }
+
+            // 13b. Structured collapse lowers corr_uniqueness_ratio & corr_mean_margin
+            std::vector<float> desc_col = desc_br;
+            for (size_t i = 0; i < obs_br.size(); ++i) {
+                if ((i % 10) < 7) std::copy_n(br_desc.data(), kD, &desc_col[i * kD]);
+            }
+            tmcad::ObjectPose p_col = est_br.estimateFromDescriptors(obs_br, desc_col, dep_br, intr13, false);
+            if (p_col.corr_uniqueness_ratio >= 0.55f * p_ransac.corr_uniqueness_ratio ||
+                p_col.corr_mean_margin >= p_ransac.corr_mean_margin) {
+                std::cerr << "[FAIL] Suite 13b correspondence collapse telemetry failed: clean_u="
+                          << p_ransac.corr_uniqueness_ratio << " col_u=" << p_col.corr_uniqueness_ratio << "\n";
+                return 54;
+            }
+
+            // 13c. Observability telemetry contrasts well-conditioned bracket vs SO(2) cylinder
+            tmcad::ObjectPose p_br_icp = est_br.estimateFromDescriptors(obs_br, desc_br, dep_br, intr13, true);
+            if (!p_br_icp.valid || !p_br_icp.observability_valid || p_br_icp.rot_cond_ratio >= 8.0) {
+                std::cerr << "[FAIL] Suite 13c bracket observability unexpected: obs_valid=" << p_br_icp.observability_valid
+                          << " cond_rot=" << p_br_icp.rot_cond_ratio << "\n";
+                return 55;
+            }
+
+            std::vector<cv::Vec3f> cyl_pts, cyl_nrms, cyl_cent;
+            std::vector<float> cyl_desc;
+            for (int iz = 0; iz < 18; ++iz) {
+                const float z = -0.0475f + 0.095f * iz / 17.0f;
+                for (int ia = 0; ia < 36; ++ia) {
+                    const float th = static_cast<float>(2.0 * 3.14159265358979323846 * ia / 36.0);
+                    cyl_pts.emplace_back(0.035f * std::cos(th), 0.035f * std::sin(th), z);
+                    cyl_nrms.emplace_back(std::cos(th), std::sin(th), 0.0f);
+                }
+            }
+            for (int ir = 1; ir <= 6; ++ir) {
+                const float r = 0.035f * ir / 6.0f;
+                for (int ia = 0; ia < ir * 6; ++ia) {
+                    const float th = static_cast<float>(2.0 * 3.14159265358979323846 * ia / (ir * 6));
+                    cyl_pts.emplace_back(r * std::cos(th), r * std::sin(th),  0.0475f); cyl_nrms.emplace_back(0, 0,  1);
+                    cyl_pts.emplace_back(r * std::cos(th), r * std::sin(th), -0.0475f); cyl_nrms.emplace_back(0, 0, -1);
+                }
+            }
+            const size_t cyl_step = std::max<size_t>(1, cyl_pts.size() / 110);
+            for (size_t i = 0; i < cyl_pts.size(); i += cyl_step) {
+                cyl_cent.push_back(cyl_pts[i]);
+                makeDesc16(cyl_pts[i], cyl_nrms[i], cyl_desc);
+            }
+            tmcad::UniversalPoseEstimator est_cyl;
+            est_cyl.configureSyntheticCad("so2_cylinder", cyl_pts, cyl_nrms, cyl_cent, cyl_desc, kD, 2, false);
+            std::vector<cv::Vec3f> obs_cyl;
+            std::vector<float> desc_cyl;
+            cv::Mat dep_cyl;
+            renderObs(cyl_pts, cyl_nrms, R_gt, cv::Vec3d(0.0, 0.0, 0.45), obs_cyl, desc_cyl, dep_cyl);
+            tmcad::ObjectPose p_cyl_icp = est_cyl.estimateFromDescriptors(obs_cyl, desc_cyl, dep_cyl, intr13, true);
+            if (!p_cyl_icp.valid || !p_cyl_icp.observability_valid ||
+                (p_cyl_icp.weak_rot_axis_count < 1 && p_cyl_icp.rot_cond_ratio <= 8.0)) {
+                std::cerr << "[FAIL] Suite 13c cylinder weak rotational observability missed: weak_r="
+                          << p_cyl_icp.weak_rot_axis_count << " cond_rot=" << p_cyl_icp.rot_cond_ratio << "\n";
+                return 56;
+            }
+            std::cout << "[PASS] Suite 13: CAD2Pose RANSAC Refit, Correspondence Quality & Per-Axis Observability\n";
         }
     }
 

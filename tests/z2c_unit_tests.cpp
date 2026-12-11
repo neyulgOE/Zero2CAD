@@ -1434,6 +1434,105 @@ int main(int argc, char** argv) {
             std::cout << "[PASS] Suite 11: HOLD Freshness, Recorder Intrinsics, Matcher Bounds & TSDF Normals (pts="
                       << pl_nrms.size() << ")\n";
         }
+
+        // =========================================================================
+        // 12. TemporalPoseTracker Post-Filter Re-Evaluation & Verified Fallback
+        // =========================================================================
+        {
+            CameraIntrinsics intr_t;
+            intr_t.width = 320; intr_t.height = 240;
+            intr_t.fx = 320.0; intr_t.fy = 320.0;
+            intr_t.cx = 160.0; intr_t.cy = 120.0;
+            intr_t.ppx = 160.0; intr_t.ppy = 120.0;
+            intr_t.depth_scale = 0.001;
+
+            cv::Mat dep_t = cv::Mat::zeros(240, 320, CV_16UC1);
+            for (int y = 95; y <= 145; ++y) {
+                for (int x = 135; x <= 185; ++x) {
+                    dep_t.at<uint16_t>(y, x) = 400;
+                }
+            }
+
+            tmcad::ObjectPose init_p;
+            init_p.valid = true;
+            init_p.R = cv::Matx33d::eye();
+            init_p.t = cv::Vec3d(0.0, 0.0, 0.40);
+            init_p.bbox_2d = cv::Rect2f(125.0f, 85.0f, 70.0f, 70.0f);
+            init_p.confidence = 0.85f;
+            init_p.rmse_m = 0.004;
+            init_p.inliers_count = 60;
+
+            tmcad::TemporalPoseTracker tracker;
+            tracker.configure(0.14, cv::Vec3d(-0.04, -0.04, -0.04), cv::Vec3d(0.04, 0.04, 0.04), false, {});
+            tracker.setEnabled(true);
+
+            tmcad::PoseRefinerCallbacks cb_pass;
+            cb_pass.runLocalIcp = [](const cv::Mat&, const cv::Mat&, const std::vector<cv::Vec3f>&,
+                                     tmcad::ObjectPose& cand, const CameraIntrinsics&, IcpObservability6DoF*) {
+                cand.t = cv::Vec3d(0.0, 0.0, 0.415);
+            };
+            cb_pass.evaluatePose = [](const std::vector<cv::Vec3f>&, const cv::Mat&, double,
+                                      tmcad::ObjectPose& p, const CameraIntrinsics&) -> bool {
+                const double dz = std::abs(p.t[2] - 0.40);
+                p.rmse_m = 0.002 + dz;
+                p.confidence = static_cast<float>(0.90 - 5.0 * dz);
+                p.inliers_count = 80;
+                return true;
+            };
+            cb_pass.finalizeGeometry = [](tmcad::ObjectPose& p, const CameraIntrinsics&, int, int) {
+                p.valid = true;
+            };
+
+            tracker.updateFromGlobal(init_p, cv::Mat(), cv::Vec4d(), false, intr_t, cb_pass);
+            tmcad::ObjectPose out_filt;
+            std::vector<cv::Vec3f> fg_pts;
+            if (!tracker.trackFrame(cv::Mat(), dep_t, intr_t, cb_pass, out_filt, fg_pts) ||
+                std::abs(out_filt.t[2] - 0.4138) > 1e-4) {
+                std::cerr << "[FAIL] Suite 12a expected EMA-filtered pose z~0.4138, got z=" << out_filt.t[2] << "\n";
+                return 49;
+            }
+            const double expected_rmse = 0.002 + std::abs(out_filt.t[2] - 0.40);
+            const float expected_conf = static_cast<float>(0.90 - 5.0 * std::abs(out_filt.t[2] - 0.40));
+            if (std::abs(out_filt.rmse_m - expected_rmse) > 1e-6 ||
+                std::abs(out_filt.confidence - expected_conf) > 1e-4f) {
+                std::cerr << "[FAIL] Suite 12a metrics stale after EMA filter: rmse=" << out_filt.rmse_m
+                          << " expected=" << expected_rmse << "\n";
+                return 50;
+            }
+
+            // Case 2: filtered pose fails re-evaluation -> must fall back to verified raw pose
+            tracker.reset();
+            tracker.configure(0.14, cv::Vec3d(-0.04, -0.04, -0.04), cv::Vec3d(0.04, 0.04, 0.04), false, {});
+            tracker.setEnabled(true);
+
+            tmcad::PoseRefinerCallbacks cb_reject = cb_pass;
+            cb_reject.runLocalIcp = [](const cv::Mat&, const cv::Mat&, const std::vector<cv::Vec3f>&,
+                                       tmcad::ObjectPose& cand, const CameraIntrinsics&, IcpObservability6DoF*) {
+                cand.t = cv::Vec3d(0.0, 0.0, 0.420);
+            };
+            cb_reject.evaluatePose = [](const std::vector<cv::Vec3f>&, const cv::Mat&, double,
+                                        tmcad::ObjectPose& p, const CameraIntrinsics&) -> bool {
+                if (p.t[2] < 0.4195) {
+                    return false;
+                }
+                p.rmse_m = 0.0035;
+                p.confidence = 0.88f;
+                p.inliers_count = 75;
+                return true;
+            };
+
+            tracker.updateFromGlobal(init_p, cv::Mat(), cv::Vec4d(), false, intr_t, cb_reject);
+            tmcad::ObjectPose out_fb;
+            if (!tracker.trackFrame(cv::Mat(), dep_t, intr_t, cb_reject, out_fb, fg_pts) ||
+                std::abs(out_fb.t[2] - 0.420) > 1e-6 ||
+                std::abs(out_fb.rmse_m - 0.0035) > 1e-6 ||
+                std::abs(out_fb.confidence - 0.88f) > 1e-4f) {
+                std::cerr << "[FAIL] Suite 12b fallback to verified raw pose failed: z=" << out_fb.t[2]
+                          << " rmse=" << out_fb.rmse_m << "\n";
+                return 51;
+            }
+            std::cout << "[PASS] Suite 12: TemporalPoseTracker Post-Filter Re-Evaluation & Verified Fallback\n";
+        }
     }
 
     std::cout << "=== ALL ZERO2CAD TESTS PASSED ===\n";

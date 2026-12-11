@@ -2704,37 +2704,58 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
                 if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
                 if (_bar_smart_build) _bar_smart_build->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
-                    const QString session_ply = session_dir + "/mesh.ply";
-                    if (QFileInfo::exists(session_ply)) QFile::remove(session_ply);
-                    QFile::copy(out_ply, session_ply);
-
-                    _current_mesh_path = out_ply;
-                    _scan_has_mesh = true;
-                    _edit_train_name->setText(name);
-                    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
-                    _viewport_3d->loadMeshFile(out_ply);
-                    populateOfflineMeshesList(out_ply);
-                    populateCadFilesList(out_ply);
-                    if (_lbl_saved_mesh_path) {
-                        const QString rel = QDir(resolveProjectRoot()).relativeFilePath(out_ply);
-                        _lbl_saved_mesh_path->setText("💾 Đã lưu: " + (rel.startsWith("..") ? out_ply : rel));
-                        _lbl_saved_mesh_path->setToolTip(out_ply);
-                    }
                     QString q_status, q_reasons;
                     readSmartReportQuality(report_json, q_status, q_reasons);
-                    if (q_status == "partial") {
-                        if (_lbl_live_scan_hint) {
-                            _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:700;");
-                            _lbl_live_scan_hint->setText(
-                                "⚠ Mesh một phần (Partial — hở mặt hoặc thiếu Lượt 2): hãy chụp thêm góc chồng lấn trước khi chuẩn hóa CAD/Train AI.");
+                    const bool is_complete = (q_status == "complete");
+                    const bool is_partial = (q_status == "partial");
+
+                    _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
+                    _viewport_3d->loadMeshFile(out_ply);
+                    populateOfflineMeshesList(is_complete ? out_ply : QString());
+
+                    if (is_complete) {
+                        const QString session_ply = session_dir + "/mesh.ply";
+                        if (QFileInfo::exists(session_ply)) QFile::remove(session_ply);
+                        QFile::copy(out_ply, session_ply);
+
+                        _current_mesh_path = out_ply;
+                        _scan_has_mesh = true;
+                        _edit_train_name->setText(name);
+                        populateCadFilesList(out_ply);
+                        if (_lbl_saved_mesh_path) {
+                            const QString rel = QDir(resolveProjectRoot()).relativeFilePath(out_ply);
+                            _lbl_saved_mesh_path->setText("💾 Đã lưu: " + (rel.startsWith("..") ? out_ply : rel));
+                            _lbl_saved_mesh_path->setToolTip(out_ply);
                         }
-                        appendLog("⚠ Mesh chỉ đạt mức PARTIAL (" + q_reasons + "): " + out_ply);
-                    } else {
                         if (_lbl_live_scan_hint) {
                             _lbl_live_scan_hint->setStyleSheet("color:#4ade80; font-size:11px; font-weight:700;");
                             _lbl_live_scan_hint->setText("🎉 Hoàn tất Mesh 6 mặt chuẩn tâm OBB! Sẵn sàng chuẩn hóa CAD hoặc Train AI.");
                         }
                         appendLog("🎉 Đúc Mesh 6 mặt thành công: " + out_ply);
+                    } else if (is_partial) {
+                        _scan_has_mesh = false;
+                        _current_mesh_path.clear();
+                        if (_lbl_saved_mesh_path) {
+                            const QString rel = QDir(resolveProjectRoot()).relativeFilePath(out_ply);
+                            _lbl_saved_mesh_path->setText("⚠ [PARTIAL] " + (rel.startsWith("..") ? out_ply : rel));
+                            _lbl_saved_mesh_path->setToolTip(out_ply + "\nLý do: " + q_reasons);
+                        }
+                        if (_lbl_live_scan_hint) {
+                            _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:700;");
+                            const QString reason_txt = q_reasons.isEmpty() ? QString("thiếu độ phủ hoặc mesh hở") : q_reasons;
+                            _lbl_live_scan_hint->setText(
+                                "⚠ Mesh PARTIAL (" + reason_txt + "): chỉ xem trước, chưa đánh dấu hoàn tất. Hãy chụp thêm góc chồng lấn.");
+                        }
+                        appendLog("⚠ Mesh chỉ đạt mức PARTIAL (" + q_reasons + ") — không đánh dấu hoàn tất: " + out_ply);
+                    } else {
+                        _scan_has_mesh = false;
+                        _current_mesh_path.clear();
+                        if (_lbl_live_scan_hint) {
+                            _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:700;");
+                            _lbl_live_scan_hint->setText(
+                                "⚠ Không xác minh được quality_status từ báo cáo (" + q_status + ") — chưa đánh dấu hoàn tất.");
+                        }
+                        appendLog("⚠ Thiếu hoặc không hợp lệ smart_scan_report (" + report_json + "): status=" + q_status);
                     }
                 } else {
                     if (_lbl_live_scan_hint) {
@@ -2880,20 +2901,28 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
                 _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
                 _bar_offline_prog->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
-                    _current_mesh_path = out_ply;
-                    _scan_has_mesh = true;
+                    QString q_status, q_reasons;
+                    bool is_complete = true;
+                    if (mode == "smart_multiview") {
+                        readSmartReportQuality(report_path, q_status, q_reasons);
+                        is_complete = (q_status == "complete");
+                    }
                     _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
                     _viewport_3d->loadMeshFile(out_ply);
                     populateOfflineMeshesList();
-                    populateCadFilesList();
-                    QString q_status, q_reasons;
-                    if (mode == "smart_multiview") {
-                        readSmartReportQuality(report_path, q_status, q_reasons);
-                    }
-                    if (q_status == "partial") {
-                        appendLog("⚠ Dựng Mesh Offline đạt mức PARTIAL (" + q_reasons + "): " + out_ply);
-                    } else {
+                    if (is_complete) {
+                        _current_mesh_path = out_ply;
+                        _scan_has_mesh = true;
+                        populateCadFilesList();
                         appendLog("🎉 Dựng Mesh Offline hoàn tất: " + out_ply);
+                    } else if (q_status == "partial") {
+                        _scan_has_mesh = false;
+                        _current_mesh_path.clear();
+                        appendLog("⚠ Dựng Mesh Offline đạt mức PARTIAL (" + q_reasons + ") — chỉ xem trước, chưa đánh dấu hoàn tất: " + out_ply);
+                    } else {
+                        _scan_has_mesh = false;
+                        _current_mesh_path.clear();
+                        appendLog("⚠ Không xác minh được quality_status từ báo cáo (" + report_path + "): status=" + q_status);
                     }
                 } else if (code != 0) {
                     appendLog("⚠ Dựng Mesh Offline kết thúc với mã " + QString::number(code) + " (mở Nhật ký để xem chi tiết).");

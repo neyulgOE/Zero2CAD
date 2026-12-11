@@ -3997,6 +3997,7 @@ def _evaluate_and_finalize_quality_report(
 
     res_vals = [float(v) for v in per_view_residual_mm.values() if np.isfinite(v)]
     median_res_mm = round(float(np.median(res_vals)), 2) if res_vals else None
+    p90_res_mm = round(float(np.percentile(res_vals, 90)), 2) if res_vals else None
     max_res_mm = round(float(np.max(res_vals)), 2) if res_vals else None
 
     n_verts = len(mesh.vertices) if mesh is not None else 0
@@ -4036,6 +4037,7 @@ def _evaluate_and_finalize_quality_report(
             "num_mesh_components_raw": int(num_mesh_components_raw),
             "mesh_observed_coverage": mesh_observed_coverage,
             "median_view_residual_mm": median_res_mm,
+            "p90_view_residual_mm": p90_res_mm,
             "max_view_residual_mm": max_res_mm,
             "per_view_residual_mm": per_view_residual_mm,
             "vertices": int(n_verts),
@@ -4064,6 +4066,10 @@ def _evaluate_and_finalize_quality_report(
         partial_reasons.append(f"low_registration_ratio:{reg_ratio:.2f}")
     if median_res_mm is not None and median_res_mm > 6.5:
         partial_reasons.append(f"high_depth_residual_mm:{median_res_mm}")
+    if p90_res_mm is not None and p90_res_mm > 9.0:
+        partial_reasons.append(f"high_p90_depth_residual_mm:{p90_res_mm}")
+    if max_res_mm is not None and max_res_mm > 12.0:
+        partial_reasons.append(f"outlier_view_residual_mm:{max_res_mm}")
     if mode == "cuboid_volumetric" and len((extra_fields or {}).get("faces_observed", [])) < 4:
         partial_reasons.append("cuboid_fewer_than_4_faces")
     if mode.startswith("tsdf_") and mesh_observed_coverage is not None:
@@ -4099,6 +4105,7 @@ def _evaluate_and_finalize_quality_report(
         "num_mesh_components_raw": int(num_mesh_components_raw),
         "mesh_observed_coverage": mesh_observed_coverage,
         "median_view_residual_mm": median_res_mm,
+        "p90_view_residual_mm": p90_res_mm,
         "max_view_residual_mm": max_res_mm,
         "per_view_residual_mm": per_view_residual_mm,
         "vertices": int(n_verts),
@@ -4788,6 +4795,35 @@ def build_smart_multiview_mesh(
                     pc_upd = o3d.geometry.PointCloud(pcds_obj[idx])
                     pc_upd.transform(T_new)
                     trans_clouds[idx] = pc_upd
+
+        # Drop severe cross-view LOO outliers before TSDF fusion while preserving >= 2 views
+        if len(reg_ids) >= 3 and len(trans_clouds) >= 3:
+            from scipy.spatial import cKDTree
+            dropped_outliers: List[Tuple[int, float, float]] = []
+            for idx in reg_ids:
+                if idx not in trans_clouds:
+                    continue
+                loo_chunks = [
+                    np.asarray(trans_clouds[j].points, dtype=np.float64)
+                    for j in reg_ids if j != idx and j in trans_clouds and len(trans_clouds[j].points) > 0
+                ]
+                if not loo_chunks:
+                    continue
+                loo_pts = np.vstack(loo_chunks)
+                src_pts = np.asarray(trans_clouds[idx].points, dtype=np.float64)
+                if len(loo_pts) < 40 or len(src_pts) < 20:
+                    continue
+                dists_loo, _ = cKDTree(loo_pts).query(src_pts)
+                med_loo_mm = float(np.median(dists_loo) * 1000.0)
+                fit_loo = float(np.mean(dists_loo <= 0.012))
+                if med_loo_mm > 12.0 or (fit_loo < 0.15 and med_loo_mm > 8.0):
+                    dropped_outliers.append((idx, med_loo_mm, fit_loo))
+            if dropped_outliers and (len(reg_ids) - len(dropped_outliers)) >= 2:
+                drop_set = {item[0] for item in dropped_outliers}
+                reg_ids = [idx for idx in reg_ids if idx not in drop_set]
+                passes_merged = sorted({metas[k]["pass_id"] for k in reg_ids})
+                drop_desc = ", ".join(f"kf{idx}(med={mm:.1f}mm,fit={ft:.2f})" for idx, mm, ft in dropped_outliers)
+                print(f"   [Stage 4] Dropped {len(dropped_outliers)} outlier view(s) before TSDF fusion: {drop_desc}")
 
     # Gentle diffuse white-point lift across general TSDF RGB frames if scene is backlit/underexposed
     tsdf_fg_vals = []

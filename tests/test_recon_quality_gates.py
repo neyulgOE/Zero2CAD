@@ -389,6 +389,39 @@ class TestReconQualityGates(unittest.TestCase):
                         smb.main()
                     self.assertEqual(cm.exception.code, 3)
 
+    def test_outlier_view_residual_triggers_partial_gate(self):
+        import open3d as o3d
+        mesh = o3d.geometry.TriangleMesh.create_box(width=0.06, height=0.06, depth=0.06)
+        with tempfile.TemporaryDirectory() as d:
+            out_ply = os.path.join(d, "box.ply")
+            rep_json = os.path.join(d, "box_report.json")
+            rep = smb._evaluate_and_finalize_quality_report(
+                mode="tsdf_mechanical",
+                title="OutlierGateTest",
+                mesh=mesh,
+                out_ply=out_ply,
+                report_path=rep_json,
+                n_input_kf=5,
+                n_valid_stage1_kf=5,
+                reg_ids=[0, 1, 2, 3, 4],
+                input_passes=[1, 2],
+                passes_merged=[1, 2],
+                num_verified_edges=6,
+                num_graph_components=1,
+                num_mesh_components_raw=1,
+                per_view_residual_mm={"0": 1.0, "1": 1.1, "2": 1.2, "3": 1.3, "4": 16.5},
+                mesh_observed_coverage=0.92,
+                extra_fields=None,
+                t0=0.0,
+                stage_sec=0.1,
+            )
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["quality_status"], "partial")
+            self.assertLess(rep["median_view_residual_mm"], 2.0)
+            self.assertEqual(rep["max_view_residual_mm"], 16.5)
+            self.assertIsNotNone(rep["p90_view_residual_mm"])
+            self.assertIn("outlier_view_residual_mm:16.5", rep["quality_reasons"])
+
 
 if __name__ == "__main__":
     unittest.main()

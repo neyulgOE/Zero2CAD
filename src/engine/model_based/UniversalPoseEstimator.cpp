@@ -4802,14 +4802,16 @@ void UniversalPoseEstimator::refinePoseUniversalCrease2D3D(ObjectPose& pose,
             cv::Vec3d best_t_2d = pose.t;
             bool changed_2d = false;
 
-            const cv::Matx33d R_try = pose.R * R_pole_local;
-            for (const cv::Vec3d& t_try : {pose.t, world_mid - R_try * cad_mid}) {
-                const double err_try = eval2DEdgeDist(R_try, t_try);
-                if (err_try + 0.30 < best_err) {
-                    best_err = err_try;
-                    best_R_2d = R_try;
-                    best_t_2d = t_try;
-                    changed_2d = true;
+            for (const cv::Matx33d& R_local : {R_azim_local, R_pole_local}) {
+                const cv::Matx33d R_try = pose.R * R_local;
+                for (const cv::Vec3d& t_try : {pose.t, world_mid - R_try * cad_mid}) {
+                    const double err_try = eval2DEdgeDist(R_try, t_try);
+                    if (err_try + 0.30 < best_err) {
+                        best_err = err_try;
+                        best_R_2d = R_try;
+                        best_t_2d = t_try;
+                        changed_2d = true;
+                    }
                 }
             }
             if (changed_2d && !icp_cloud.empty()) {

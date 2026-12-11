@@ -914,6 +914,7 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
     //    - Khi trục yếu vừa snap 360°: mở chốt gr=1.0, ar=0.85 để xoay quai ra sau ngay trong 1-2 frame.
     const cv::Vec3d prev_track_t = _track_pose.t;
     const cv::Matx33d prev_track_R = _track_pose.R;
+    const ObjectPose cand_verified_raw = cand;
     if (_track_pose.valid && !is_weak_recheck) {
         const cv::Vec3d dt_cam = cand.t - _track_pose.t;
         const cv::Vec3d dr_cam = so3Log(cand.R * _track_pose.R.t());
@@ -964,6 +965,12 @@ bool TemporalPoseTracker::trackFrame(const cv::Mat& rgb,
         }
         if (cb.finalizeGeometry) {
             cb.finalizeGeometry(cand, intr, w, h);
+        }
+        if (cb.evaluatePose && !cb.evaluatePose(out_local_fg, depth_z16, sil_cost, cand, intr)) {
+            cand = cand_verified_raw;
+            if (cb.finalizeGeometry) {
+                cb.finalizeGeometry(cand, intr, w, h);
+            }
         }
     }
 

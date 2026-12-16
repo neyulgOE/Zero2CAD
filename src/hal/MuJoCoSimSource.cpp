@@ -25,6 +25,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
+#ifdef Z2C_HAS_MUJOCO
 void mat33ToQuatWxyz(const cv::Matx33d& R, double q[4]) {
     const double tr = R(0, 0) + R(1, 1) + R(2, 2);
     if (tr > 0.0) {
@@ -57,6 +58,7 @@ void mat33ToQuatWxyz(const cv::Matx33d& R, double q[4]) {
         for (int i = 0; i < 4; ++i) q[i] /= n;
     }
 }
+#endif
 
 cv::Matx33d rpyDegToMat33(double roll_deg, double pitch_deg, double yaw_deg) {
     const double rx = roll_deg * kPi / 180.0;

@@ -13,6 +13,8 @@
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +23,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 
 using namespace z2c;
 
@@ -1700,6 +1703,65 @@ int main(int argc, char** argv) {
                 return 56;
             }
             std::cout << "[PASS] Suite 13: CAD2Pose RANSAC Refit, Correspondence Quality & Per-Axis Observability\n";
+        }
+
+        // =========================================================================
+        // 14. SceneGraphManager Non-Blocking UI Queries & Generation-Guarded Reset
+        // =========================================================================
+        {
+            CameraIntrinsics intr14(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+            RgbdFrame f14 = renderSyntheticTabletopCube(intr14, cv::Matx33d::eye(), cv::Vec3d(0.0, 0.02, 0.35));
+            SceneGraphManager mgr14;
+            const int fid = mgr14.spawnModelFreeFromClick(f14, cv::Point(160, 120), "cube_conc");
+            if (fid < 0 || !mgr14.hasActiveModelFreeObject()) {
+                std::cerr << "[FAIL] Suite 14 failed to spawn ModelFreeTracker for concurrency test\n";
+                return 57;
+            }
+
+            std::atomic<bool> stop_worker{false};
+            std::atomic<int> worker_iters{0};
+            std::thread worker([&]() {
+                while (!stop_worker.load(std::memory_order_relaxed)) {
+                    (void)mgr14.processFrame(f14, false, cv::Rect(), false, true);
+                    worker_iters.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+
+            // Wait until worker starts processing frames
+            while (worker_iters.load(std::memory_order_relaxed) < 2) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            uint64_t rev = 0;
+            bool cov = false;
+            double max_ui_ms = 0.0;
+            for (int k = 0; k < 25; ++k) {
+                const auto t0 = std::chrono::steady_clock::now();
+                (void)mgr14.hasCadModel();
+                (void)mgr14.hasActiveModelFreeObject();
+                mgr14.resetTrackingState();
+                (void)mgr14.captureRenderSnapshot(true, false, false, rev, cov);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (ms > max_ui_ms) max_ui_ms = ms;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            const auto tc0 = std::chrono::steady_clock::now();
+            mgr14.clearModelFreeObjects();
+            const double clear_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            const bool active_immediately_after_clear = mgr14.hasActiveModelFreeObject();
+
+            stop_worker.store(true, std::memory_order_relaxed);
+            worker.join();
+
+            if (active_immediately_after_clear || mgr14.hasActiveModelFreeObject() || max_ui_ms > 15.0 || clear_ms > 15.0) {
+                std::cerr << "[FAIL] Suite 14 concurrency/non-blocking check failed: active_after="
+                          << active_immediately_after_clear << " max_ui_ms=" << max_ui_ms
+                          << " clear_ms=" << clear_ms << "\n";
+                return 58;
+            }
+            std::cout << "[PASS] Suite 14: SceneGraphManager Non-Blocking UI Queries & Reset (max_ui="
+                      << max_ui_ms << " ms, iters=" << worker_iters.load() << ")\n";
         }
     }
 

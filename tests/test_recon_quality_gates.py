@@ -422,6 +422,70 @@ class TestReconQualityGates(unittest.TestCase):
             self.assertIsNotNone(rep["p90_view_residual_mm"])
             self.assertIn("outlier_view_residual_mm:16.5", rep["quality_reasons"])
 
+    def test_shared_quality_gate_module_and_slam_schema(self):
+        import open3d as o3d
+        import recon_quality_gate as rqg
+
+        # 1. Open mesh under slam_tsdf mode preserves tracking extra_fields and flags partial
+        open_mesh = o3d.geometry.TriangleMesh.create_box(width=0.06, height=0.06, depth=0.06)
+        tris = np.asarray(open_mesh.triangles)
+        open_mesh.triangles = o3d.utility.Vector3iVector(tris[:-2])  # remove 1 face -> non-watertight
+        with tempfile.TemporaryDirectory() as d:
+            out_ply = os.path.join(d, "slam_open.ply")
+            rep_json = os.path.join(d, "tracking_report.json")
+            rep = rqg.evaluate_and_finalize_quality_report(
+                mode="slam_tsdf",
+                title="SLAM Object Builder",
+                mesh=open_mesh,
+                out_ply=out_ply,
+                report_path=rep_json,
+                n_input_kf=10,
+                n_valid_stage1_kf=10,
+                reg_ids=list(range(8)),
+                input_passes=[1],
+                passes_merged=[1],
+                num_verified_edges=7,
+                num_graph_components=1,
+                num_mesh_components_raw=1,
+                per_view_residual_mm={},
+                mesh_observed_coverage=None,
+                extra_fields={"trusted_indices": [0, 1, 2, 3, 4, 5, 6, 7], "pgo_diagnostics": {"edges": 7}},
+                t0=0.0,
+                stage_sec=0.0,
+            )
+            self.assertEqual(rep["quality_status"], "partial")
+            self.assertFalse(rep["ok"])
+            self.assertIn("non_watertight_mesh", rep["quality_reasons"])
+            self.assertEqual(rep["trusted_indices"], [0, 1, 2, 3, 4, 5, 6, 7])
+            self.assertEqual(rep["pgo_diagnostics"]["edges"], 7)
+
+            # 2. Closed mesh under slam_tsdf reaches complete
+            closed_mesh = o3d.geometry.TriangleMesh.create_box(width=0.06, height=0.06, depth=0.06)
+            out_ply2 = os.path.join(d, "slam_closed.ply")
+            rep_json2 = os.path.join(d, "tracking_report_ok.json")
+            rep2 = rqg.evaluate_and_finalize_quality_report(
+                mode="slam_tsdf",
+                title="SLAM Object Builder",
+                mesh=closed_mesh,
+                out_ply=out_ply2,
+                report_path=rep_json2,
+                n_input_kf=10,
+                n_valid_stage1_kf=10,
+                reg_ids=list(range(8)),
+                input_passes=[1],
+                passes_merged=[1],
+                num_verified_edges=7,
+                num_graph_components=1,
+                num_mesh_components_raw=1,
+                per_view_residual_mm={},
+                mesh_observed_coverage=None,
+                extra_fields={"trusted_indices": [0, 1, 2, 3, 4, 5, 6, 7]},
+                t0=0.0,
+                stage_sec=0.0,
+            )
+            self.assertEqual(rep2["quality_status"], "complete")
+            self.assertTrue(rep2["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

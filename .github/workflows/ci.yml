@@ -1,0 +1,48 @@
+name: Zero2CAD Headless SDK & Quality Gate CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  headless-build-and-test:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libopencv-dev libeigen3-dev curl python3-pip
+
+      - name: Download ONNX Runtime C/C++ SDK (CPU)
+        run: |
+          mkdir -p libs/onnxruntime
+          curl -sSL https://github.com/microsoft/onnxruntime/releases/download/v1.17.3/onnxruntime-linux-x64-1.17.3.tgz -o /tmp/ort.tgz
+          tar -xzf /tmp/ort.tgz -C /tmp
+          cp -r /tmp/onnxruntime-linux-x64-1.17.3/include libs/onnxruntime/
+          cp -r /tmp/onnxruntime-linux-x64-1.17.3/lib libs/onnxruntime/
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install numpy opencv-python-headless scipy open3d trimesh Pillow PyYAML onnx onnxruntime
+
+      - name: Configure & Build Headless SDK
+        run: |
+          cmake -B build_ci \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZ2C_BUILD_STUDIO_GUI=OFF \
+            -DZ2C_WITH_REALSENSE=OFF \
+            -DZ2C_WITH_MUJOCO=OFF \
+            -DZ2C_ONNXRUNTIME_ROOT="${{ github.workspace }}/libs/onnxruntime"
+          cmake --build build_ci -j"$(nproc)"
+
+      - name: Run CTest Suite
+        run: |
+          ctest --test-dir build_ci --output-on-failure

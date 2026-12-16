@@ -9,8 +9,10 @@ from tracking_utils import _run_cotracker_recovery
 
 import os
 import sys
+import time
 import argparse
 import math
+from recon_quality_gate import evaluate_and_finalize_quality_report
 import numpy as np
 import open3d as o3d
 import cv2
@@ -522,8 +524,11 @@ def main():
                         help="Ngưỡng đồng thuận độ sâu đa góc nhìn (mm, mặc định 10.0)")
     parser.add_argument("--mv-hole-fill", action=argparse.BooleanOptionalAction, default=True,
                         help="Bù các pixel mất IR (depth==0) trong mask từ góc nhìn lân cận đồng thuận")
+    parser.add_argument("--require-complete", action="store_true", default=False,
+                        help="Exit with code 3 unless quality_status == 'complete'")
 
     args = parser.parse_args()
+    t_start_main = time.perf_counter()
 
     # ── 1. Load dataset ────────────────────────────────────────────────────
     print("1. Loading dataset...")
@@ -630,7 +635,8 @@ def main():
                 depth_np[_f_idx],
                 mask=masks[_f_idx],
                 fx=float(_K[0, 0]), fy=float(_K[1, 1]),
-                cx=float(_K[0, 2]), cy=float(_K[1, 2])
+                cx=float(_K[0, 2]), cy=float(_K[1, 2]),
+                depth_scale=float(dataset_depth_scale),
             )
         print(f"   Completed depth pre-filtering on {n_frames} frames.")
 
@@ -1559,12 +1565,38 @@ def main():
         print("\n8.8. Closing non-planar scan-loss boundaries...")
         mesh, _closure_report = close_nonplanar_mesh_boundaries(mesh, args.voxel)
 
-    # ── 9. Save ───────────────────────────────────────────────────────────
+    # ── 9. Save & Unified Quality Gate Report ─────────────────────────────
     out = (args.output if args.output
            else os.path.join(args.dataset_dir, "scanned_object_slam_mesh.ply"))
-    o3d.io.write_triangle_mesh(out, mesh, write_ascii=False)
+    existing_tracking_fields = {}
+    if os.path.isfile(report_path):
+        try:
+            with open(report_path, "r", encoding="utf-8") as _rf:
+                existing_tracking_fields = json.load(_rf)
+        except Exception:
+            existing_tracking_fields = {}
+    rep_final = evaluate_and_finalize_quality_report(
+        mode="slam_tsdf",
+        title="SLAM Object Builder",
+        mesh=mesh,
+        out_ply=out,
+        report_path=report_path,
+        n_input_kf=n_frames,
+        n_valid_stage1_kf=sum(1 for m in masks if m is not None),
+        reg_ids=list(fuse_indices),
+        input_passes=[1],
+        passes_merged=[1],
+        num_verified_edges=max(1, len(fuse_indices) - 1),
+        num_graph_components=1,
+        num_mesh_components_raw=1,
+        per_view_residual_mm={},
+        mesh_observed_coverage=None,
+        extra_fields=existing_tracking_fields,
+        t0=t_start_main,
+        stage_sec=0.0,
+    )
     print(f"\n✅ Saved Mesh: {out}")
-    print(f"   Vertices: {len(mesh.vertices):,}  Triangles: {len(mesh.triangles):,}")
+    print(f"   Vertices: {len(mesh.vertices):,}  Triangles: {len(mesh.triangles):,}  Quality: {rep_final['quality_status']}")
 
     # ── 10. Export Poses for MVS Texturing ────────────────────────────────
     if not (args.reuse_optimized_poses or args.reuse_input_poses):
@@ -1575,6 +1607,11 @@ def main():
         with open(poses_out, "w", encoding="utf-8") as f:
             json.dump(exported_poses, f, indent=2)
         print(f"✅ Saved Optimized Poses: {poses_out}")
+
+    if args.require_complete and rep_final.get("quality_status") != "complete":
+        print(f"[SlamBuilder] Reconstruction did not reach 'complete' status: "
+              f"{rep_final.get('quality_status')} ({rep_final.get('quality_reasons')})")
+        sys.exit(3)
 
 
 if __name__ == "__main__":

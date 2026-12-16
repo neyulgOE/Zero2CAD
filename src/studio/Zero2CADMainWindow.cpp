@@ -2476,6 +2476,13 @@ void Zero2CADMainWindow::runAsynccrystallizeOnMesh(const QString& input_ply, boo
         if (switch_to_train_after) switchWorkspace(ModeCadTrain);
         return;
     }
+    const QFileInfo fi_in(input_ply);
+    if (fi_in.exists()) {
+        const QString backup_ply = fi_in.absolutePath() + "/" + fi_in.completeBaseName() + ".raw_backup.ply";
+        if (!QFileInfo::exists(backup_ply)) {
+            QFile::copy(input_ply, backup_ply);
+        }
+    }
     auto* proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
@@ -2897,16 +2904,13 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
         for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[SfM] " + line.trimmed());
     });
     connect(_offline_recon_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, out_ply, report_path, mode](int code, QProcess::ExitStatus) {
+            [this, out_ply, report_path](int code, QProcess::ExitStatus) {
                 _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
                 _bar_offline_prog->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
                     QString q_status, q_reasons;
-                    bool is_complete = true;
-                    if (mode == "smart_multiview") {
-                        readSmartReportQuality(report_path, q_status, q_reasons);
-                        is_complete = (q_status == "complete");
-                    }
+                    readSmartReportQuality(report_path, q_status, q_reasons);
+                    const bool is_complete = (q_status == "complete");
                     _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
                     _viewport_3d->loadMeshFile(out_ply);
                     populateOfflineMeshesList();

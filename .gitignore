@@ -58,4 +58,6 @@ screenshots/
 .~lock.*
 dump_*.png
 dump_*.txt
+*_dump.txt
+*.zip
 MUJOCO_LOG.TXT

@@ -93,22 +93,46 @@ private:
         int miss_streak = 0;
     };
 
-    mutable std::mutex _mtx;
-    tmcad::UniversalPoseEstimator _cad_estimator;
+    // Must be called with _compute_mtx held (acquires _state_mtx internally)
+    void drainPendingLocked() const;
+    void refreshCachedSnapshotLocked(bool extract_live_mesh, bool color_by_coverage) const;
+
+    // Strict lock ordering: _compute_mtx -> _state_mtx (never reversed).
+    // UI queries & reset/clear actions never block on _compute_mtx.
+    mutable std::mutex _compute_mtx;
+    mutable std::mutex _state_mtx;
+
+    mutable tmcad::UniversalPoseEstimator _cad_estimator;
     bool _multi_mode = false;
     bool _temporal_enabled = true;
 
-    // Single-instance temporal stabilizer state
+    // Generation counters & deferred control flags (protected by _state_mtx)
+    uint64_t _cad_gen = 0;
+    uint64_t _free_gen = 0;
+    mutable bool _pending_cad_reset = false;
+    mutable bool _pending_multi_sync = false;
+    mutable bool _pending_temporal_sync = false;
+    mutable bool _pending_clear_free = false;
+    mutable std::vector<int> _pending_remove_free_ids;
+
+    // Single-instance temporal stabilizer state (protected by _state_mtx)
     bool _has_last_accepted = false;
     ObjectPose _last_accepted;
     int _miss_streak = 0;
 
-    // Multi-instance 3D slot stabilizer state
+    // Multi-instance 3D slot stabilizer state (protected by _state_mtx)
     std::vector<StabilizedSlot> _multi_slots;
     int _next_multi_id = 1;
 
-    // Model-Free Point2Pose trackers
-    std::vector<std::unique_ptr<ModelFreeTracker>> _free_trackers;
+    // Published immutable-copy render cache (protected by _state_mtx)
+    mutable SceneRenderSnapshot _cached_snap;
+    mutable CanonicalMesh _cached_mesh_plain;
+    mutable CanonicalMesh _cached_mesh_cov;
+    mutable uint64_t _cached_mesh_rev_plain = 0;
+    mutable uint64_t _cached_mesh_rev_cov = 0;
+
+    // Model-Free Point2Pose trackers (protected by _compute_mtx)
+    mutable std::vector<std::unique_ptr<ModelFreeTracker>> _free_trackers;
     int _next_free_id = 101;
 };
 

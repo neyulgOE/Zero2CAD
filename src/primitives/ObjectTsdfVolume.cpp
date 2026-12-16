@@ -27,7 +27,14 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
                                      const CameraIntrinsics& intr,
                                      const cv::Matx33d& R_cam_from_obj,
                                      const cv::Vec3d& t_cam_from_obj) {
-    if (depth_z16.empty() || !intr.valid()) return 0;
+    if (depth_z16.empty() || depth_z16.type() != CV_16UC1 || !intr.valid()) return 0;
+
+    const int W = depth_z16.cols;
+    const int H = depth_z16.rows;
+    if (!fg_mask_u8.empty() &&
+        (fg_mask_u8.type() != CV_8UC1 || fg_mask_u8.cols != W || fg_mask_u8.rows != H)) {
+        return 0;
+    }
 
     // Determine camera optical center in object space to tag which of the 8 octants is observing
     const cv::Vec3d cam_in_obj = -(R_cam_from_obj.t() * t_cam_from_obj);
@@ -36,10 +43,8 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
                         ((cam_in_obj[2] >= 0.0) ? 4 : 0);
     const uint8_t oct_flag = static_cast<uint8_t>(1u << oct_bit);
 
-    const int W = depth_z16.cols;
-    const int H = depth_z16.rows;
-    const bool has_rgb = (!bgr.empty() && bgr.cols == W && bgr.rows == H);
-    const bool has_mask = (!fg_mask_u8.empty() && fg_mask_u8.cols == W && fg_mask_u8.rows == H);
+    const bool has_rgb = (!bgr.empty() && bgr.type() == CV_8UC3 && bgr.cols == W && bgr.rows == H);
+    const bool has_mask = !fg_mask_u8.empty();
 
     const double fx = intr.fx;
     const double fy = intr.fy;
@@ -125,7 +130,11 @@ int ObjectTsdfVolume::carveVisualHull(const cv::Mat& fg_mask_u8,
                                       const cv::Vec3d& t_cam_from_obj,
                                       int bg_margin_px,
                                       int min_out_views) {
-    if (fg_mask_u8.empty() || !intr.valid() || _act_max_x < _act_min_x) return 0;
+    if (fg_mask_u8.empty() || fg_mask_u8.type() != CV_8UC1 || !intr.valid() ||
+        fg_mask_u8.cols != intr.width || fg_mask_u8.rows != intr.height ||
+        _act_max_x < _act_min_x) {
+        return 0;
+    }
 
     cv::Mat safe_fg;
     if (bg_margin_px > 0) {

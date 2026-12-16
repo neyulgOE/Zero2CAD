@@ -5,7 +5,7 @@
 `Zero2CAD` unifies three previously separate paradigms of 3D robot perception into a single C++17 / ONNX / Python engine:
 
 1. **Model-Free Online 6DoF Tracking & Live 6-Face Reconstruction (`ModelFreeTracker`):**
-   - Inspired by *Point2Pose*, re-engineered natively in C++17 with **zero VRAM requirement** (`16.8 MB` flat $128^3$ Object-Centric TSDF + `popcnt`-accelerated 256-bit `KeypointLandmarkBank` + 6×6 Schur `Map-Growth Gate`).
+   - Inspired by *Point2Pose*, re-engineered natively in C++17 with **zero VRAM requirement** (`18.9 MB` / `18.0 MiB` flat $128^3$ Object-Centric TSDF at `9 bytes/voxel` + `popcnt`-accelerated 256-bit `KeypointLandmarkBank` + 6×6 Schur `Map-Growth Gate`).
    - Tracks unknown objects causally from a single 2D click or bounding box, survives 100% hand/obstacle occlusions via `OCCLUDED_MEMORY` instant re-localization, and reconstructs watertight 6-face meshes (including object undersides during in-hand rotation).
 2. **Reverse-CAD Crystallization (`CADHierarchyBuilder` & `python/cad_postprocess`):**
    - Upgrades scanned meshes or raw `.stl`/`.obj`/`.ply` files via Bilateral Normal Filtering, analytical Plane/Cylinder snapping, Curvature-Adaptive Quadric Decimation, **Area-Weighted Surface Centroid** canonicalization, and 4-Tier `CADHierarchy` compilation.

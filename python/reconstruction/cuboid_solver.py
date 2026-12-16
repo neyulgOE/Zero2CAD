@@ -123,7 +123,7 @@ def _analyze_frame_cuboid(
 
     pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector(P_sub))
     pl1, inl1 = pcd.segment_plane(distance_threshold=0.004, ransac_n=3, num_iterations=240)
-    if len(inl1) < max(180, int(0.42 * len(P_sub))):
+    if len(inl1) < max(180, int(0.30 * len(P_sub))):
         return None
 
     n1 = np.array(pl1[:3], dtype=np.float64)
@@ -138,6 +138,7 @@ def _analyze_frame_cuboid(
     rem_idx = np.nonzero(~inl1_full)[0]
     n2_plane = None
     inl2_cnt = 0
+    inl3_cnt = 0
     if len(rem_idx) >= 180:
         pcd_rem = pcd.select_by_index(rem_idx.tolist())
         pl2, inl2 = pcd_rem.segment_plane(distance_threshold=0.004, ransac_n=3, num_iterations=200)
@@ -148,8 +149,21 @@ def _analyze_frame_cuboid(
                 n2_cand = -n2_cand
             n2_plane = n2_cand
             inl2_cnt = len(inl2)
+            # Also count a 3rd mutually orthogonal face visible on oblique corner views of a cuboid
+            d2 = -float(np.dot(n2_plane, P_sub[rem_idx[inl2]].mean(axis=0)))
+            inl2_full = (~inl1_full) & (np.abs(P_sub @ n2_plane + d2) < 0.0045)
+            rem3_idx = np.nonzero(~(inl1_full | inl2_full))[0]
+            if len(rem3_idx) >= 100:
+                pcd_rem3 = pcd.select_by_index(rem3_idx.tolist())
+                pl3, inl3 = pcd_rem3.segment_plane(distance_threshold=0.004, ransac_n=3, num_iterations=160)
+                n3_cand = np.array(pl3[:3], dtype=np.float64)
+                n3_cand /= max(1e-9, float(np.linalg.norm(n3_cand)))
+                if (abs(float(np.dot(n1, n3_cand))) < 0.32 and
+                        abs(float(np.dot(n2_plane, n3_cand))) < 0.32 and
+                        len(inl3) >= 80):
+                    inl3_cnt = len(inl3)
 
-    plane_inlier_ratio = float(np.count_nonzero(inl1_full) + inl2_cnt) / float(len(P_sub))
+    plane_inlier_ratio = float(np.count_nonzero(inl1_full) + inl2_cnt + inl3_cnt) / float(len(P_sub))
 
     # Project front-plane points onto perpendicular basis to measure 2D rectangularity & snap box edges
     hint_up = n_table if (has_table and abs(float(np.dot(n_table, n1))) < 0.55) else np.array([0.0, -1.0, 0.0])
@@ -935,6 +949,21 @@ def detect_and_solve_cuboid(
                     cf = _normal_to_face_id(best_b @ LOCAL_FACE_NORMALS[lf])
                     canon_obs.setdefault(cf, []).append(dict(fdesc))
                     canon_faces[cf] = max(canon_obs[cf], key=lambda x: x["weight"])
+
+    if len(S_map) < 2:
+        print(
+            f"   [CuboidSolver] Rejected cuboid hypothesis (solved {len(S_map)}/{len(valid_ids)} views, "
+            f"{len(canon_faces)}/6 faces) -> falling back to general multi-view reconstruction."
+        )
+        return None
+
+    min_req_views = max(3, int(math.ceil(0.45 * len(valid_ids))))
+    if (not pose_prior_only) and (len(S_map) < min_req_views or len(canon_faces) < 3):
+        print(
+            f"   [CuboidSolver] Rejected cuboid hypothesis (solved {len(S_map)}/{len(valid_ids)} views, "
+            f"{len(canon_faces)}/6 faces; need >={min_req_views} views & >=3 faces) -> falling back to general multi-view reconstruction."
+        )
+        return None
 
     cam_poses_in_canon: Dict[int, np.ndarray] = {}
     for i, S_i in S_map.items():

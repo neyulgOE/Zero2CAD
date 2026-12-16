@@ -1763,6 +1763,243 @@ int main(int argc, char** argv) {
             std::cout << "[PASS] Suite 14: SceneGraphManager Non-Blocking UI Queries & Reset (max_ui="
                       << max_ui_ms << " ms, iters=" << worker_iters.load() << ")\n";
         }
+
+        // =========================================================================
+        // 15. Input Validation, Exact TSDF RAM Accounting, and ModelFreeTracker
+        //     100% Occlusion Relocalization + Latency Gate
+        // =========================================================================
+        {
+            const CameraIntrinsics intr15(320, 240, 310.0, 310.0, 160.0, 120.0, 0.001);
+
+            // 15a. RgbdFrame::valid(), ModelFreeTracker::initFromMask, ObjectTsdfVolume input guards
+            {
+                RgbdFrame good = renderSyntheticTabletopCube(intr15, cv::Matx33d::eye(), cv::Vec3d(0.0, 0.015, 0.30));
+                if (!good.valid()) {
+                    std::cerr << "[FAIL] Suite 15a valid RgbdFrame rejected\n";
+                    return 59;
+                }
+
+                RgbdFrame bad_dim = good;
+                bad_dim.width = 640; // mismatches depth_z16.cols (320)
+                if (bad_dim.valid()) {
+                    std::cerr << "[FAIL] Suite 15a mismatched width accepted by RgbdFrame::valid()\n";
+                    return 60;
+                }
+
+                RgbdFrame bad_rgb_sz = good;
+                bad_rgb_sz.rgb = cv::Mat(120, 160, CV_8UC3, cv::Scalar(0, 0, 0));
+                if (bad_rgb_sz.valid()) {
+                    std::cerr << "[FAIL] Suite 15a mismatched rgb size accepted by RgbdFrame::valid()\n";
+                    return 61;
+                }
+
+                RgbdFrame bad_rgb_type = good;
+                bad_rgb_type.rgb = cv::Mat(240, 320, CV_8UC1, cv::Scalar(128));
+                if (bad_rgb_type.valid()) {
+                    std::cerr << "[FAIL] Suite 15a non-BGR8 rgb accepted by RgbdFrame::valid()\n";
+                    return 62;
+                }
+
+                RgbdFrame bad_intr = good;
+                bad_intr.intrinsics.width = 640;
+                if (bad_intr.valid()) {
+                    std::cerr << "[FAIL] Suite 15a mismatched intrinsics width accepted by RgbdFrame::valid()\n";
+                    return 63;
+                }
+
+                ModelFreeTracker trk_bad(99);
+                cv::Mat mask_oversized(300, 400, CV_8UC1, cv::Scalar(255));
+                cv::Mat mask_undersized(120, 160, CV_8UC1, cv::Scalar(255));
+                cv::Mat mask_rgb_type(240, 320, CV_8UC3, cv::Scalar(255, 255, 255));
+                cv::Mat mask_f32_type(240, 320, CV_32FC1, cv::Scalar(1.0f));
+                if (trk_bad.initFromMask(good, mask_oversized, "bad_ovr") ||
+                    trk_bad.initFromMask(good, mask_undersized, "bad_und") ||
+                    trk_bad.initFromMask(good, mask_rgb_type, "bad_c3") ||
+                    trk_bad.initFromMask(good, mask_f32_type, "bad_f32")) {
+                    std::cerr << "[FAIL] Suite 15a ModelFreeTracker::initFromMask accepted invalid mask\n";
+                    return 64;
+                }
+
+                ObjectTsdfVolume tsdf_guard(64, 0.004);
+                if (tsdf_guard.integrateFrame(good.rgb, good.depth_z16, mask_oversized, intr15, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0.30)) != 0 ||
+                    tsdf_guard.integrateFrame(good.rgb, good.depth_z16, mask_f32_type, intr15, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0.30)) != 0 ||
+                    tsdf_guard.carveVisualHull(mask_oversized, intr15, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0.30)) != 0 ||
+                    tsdf_guard.carveVisualHull(mask_rgb_type, intr15, cv::Matx33d::eye(), cv::Vec3d(0, 0, 0.30)) != 0) {
+                    std::cerr << "[FAIL] Suite 15a ObjectTsdfVolume accepted invalid mask size/dtype\n";
+                    return 65;
+                }
+            }
+
+            // 15b. ObjectTsdfVolume::memoryBytes() includes both _voxels (8B) and _carve_counts (1B)
+            {
+                ObjectTsdfVolume tsdf_mem(128, 0.002);
+                const size_t expected_bytes = 128ULL * 128ULL * 128ULL * (sizeof(ObjectTsdfVolume::Voxel) + sizeof(uint8_t));
+                if (tsdf_mem.memoryBytes() != expected_bytes) {
+                    std::cerr << "[FAIL] Suite 15b ObjectTsdfVolume::memoryBytes()=" << tsdf_mem.memoryBytes()
+                              << " expected=" << expected_bytes << "\n";
+                    return 66;
+                }
+            }
+
+            // 15c. Direct ModelFreeTracker 100% Occlusion -> Displaced Re-Appearance Relocalization + Latency Gate
+            {
+                auto renderRichBlock = [&](const cv::Matx33d& R_obj, const cv::Vec3d& t_obj, cv::Mat* out_mask = nullptr) -> RgbdFrame {
+                    RgbdFrame f;
+                    f.width = 320; f.height = 240; f.intrinsics = intr15; f.depth_scale = 0.001;
+                    f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(18, 22, 26));
+                    f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+                    if (out_mask) *out_mask = cv::Mat::zeros(240, 320, CV_8UC1);
+                    cv::Mat zbuf(240, 320, CV_64F, cv::Scalar(10.0));
+
+                    const cv::Vec3d half(0.044, 0.036, 0.030);
+                    auto splatFace = [&](int fixed_axis, double sign) {
+                        const int fid = fixed_axis * 2 + (sign > 0.0 ? 1 : 0);
+                        for (double a = -1.0; a <= 1.0; a += 0.009) {
+                            for (double b = -1.0; b <= 1.0; b += 0.009) {
+                                cv::Vec3d po(a * half[0], b * half[1], sign * half[2]);
+                                if (fixed_axis == 0) po = cv::Vec3d(sign * half[0], a * half[1], b * half[2]);
+                                else if (fixed_axis == 1) po = cv::Vec3d(a * half[0], sign * half[1], b * half[2]);
+                                const cv::Vec3d pc = R_obj * po + t_obj;
+                                if (pc[2] <= 0.12) continue;
+                                const int u = static_cast<int>(std::round(pc[0] * intr15.fx / pc[2] + intr15.cx));
+                                const int v = static_cast<int>(std::round(pc[1] * intr15.fy / pc[2] + intr15.cy));
+                                if (u >= 0 && u < 320 && v >= 0 && v < 240 && pc[2] < zbuf.at<double>(v, u)) {
+                                    zbuf.at<double>(v, u) = pc[2];
+                                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(pc[2] * 1000.0));
+                                    if (out_mask) out_mask->at<uint8_t>(v, u) = 255;
+                                    // Crisp non-repeating multi-scale corner tiles for strong ORB 256-bit landmarks
+                                    const int gx = static_cast<int>(std::floor((a + 1.0) * 6.0));
+                                    const int gy = static_cast<int>(std::floor((b + 1.0) * 6.0));
+                                    const int hash = ((gx * 73 + gy * 151 + fid * 29) ^ (gx * gy * 17)) & 255;
+                                    const bool bright = ((gx + gy + (hash & 1)) & 1) == 0;
+                                    const uint8_t r_c = bright ? static_cast<uint8_t>(185 + (hash % 65)) : static_cast<uint8_t>(25 + (hash % 45));
+                                    const uint8_t g_c = bright ? static_cast<uint8_t>(160 + ((hash * 3) % 85)) : static_cast<uint8_t>(30 + ((hash * 5) % 50));
+                                    const uint8_t b_c = bright ? static_cast<uint8_t>(175 + ((hash * 7) % 75)) : static_cast<uint8_t>(35 + ((hash * 11) % 55));
+                                    f.rgb.at<cv::Vec3b>(v, u) = cv::Vec3b(b_c, g_c, r_c);
+                                }
+                            }
+                        }
+                    };
+                    for (int ax = 0; ax < 3; ++ax) { splatFace(ax, -1.0); splatFace(ax, 1.0); }
+                    return f;
+                };
+
+                auto rotX = [](double deg) -> cv::Matx33d {
+                    const double rad = deg * 3.14159265358979323846 / 180.0;
+                    const double c = std::cos(rad), s = std::sin(rad);
+                    return cv::Matx33d(1, 0, 0, 0, c, -s, 0, s, c);
+                };
+                const cv::Matx33d R_tilt = rotX(22.0);
+                const cv::Matx33d R_gt0 = R_tilt * rotY(28.0);
+                const cv::Vec3d t_gt0(0.0, 0.0, 0.28);
+                cv::Mat init_mask;
+                RgbdFrame f0 = renderRichBlock(R_gt0, t_gt0, &init_mask);
+
+                ModelFreeTracker trk(15);
+                if (!trk.initFromMask(f0, init_mask, "occ_block") || trk.landmarkCount() < 12) {
+                    std::cerr << "[FAIL] Suite 15c initFromMask failed or too few landmarks: lm="
+                              << trk.landmarkCount() << "\n";
+                    return 67;
+                }
+
+                std::vector<double> latencies_ms;
+                ObjectPose p0 = trk.processFrame(f0);
+                latencies_ms.push_back(trk.lastLatencyMs());
+                if (!p0.valid || p0.is_hold) {
+                    std::cerr << "[FAIL] Suite 15c initial frame tracking failed\n";
+                    return 68;
+                }
+                const cv::Matx33d R_mft_from_gt = p0.R.t() * R_gt0;
+                const cv::Vec3d t_mft_from_gt = p0.R.t() * (t_gt0 - p0.t);
+
+                // Track 8 active frames with smooth 6DoF motion
+                for (int k = 1; k <= 8; ++k) {
+                    const cv::Matx33d Rk = R_tilt * rotY(28.0 + 1.8 * k);
+                    const cv::Vec3d tk(0.002 * k, -0.001 * k, 0.28 - 0.001 * k);
+                    ObjectPose pk = trk.processFrame(renderRichBlock(Rk, tk));
+                    latencies_ms.push_back(trk.lastLatencyMs());
+                    if (!pk.valid || pk.is_hold) {
+                        std::cerr << "[FAIL] Suite 15c active tracking dropped at frame " << k << "\n";
+                        return 69;
+                    }
+                }
+                const size_t tris_before_occ = trk.extractLiveMesh(false).triangleCount();
+
+                // Inject 5 consecutive frames of 100% foreground slab occlusion (z = 0.16m blocking full image)
+                RgbdFrame f_occ;
+                f_occ.width = 320; f_occ.height = 240; f_occ.intrinsics = intr15; f_occ.depth_scale = 0.001;
+                f_occ.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(55, 115, 165));
+                f_occ.depth_z16 = cv::Mat(240, 320, CV_16UC1, cv::Scalar(160));
+                for (int k = 1; k <= 5; ++k) {
+                    ObjectPose po = trk.processFrame(f_occ);
+                    latencies_ms.push_back(trk.lastLatencyMs());
+                    if (k <= 3) {
+                        if (!po.valid || !po.is_hold || po.method != "P2P_HOLD") {
+                            std::cerr << "[FAIL] Suite 15c expected P2P_HOLD on occluded frame " << k
+                                      << " got valid=" << po.valid << " hold=" << po.is_hold
+                                      << " method=" << po.method << "\n";
+                            return 70;
+                        }
+                    } else {
+                        if (po.valid || trk.state() != ModelFreeState::OCCLUDED_MEMORY) {
+                            std::cerr << "[FAIL] Suite 15c expected OCCLUDED_MEMORY on occluded frame " << k << "\n";
+                            return 71;
+                        }
+                    }
+                }
+                const size_t tris_after_occ = trk.extractLiveMesh(false).triangleCount();
+                if (tris_before_occ == 0 || tris_after_occ != tris_before_occ) {
+                    std::cerr << "[FAIL] Suite 15c TSDF mesh corrupted during 100% occlusion: before="
+                              << tris_before_occ << " after=" << tris_after_occ << "\n";
+                    return 72;
+                }
+
+                // Re-appear with a 6DoF jump (+24mm X, -14mm Y, +10 deg yaw vs init) -> must relocalize in 1 frame!
+                const cv::Matx33d R_re = R_tilt * rotY(38.0);
+                const cv::Vec3d t_re(0.024, -0.014, 0.29);
+                ObjectPose p_reloc = trk.processFrame(renderRichBlock(R_re, t_re));
+                latencies_ms.push_back(trk.lastLatencyMs());
+                const cv::Matx33d R_pred = p_reloc.R * R_mft_from_gt;
+                const cv::Vec3d t_pred = p_reloc.R * t_mft_from_gt + p_reloc.t;
+                const double reloc_t_err_mm = cv::norm(t_pred - t_re) * 1000.0;
+                const double reloc_r_err_deg = cv::norm(so3Log(R_pred * R_re.t())) * 180.0 / 3.14159265358979323846;
+
+                if (!p_reloc.valid || p_reloc.is_hold || p_reloc.method != "P2P_RELOCALIZED" ||
+                    reloc_t_err_mm > 6.0 || reloc_r_err_deg > 4.0) {
+                    std::cerr << "[FAIL] Suite 15c 100%-occlusion relocalization failed: valid=" << p_reloc.valid
+                              << " method=" << p_reloc.method << " t_err=" << reloc_t_err_mm
+                              << "mm r_err=" << reloc_r_err_deg << "deg\n";
+                    return 73;
+                }
+
+                // Verify tracking resumes smoothly after relocalization
+                for (int k = 1; k <= 2; ++k) {
+                    ObjectPose pf = trk.processFrame(renderRichBlock(R_tilt * rotY(38.0 + 2.0 * k), t_re + cv::Vec3d(0.002 * k, 0.0, 0.0)));
+                    latencies_ms.push_back(trk.lastLatencyMs());
+                    if (!pf.valid || pf.is_hold || pf.method != "P2P_TRACKING") {
+                        std::cerr << "[FAIL] Suite 15c post-reloc tracking failed at step " << k << "\n";
+                        return 74;
+                    }
+                }
+
+                std::sort(latencies_ms.begin(), latencies_ms.end());
+                const double p50_ms = latencies_ms[latencies_ms.size() / 2];
+                const double p95_ms = latencies_ms[(latencies_ms.size() * 95) / 100];
+                double max_p50_ms = 12.0;
+                if (const char* env_lat = std::getenv("Z2C_MAX_TRACK_P50_MS")) {
+                    const double v = std::atof(env_lat);
+                    if (v > 0.5) max_p50_ms = v;
+                }
+                if (p50_ms > max_p50_ms) {
+                    std::cerr << "[FAIL] Suite 15c tracking latency p50=" << p50_ms
+                              << " ms exceeded gate " << max_p50_ms << " ms\n";
+                    return 75;
+                }
+                std::cout << "[PASS] Suite 15: Input Validation, TSDF RAM (18.0 MiB), 100% Occlusion Reloc ("
+                          << reloc_t_err_mm << " mm, " << reloc_r_err_deg << " deg, lm=" << trk.landmarkCount()
+                          << ", p50=" << p50_ms << " ms, p95=" << p95_ms << " ms)\n";
+            }
+        }
     }
 
     std::cout << "=== ALL ZERO2CAD TESTS PASSED ===\n";

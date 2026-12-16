@@ -486,6 +486,42 @@ class TestReconQualityGates(unittest.TestCase):
             self.assertEqual(rep2["quality_status"], "complete")
             self.assertTrue(rep2["ok"])
 
+    def test_incomplete_cuboid_falls_through_to_stage2(self):
+        import open3d as o3d
+
+        # 12-view synthetic ellipsoid where a mock CuboidSolver falsely solves only 1/12 frames & 1/6 faces.
+        # Pipeline must reject the incomplete cuboid and fall through cleanly to Stage 2 TSDF!
+        angles = np.linspace(0.0, 2.0 * math.pi, 10, endpoint=False)
+        poses = [
+            _make_lookat_c2w(np.array([0.30 * math.cos(a), 0.30 * math.sin(a), 0.06 * math.sin(2.0 * a)]))
+            for a in angles
+        ]
+        poses.append(_make_lookat_c2w(np.array([0.02, 0.01, 0.30])))
+        poses.append(_make_lookat_c2w(np.array([-0.02, -0.01, -0.30])))
+        bogus_box = o3d.geometry.TriangleMesh.create_box(width=0.07, height=0.07, depth=0.07)
+        bogus_info = {
+            "mode": "cuboid_volumetric",
+            "num_registered_keyframes": 1,
+            "registered_indices": [0],
+            "faces_observed": [0],
+        }
+        with tempfile.TemporaryDirectory() as d:
+            _write_synthetic_session(
+                d, poses, (0.050, 0.040, 0.032), depth_scale=1000.0,
+                width=160, height=120, focal=180.0,
+            )
+            out_ply = os.path.join(d, "fallthrough.ply")
+            rep_json = os.path.join(d, "fallthrough_report.json")
+            with mock.patch.object(smb, "_refine_masks_stage1_sam2", side_effect=lambda c, dp, im, mt, K, ds, dev: [m.copy() for m in im]), \
+                 mock.patch.object(smb, "detect_and_solve_cuboid", return_value=(bogus_box, bogus_info)), \
+                 mock.patch.object(smb, "_extract_and_match_stage2", side_effect=lambda c, dp, ms, mt, K, ds, pc, dev: _make_gt_stage2_matcher(poses, c, dp, ms, K, ds)):
+                rep = smb.build_smart_multiview_mesh(
+                    d, out_ply, voxel=0.0025, report_path=rep_json, max_keyframes=12, pipeline_version="v2"
+                )
+            self.assertNotEqual(rep["mode"], "cuboid_volumetric")
+            self.assertEqual(rep["num_registered_keyframes"], 12)
+            self.assertLess(rep["median_view_residual_mm"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

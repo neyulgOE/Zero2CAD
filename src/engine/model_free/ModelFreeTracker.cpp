@@ -339,7 +339,12 @@ bool ModelFreeTracker::initFromBox(const RgbdFrame& frame, const cv::Rect& roi_b
 
 bool ModelFreeTracker::initFromMask(const RgbdFrame& frame, const cv::Mat& fg_mask_u8, const std::string& label) {
     reset();
-    if (!frame.valid() || fg_mask_u8.empty()) return false;
+    if (!frame.valid() || !frame.intrinsics.valid() || fg_mask_u8.empty() ||
+        fg_mask_u8.type() != CV_8UC1 ||
+        fg_mask_u8.cols != frame.depth_z16.cols ||
+        fg_mask_u8.rows != frame.depth_z16.rows) {
+        return false;
+    }
 
     const auto& intr = frame.intrinsics;
     std::vector<cv::Vec3d> pts_cam;
@@ -734,7 +739,11 @@ bool ModelFreeTracker::refineJointIcpAndContour(const cv::Mat& bgr,
                                                 double& out_rmse_m,
                                                 int& out_inliers,
                                                 IcpObservability6DoF& out_obs) const {
-    if (_model_pts.empty() || depth_z16.empty() || !intr.valid()) return false;
+    if (_model_pts.empty() || depth_z16.empty() || depth_z16.type() != CV_16UC1 || !intr.valid()) return false;
+    if (!fg_mask_u8.empty() &&
+        (fg_mask_u8.type() != CV_8UC1 || fg_mask_u8.size() != depth_z16.size())) {
+        return false;
+    }
 
     const int W = depth_z16.cols;
     const int H = depth_z16.rows;

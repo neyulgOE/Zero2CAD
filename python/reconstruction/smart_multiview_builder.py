@@ -671,7 +671,8 @@ def _refine_masks_stage1_sam2(
 ) -> List[Optional[np.ndarray]]:
     """Stage 1: 3D-Anchored SAM2 Segmentation + Hand Peel + Through-Hole & Thin-Object Protection."""
     n = len(color_np)
-    if any("yolo_box" not in mt for mt in metas):
+    disable_heavy_seg = os.environ.get("Z2C_DISABLE_SAM2", "").strip().lower() in ("1", "true", "yes")
+    if (not disable_heavy_seg) and any("yolo_box" not in mt for mt in metas):
         tboxes, hboxes_all, _, tconfs = _detect_yolo_targets(color_np, depth_np, depth_scale, K=K, metas=metas)
         for i in range(n):
             metas[i]["yolo_box"] = tboxes[i]
@@ -680,21 +681,24 @@ def _refine_masks_stage1_sam2(
 
     refined: List[Optional[np.ndarray]] = []
     predictor = None
-    try:
-        from sam2.build_sam import build_sam2
-        from sam2.sam2_image_predictor import SAM2ImagePredictor
+    if not disable_heavy_seg:
+        try:
+            from sam2.build_sam import build_sam2
+            from sam2.sam2_image_predictor import SAM2ImagePredictor
 
-        ckpt = _resolve_weight_file("sam2_hiera_small.pt")
-        if not os.path.isfile(ckpt):
-            ckpt = _resolve_weight_file("sam2_hiera_tiny.pt")
-        cfg = "sam2_hiera_s.yaml" if "small" in os.path.basename(ckpt) else "sam2_hiera_t.yaml"
-        if os.path.isfile(ckpt):
-            model = build_sam2(cfg, ckpt, device=str(device))
-            predictor = SAM2ImagePredictor(model)
-            print(f"   [Stage 1] SAM2ImagePredictor ready ({os.path.basename(ckpt)}) on {device}")
-    except Exception as exc:
-        print(f"   [Stage 1] SAM2ImagePredictor unavailable ({exc}); using geometric CPU masks.")
-        predictor = None
+            ckpt = _resolve_weight_file("sam2_hiera_small.pt")
+            if not os.path.isfile(ckpt):
+                ckpt = _resolve_weight_file("sam2_hiera_tiny.pt")
+            cfg = "sam2_hiera_s.yaml" if "small" in os.path.basename(ckpt) else "sam2_hiera_t.yaml"
+            if os.path.isfile(ckpt):
+                model = build_sam2(cfg, ckpt, device=str(device))
+                predictor = SAM2ImagePredictor(model)
+                print(f"   [Stage 1] SAM2ImagePredictor ready ({os.path.basename(ckpt)}) on {device}")
+        except Exception as exc:
+            print(f"   [Stage 1] SAM2ImagePredictor unavailable ({exc}); using geometric CPU masks.")
+            predictor = None
+    else:
+        print("   [Stage 1] Z2C_DISABLE_SAM2=1 -> using geometric CPU masks.")
 
     fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
     h, w = color_np[0].shape[:2]
@@ -1077,39 +1081,85 @@ def _extract_and_match_stage2(
     pcds_obj: List[Optional[o3d.geometry.PointCloud]],
     device: torch.device,
 ):
-    """Stage 2: Extract SuperPoint & match all pairs via LightGlue, then free GPU memory immediately."""
-    from lightglue import LightGlue, SuperPoint
-
+    """Stage 2: Extract SuperPoint & match all pairs via LightGlue (with OpenCV SIFT offline fallback)."""
     n = len(color_np)
-    extractor = SuperPoint(max_num_keypoints=2048).eval().to(device)
-    matcher = LightGlue(features="superpoint", depth_confidence=0.85, width_confidence=0.92).eval().to(device)
-
-    feats_gpu = []
     kpts_np = []
-    with torch.inference_mode():
-        for i in range(n):
-            rgb = cv2.cvtColor(color_np[i], cv2.COLOR_BGR2RGB)
-            img_t = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0).to(device)
-            feat = extractor.extract(img_t)
-            feats_gpu.append(feat)
-            kpts_np.append(feat["keypoints"][0].detach().cpu().numpy())
+    pair_matches: Dict[Tuple[int, int], np.ndarray] = {}
 
-        pair_matches: Dict[Tuple[int, int], np.ndarray] = {}
+    use_sift_fallback = os.environ.get("Z2C_STAGE2_MATCHER", "").strip().lower() == "sift"
+    if not use_sift_fallback:
+        try:
+            from lightglue import LightGlue, SuperPoint
+
+            extractor = SuperPoint(max_num_keypoints=2048).eval().to(device)
+            matcher = LightGlue(features="superpoint", depth_confidence=0.85, width_confidence=0.92).eval().to(device)
+
+            feats_gpu = []
+            with torch.inference_mode():
+                for i in range(n):
+                    rgb = cv2.cvtColor(color_np[i], cv2.COLOR_BGR2RGB)
+                    img_t = torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0).to(device)
+                    feat = extractor.extract(img_t)
+                    feats_gpu.append(feat)
+                    kpts_np.append(feat["keypoints"][0].detach().cpu().numpy())
+
+                for i in range(n):
+                    if masks[i] is None:
+                        continue
+                    for j in range(i + 1, n):
+                        if masks[j] is None:
+                            continue
+                        out = matcher({"image0": feats_gpu[i], "image1": feats_gpu[j]})
+                        m01 = out["matches"][0].detach().cpu().numpy()
+                        if len(m01) >= 4:
+                            pair_matches[(i, j)] = m01
+
+            del extractor, matcher, feats_gpu
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as exc:
+            print(f"   [Stage2] LightGlue/SuperPoint unavailable ({exc}); falling back to OpenCV SIFT matcher.")
+            kpts_np = []
+            pair_matches = {}
+            use_sift_fallback = True
+
+    if use_sift_fallback:
+        sift = cv2.SIFT_create(nfeatures=2048)
+        bf = cv2.BFMatcher(cv2.NORM_L2)
+        descs: List[Optional[np.ndarray]] = []
         for i in range(n):
-            if masks[i] is None:
+            gray = cv2.cvtColor(color_np[i], cv2.COLOR_BGR2GRAY)
+            kps, desc = sift.detectAndCompute(gray, None)
+            if kps and desc is not None and len(kps) > 0:
+                kpts_np.append(np.array([kp.pt for kp in kps], dtype=np.float32))
+                descs.append(desc.astype(np.float32))
+            else:
+                kpts_np.append(np.zeros((0, 2), dtype=np.float32))
+                descs.append(None)
+
+        for i in range(n):
+            if masks[i] is None or descs[i] is None or len(descs[i]) < 4:
                 continue
             for j in range(i + 1, n):
-                if masks[j] is None:
+                if masks[j] is None or descs[j] is None or len(descs[j]) < 4:
                     continue
-                out = matcher({"image0": feats_gpu[i], "image1": feats_gpu[j]})
-                m01 = out["matches"][0].detach().cpu().numpy()
-                if len(m01) >= 4:
-                    pair_matches[(i, j)] = m01
-
-    del extractor, matcher, feats_gpu
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+                knn01 = bf.knnMatch(descs[i], descs[j], k=2)
+                good01 = {}
+                for pair_m in knn01:
+                    if len(pair_m) == 2 and pair_m[0].distance < 0.78 * pair_m[1].distance:
+                        good01[pair_m[0].queryIdx] = pair_m[0].trainIdx
+                if len(good01) < 4:
+                    continue
+                knn10 = bf.knnMatch(descs[j], descs[i], k=2)
+                mutual = []
+                for pair_m in knn10:
+                    if len(pair_m) == 2 and pair_m[0].distance < 0.78 * pair_m[1].distance:
+                        q_j, t_i = pair_m[0].queryIdx, pair_m[0].trainIdx
+                        if good01.get(t_i) == q_j:
+                            mutual.append((t_i, q_j))
+                if len(mutual) >= 4:
+                    pair_matches[(i, j)] = np.array(mutual, dtype=np.int64)
 
     # Precompute Lab images, eroded object masks, and chromatic std per frame (NO YCrCb skin deletion!)
     labs = [cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32) for bgr in color_np]
@@ -4202,6 +4252,17 @@ def build_smart_multiview_mesh(
     # Early Cuboid Gate: for clean planar cuboids (fixed-camera turns OR 2-pass tabletop orbit),
     # solve exact volumetric cuboid pose & multi-view textures before loading SuperPoint+LightGlue.
     cuboid_out = detect_and_solve_cuboid(color_np, depth_np, masks, metas, K, depth_scale)
+    if cuboid_out is not None:
+        mesh, cinfo = cuboid_out
+        reg_indices = list(cinfo.get("registered_indices", []))
+        faces_obs = list(cinfo.get("faces_observed", []))
+        min_cuboid_views = max(3, int(math.ceil(0.45 * len(valid_ids))))
+        if len(reg_indices) < min_cuboid_views or len(faces_obs) < 3:
+            print(
+                f"   [CuboidSolver] Insufficient multi-view cuboid consensus ({len(reg_indices)}/{len(valid_ids)} views, "
+                f"{len(faces_obs)}/6 faces) -> falling back to Stage 2 TSDF."
+            )
+            cuboid_out = None
     if cuboid_out is not None:
         mesh, cinfo = cuboid_out
         verts_c = np.asarray(mesh.vertices)

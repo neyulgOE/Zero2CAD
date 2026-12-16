@@ -70,33 +70,111 @@ if(_Z2C_ORT_PY)
     )
 endif()
 
-# Locate ONNX Runtime (user override -> Python CUDA CAPI -> workspace libs/ -> system paths)
+# Locate ONNX Runtime C/C++ SDK (fail-fast if headers or shared library are missing)
 set(ORT_INC_DIRS "")
 set(ORT_LINK_DIRS "")
-foreach(_ort_inc
-    "${Z2C_ONNXRUNTIME_ROOT}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/include"
-    "/usr/include/onnxruntime"
-    "/usr/local/include/onnxruntime"
-)
-    if(_ort_inc AND EXISTS "${_ort_inc}/onnxruntime_cxx_api.h")
-        list(APPEND ORT_INC_DIRS "${_ort_inc}")
-    endif()
-endforeach()
+set(ORT_LIB_SEARCH_DIRS "")
 
-if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}/libonnxruntime_providers_cuda.so")
-    list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
-    message(STATUS "Zero2CAD: Found CUDA ONNX Runtime CAPI at ${ORT_PY_CAPI}")
+if(Z2C_ONNXRUNTIME_ROOT)
+    foreach(_ort_inc
+        "${Z2C_ONNXRUNTIME_ROOT}/include"
+        "${Z2C_ONNXRUNTIME_ROOT}/include/onnxruntime/core/session"
+    )
+        if(EXISTS "${_ort_inc}/onnxruntime_cxx_api.h")
+            list(APPEND ORT_INC_DIRS "${_ort_inc}")
+        endif()
+    endforeach()
+    if(NOT ORT_INC_DIRS)
+        message(FATAL_ERROR
+            "Zero2CAD: Z2C_ONNXRUNTIME_ROOT='${Z2C_ONNXRUNTIME_ROOT}' does not contain "
+            "include/onnxruntime_cxx_api.h.\n"
+            "Note: Python 'onnxruntime' pip wheels do NOT ship C/C++ headers. "
+            "Download the official ONNX Runtime C/C++ SDK release archive (containing include/ and lib/) "
+            "and pass -DZ2C_ONNXRUNTIME_ROOT=/path/to/onnxruntime-linux-x64-<ver>.")
+    endif()
+    foreach(_ort_lib_dir
+        "${Z2C_ONNXRUNTIME_ROOT}/lib"
+        "${Z2C_ONNXRUNTIME_ROOT}/lib64"
+        "${Z2C_ONNXRUNTIME_ROOT}"
+    )
+        if(EXISTS "${_ort_lib_dir}")
+            list(APPEND ORT_LIB_SEARCH_DIRS "${_ort_lib_dir}")
+            list(APPEND ORT_LINK_DIRS "${_ort_lib_dir}")
+        endif()
+    endforeach()
+    find_library(Z2C_ONNXRUNTIME_LIB
+        NAMES onnxruntime
+        PATHS ${ORT_LIB_SEARCH_DIRS}
+        NO_CACHE
+        NO_DEFAULT_PATH
+    )
+    if(NOT Z2C_ONNXRUNTIME_LIB)
+        message(FATAL_ERROR
+            "Zero2CAD: Found ONNX Runtime headers in '${ORT_INC_DIRS}', but libonnxruntime was not found "
+            "under Z2C_ONNXRUNTIME_ROOT='${Z2C_ONNXRUNTIME_ROOT}' (checked: ${ORT_LIB_SEARCH_DIRS}).")
+    endif()
+else()
+    foreach(_ort_inc
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/include"
+        "/usr/include/onnxruntime"
+        "/usr/include/onnxruntime/core/session"
+        "/usr/local/include/onnxruntime"
+        "/usr/local/include/onnxruntime/core/session"
+    )
+        if(_ort_inc AND EXISTS "${_ort_inc}/onnxruntime_cxx_api.h")
+            list(APPEND ORT_INC_DIRS "${_ort_inc}")
+        endif()
+    endforeach()
+    if(NOT ORT_INC_DIRS)
+        message(FATAL_ERROR
+            "Zero2CAD: Required ONNX Runtime C/C++ SDK header 'onnxruntime_cxx_api.h' was not found.\n"
+            "Note: Python 'onnxruntime' pip wheels do NOT ship C/C++ headers.\n"
+            "Fix options:\n"
+            "  1. Download the official ONNX Runtime C/C++ SDK release archive and pass "
+            "-DZ2C_ONNXRUNTIME_ROOT=/path/to/onnxruntime-linux-x64-<ver> (or export ONNXRUNTIME_ROOT), or\n"
+            "  2. Extract its include/ and lib/ directories into ${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/")
+    endif()
+
+    if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}/libonnxruntime_providers_cuda.so")
+        list(APPEND ORT_LIB_SEARCH_DIRS "${ORT_PY_CAPI}")
+        list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
+        message(STATUS "Zero2CAD: Found CUDA ONNX Runtime CAPI at ${ORT_PY_CAPI}")
+    endif()
+    foreach(_ort_lib_dir
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/lib"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime"
+    )
+        if(EXISTS "${_ort_lib_dir}")
+            list(APPEND ORT_LIB_SEARCH_DIRS "${_ort_lib_dir}")
+            list(APPEND ORT_LINK_DIRS "${_ort_lib_dir}")
+        endif()
+    endforeach()
+    if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}" AND NOT EXISTS "${ORT_PY_CAPI}/libonnxruntime_providers_cuda.so")
+        list(APPEND ORT_LIB_SEARCH_DIRS "${ORT_PY_CAPI}")
+        list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
+    endif()
+
+    find_library(Z2C_ONNXRUNTIME_LIB
+        NAMES onnxruntime
+        PATHS ${ORT_LIB_SEARCH_DIRS}
+        NO_CACHE
+        NO_DEFAULT_PATH
+    )
+    if(NOT Z2C_ONNXRUNTIME_LIB)
+        find_library(Z2C_ONNXRUNTIME_LIB NAMES onnxruntime NO_CACHE)
+    endif()
+    if(NOT Z2C_ONNXRUNTIME_LIB)
+        message(FATAL_ERROR
+            "Zero2CAD: Found ONNX Runtime headers in '${ORT_INC_DIRS}', but libonnxruntime was not found.\n"
+            "Extract the ONNX Runtime C/C++ SDK lib/ into ${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime/ "
+            "or pass -DZ2C_ONNXRUNTIME_ROOT=/path/to/onnxruntime-linux-x64-<ver>.")
+    endif()
 endif()
-if(Z2C_ONNXRUNTIME_ROOT AND EXISTS "${Z2C_ONNXRUNTIME_ROOT}/lib")
-    list(APPEND ORT_LINK_DIRS "${Z2C_ONNXRUNTIME_ROOT}/lib")
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime")
-    list(APPEND ORT_LINK_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/libs/onnxruntime")
-endif()
-if(ORT_PY_CAPI AND EXISTS "${ORT_PY_CAPI}" AND NOT EXISTS "${ORT_PY_CAPI}/libonnxruntime_providers_cuda.so")
-    list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
-endif()
+
+get_filename_component(_Z2C_ORT_LIB_DIR "${Z2C_ONNXRUNTIME_LIB}" DIRECTORY)
+list(PREPEND ORT_LINK_DIRS "${_Z2C_ORT_LIB_DIR}")
+message(STATUS "Zero2CAD: Using ONNX Runtime C/C++ SDK (headers=${ORT_INC_DIRS}, lib=${Z2C_ONNXRUNTIME_LIB})")
+
 if(Z2C_CUDNN_LIB_DIR AND EXISTS "${Z2C_CUDNN_LIB_DIR}")
     list(APPEND ORT_LINK_DIRS "${Z2C_CUDNN_LIB_DIR}")
 endif()
@@ -179,7 +257,7 @@ target_include_directories(z2c_engine PUBLIC
 target_link_directories(z2c_engine PUBLIC ${ORT_LINK_DIRS})
 target_link_libraries(z2c_engine PUBLIC
     z2c_primitives
-    onnxruntime
+    "${Z2C_ONNXRUNTIME_LIB}"
 )
 z2c_apply_simd(z2c_engine)
 
@@ -203,6 +281,14 @@ set_target_properties(bench_cad_pose_6dof PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_
 target_link_options(bench_cad_pose_6dof PRIVATE "-Wl,--disable-new-dtags")
 z2c_apply_simd(bench_cad_pose_6dof)
 
+if(MUJOCO_LIB_FILE)
+    add_executable(bench_mujoco_perception tools/bench_mujoco_perception.cpp)
+    target_link_libraries(bench_mujoco_perception PRIVATE z2c_engine)
+    set_target_properties(bench_mujoco_perception PROPERTIES BUILD_RPATH "${Z2C_RUNTIME_RPATH}" INSTALL_RPATH "${Z2C_RUNTIME_RPATH}")
+    target_link_options(bench_mujoco_perception PRIVATE "-Wl,--disable-new-dtags")
+    z2c_apply_simd(bench_mujoco_perception)
+endif()
+
 # ─── Automated Unit & Architecture Tests ─────────────────────────────────────
 if(Z2C_BUILD_TESTS)
     enable_testing()
@@ -217,6 +303,11 @@ if(Z2C_BUILD_TESTS)
 
     add_test(NAME z2c_cad_pose_6dof_bench COMMAND bench_cad_pose_6dof --assert-gates)
     set_tests_properties(z2c_cad_pose_6dof_bench PROPERTIES LABELS "unit;benchmark" TIMEOUT 60)
+
+    if(MUJOCO_LIB_FILE)
+        add_test(NAME z2c_mujoco_perception_bench COMMAND bench_mujoco_perception --assert-gates)
+        set_tests_properties(z2c_mujoco_perception_bench PROPERTIES LABELS "unit;benchmark;mujoco" TIMEOUT 60)
+    endif()
 
     add_test(
         NAME z2c_replay_integration_tests

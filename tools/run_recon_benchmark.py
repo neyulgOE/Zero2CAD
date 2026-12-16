@@ -214,6 +214,64 @@ def compare(cur: dict, base: dict, expected_names: Optional[List[str]] = None):
     return ok, lines
 
 
+def check_gates(summary: dict, gt_sessions: List[dict], expected_names: List[str]):
+    ok = True
+    lines = []
+    by_name = {s["name"]: s for s in gt_sessions}
+    cur_sessions = summary.get("sessions", {})
+    if not expected_names:
+        return False, ["EMPTY gate set (0 sessions)"]
+
+    for name in expected_names:
+        sess = by_name.get(name, {})
+        gate = sess.get("gate") or {}
+        r = cur_sessions.get(name)
+        if r is None:
+            lines.append(f"{name:22s} MISSING in summary | FAIL")
+            ok = False
+            continue
+        rc = r.get("returncode", -1)
+        sc = r.get("score") or {}
+        reasons = []
+        if rc != 0:
+            reasons.append(f"rc={rc}")
+        if "error" in sc or sc.get("triangles", 0) <= 0:
+            reasons.append(sc.get("error", f"triangles={sc.get('triangles', 0)}"))
+        req_qs = gate.get("require_quality_status")
+        if req_qs and sc.get("quality_status") != req_qs:
+            reasons.append(f"quality_status={sc.get('quality_status')}!={req_qs}")
+        if gate.get("require_watertight") and sc.get("watertight") is not True:
+            reasons.append(f"watertight={sc.get('watertight')}")
+        max_ch = gate.get("max_chamfer_mm")
+        if max_ch is not None:
+            ch = (sc.get("cad") or {}).get("chamfer_mm")
+            if ch is None or ch > float(max_ch):
+                reasons.append(f"chamfer_mm={ch}>{max_ch}")
+        max_ex = gate.get("max_extent_err_mm")
+        if max_ex is not None:
+            ex = sc.get("extent_err_max_mm")
+            if ex is None or ex > float(max_ex):
+                reasons.append(f"extent_err_max_mm={ex}>{max_ex}")
+        min_f2 = gate.get("min_fscore_2mm")
+        if min_f2 is not None:
+            f2 = (sc.get("cad") or {}).get("fscore@2mm")
+            if f2 is None or f2 < float(min_f2):
+                reasons.append(f"fscore@2mm={f2}<{min_f2}")
+
+        if reasons:
+            ok = False
+            lines.append(f"{name:22s} FAIL ({', '.join(reasons)})")
+        else:
+            ch = (sc.get("cad") or {}).get("chamfer_mm")
+            f2 = (sc.get("cad") or {}).get("fscore@2mm")
+            ex = sc.get("extent_err_max_mm")
+            lines.append(
+                f"{name:22s} PASS (chamfer={ch}mm, fscore@2mm={f2}, extent_err={ex}mm, "
+                f"watertight={sc.get('watertight')}, status={sc.get('quality_status')})"
+            )
+    return ok, lines
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True, help="Result folder name under output/benchmarks/")
@@ -222,6 +280,7 @@ def main():
     ap.add_argument("--only", nargs="*", default=None)
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--compare", default=None, help="Baseline tag to gate against")
+    ap.add_argument("--assert-gates", action="store_true", help="Assert per-session gate thresholds in GT manifest")
     ap.add_argument("--score-only", action="store_true", help="Re-score existing meshes without rebuilding")
     args = ap.parse_args()
 
@@ -265,6 +324,16 @@ def main():
     with open(os.path.join(out_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
+    exit_code = 0
+    if args.assert_gates:
+        ok_g, g_lines = check_gates(summary, gt["sessions"], expected_names)
+        print("\n=== Reproducible Accuracy Gates ===")
+        for ln in g_lines:
+            print("   " + ln)
+        print("PASS" if ok_g else "FAIL")
+        if not ok_g:
+            exit_code = 1
+
     if args.compare:
         base_path = os.path.join(ROOT, "output", "benchmarks", args.compare, "summary.json")
         with open(base_path, "r", encoding="utf-8") as f:
@@ -274,7 +343,11 @@ def main():
         for ln in lines:
             print("   " + ln)
         print("PASS" if ok else "FAIL")
-        sys.exit(0 if ok else 2)
+        if not ok:
+            exit_code = 2
+
+    if exit_code != 0:
+        sys.exit(exit_code)
 
 
 if __name__ == "__main__":

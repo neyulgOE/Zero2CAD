@@ -17,7 +17,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake libopencv-dev libeigen3-dev curl python3-pip
+            build-essential cmake libopencv-dev libeigen3-dev curl python3-pip \
+            libegl1-mesa-dev libgl1-mesa-dev libgl1-mesa-dri libglfw3-dev xvfb
 
       - name: Download ONNX Runtime C/C++ SDK (CPU)
         run: |
@@ -27,22 +28,46 @@ jobs:
           cp -r /tmp/onnxruntime-linux-x64-1.17.3/include libs/onnxruntime/
           cp -r /tmp/onnxruntime-linux-x64-1.17.3/lib libs/onnxruntime/
 
+      - name: Download MuJoCo 3.2.7 C/C++ SDK
+        run: |
+          mkdir -p libs/mujoco
+          curl -sSL https://github.com/google-deepmind/mujoco/releases/download/3.2.7/mujoco-3.2.7-linux-x86_64.tar.gz -o /tmp/mujoco.tar.gz
+          tar -xzf /tmp/mujoco.tar.gz -C /tmp
+          cp -r /tmp/mujoco-3.2.7/include libs/mujoco/
+          cp -r /tmp/mujoco-3.2.7/lib libs/mujoco/
+
       - name: Install Python test dependencies
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           python3 -m pip install numpy opencv-python-headless scipy open3d trimesh Pillow PyYAML onnx onnxruntime
 
-      - name: Configure & Build Headless SDK
+      - name: Verify CMake fail-fast on missing ONNX Runtime C/C++ SDK
+        run: |
+          if cmake -B /tmp/z2c_bad_ort -DZ2C_BUILD_STUDIO_GUI=OFF -DZ2C_WITH_REALSENSE=OFF -DZ2C_WITH_MUJOCO=OFF -DZ2C_ONNXRUNTIME_ROOT=/tmp/nonexistent_ort_sdk; then
+            echo "Expected CMake configure to fail when Z2C_ONNXRUNTIME_ROOT is invalid!"
+            exit 1
+          fi
+
+      - name: Configure & Build Headless SDK (with MuJoCo Simulation)
         run: |
           cmake -B build_ci \
             -DCMAKE_BUILD_TYPE=Release \
             -DZ2C_BUILD_STUDIO_GUI=OFF \
             -DZ2C_WITH_REALSENSE=OFF \
-            -DZ2C_WITH_MUJOCO=OFF \
-            -DZ2C_ONNXRUNTIME_ROOT="${{ github.workspace }}/libs/onnxruntime"
+            -DZ2C_WITH_MUJOCO=ON \
+            -DZ2C_ONNXRUNTIME_ROOT="${{ github.workspace }}/libs/onnxruntime" \
+            -DZ2C_MUJOCO_ROOT="${{ github.workspace }}/libs/mujoco"
           cmake --build build_ci -j"$(nproc)"
 
-      - name: Run CTest Suite
+      - name: Run CTest Suite (Unit, 6DoF, MuJoCo Occlusion/Latency, Python Quality Gates)
         run: |
-          ctest --test-dir build_ci --output-on-failure
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build_ci --output-on-failure
+
+      - name: Run Reproducible MuJoCo 3D Reconstruction Benchmark
+        run: |
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ./build_ci/bench_mujoco_perception --export-recon-session /tmp/z2c_ci_mujoco_recon
+          Z2C_DISABLE_SAM2=1 Z2C_STAGE2_MATCHER=sift python3 tools/run_recon_benchmark.py \
+            --gt /tmp/z2c_ci_mujoco_recon/recon_gt_mujoco.json \
+            --tag ci_mujoco_v2 \
+            --assert-gates

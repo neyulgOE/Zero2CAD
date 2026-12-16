@@ -32,7 +32,7 @@ public:
 
     void setTargetRotationRpyDeg(double roll_deg, double pitch_deg, double yaw_deg);
     void setTargetOffsetXY(double x_m, double y_m);
-    void setOcclusionPercent(double pct); // 0..60%
+    void setOcclusionPercent(double pct); // 0..100%
 
     bool isFloorStandingObject() const;
     std::string lastErrorMessage() const;

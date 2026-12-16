@@ -8,7 +8,7 @@
 
 namespace z2c {
 
-// Flat Object-Centric Narrow-Band TSDF Volume (128^3 = 16.8 MB RAM at 8 bytes/voxel, 0 GB VRAM!).
+// Flat Object-Centric Narrow-Band TSDF Volume (128^3 = 18.9 MB / 18.0 MiB RAM at 9 bytes/voxel: 8B TSDF + 1B carve counter, 0 GB VRAM!).
 // Tracks an 8-bit viewing-octant mask per voxel to report real-time 6-face angular coverage (0..100%)
 // and colorize under-scanned regions during In-Hand 360° Live Scanning.
 class ObjectTsdfVolume {
@@ -30,7 +30,9 @@ public:
     int resolution() const noexcept { return _res; }
     double voxelSizeM() const noexcept { return _voxel_size_m; }
     double volumeExtentM() const noexcept { return _res * _voxel_size_m; }
-    size_t memoryBytes() const noexcept { return _voxels.size() * sizeof(Voxel); }
+    size_t memoryBytes() const noexcept {
+        return _voxels.size() * sizeof(Voxel) + _carve_counts.size() * sizeof(uint8_t);
+    }
 
     // Integrates a masked RGB-D observation given T_cam_from_obj = (R, t) in ~1.2 ms on multi-core CPU.
     int integrateFrame(const cv::Mat& bgr,

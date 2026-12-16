@@ -7,6 +7,7 @@
 #include <mujoco/mujoco.h>
 #endif
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <chrono>
@@ -156,21 +157,48 @@ struct MuJoCoSimSource::Impl {
         }
 
         if (!egl_inited) {
-            egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-            if (egl_dpy != EGL_NO_DISPLAY) {
+            auto tryInitEglDisplay = [&](EGLDisplay cand_dpy) -> bool {
+                if (cand_dpy == EGL_NO_DISPLAY) return false;
                 EGLint maj = 0, minv = 0;
-                if (eglInitialize(egl_dpy, &maj, &minv) == EGL_TRUE) {
-                    const EGLint attribs[] = {
-                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
-                        EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
-                        EGL_COLOR_BUFFER_TYPE, EGL_RGB_BUFFER,
-                        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE
-                    };
-                    EGLint ncfg = 0;
-                    if (eglChooseConfig(egl_dpy, attribs, &egl_cfg, 1, &ncfg) == EGL_TRUE && ncfg > 0) {
-                        eglBindAPI(EGL_OPENGL_API);
-                        egl_ctx = eglCreateContext(egl_dpy, egl_cfg, EGL_NO_CONTEXT, nullptr);
-                        egl_inited = (egl_ctx != EGL_NO_CONTEXT);
+                if (eglInitialize(cand_dpy, &maj, &minv) != EGL_TRUE) return false;
+                const EGLint attribs[] = {
+                    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                    EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+                    EGL_COLOR_BUFFER_TYPE, EGL_RGB_BUFFER,
+                    EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE
+                };
+                EGLint ncfg = 0;
+                EGLConfig cand_cfg = nullptr;
+                if (eglChooseConfig(cand_dpy, attribs, &cand_cfg, 1, &ncfg) != EGL_TRUE || ncfg <= 0) {
+                    eglTerminate(cand_dpy);
+                    return false;
+                }
+                eglBindAPI(EGL_OPENGL_API);
+                EGLContext cand_ctx = eglCreateContext(cand_dpy, cand_cfg, EGL_NO_CONTEXT, nullptr);
+                if (cand_ctx == EGL_NO_CONTEXT) {
+                    eglTerminate(cand_dpy);
+                    return false;
+                }
+                egl_dpy = cand_dpy;
+                egl_cfg = cand_cfg;
+                egl_ctx = cand_ctx;
+                return true;
+            };
+
+            egl_inited = tryInitEglDisplay(eglGetDisplay(EGL_DEFAULT_DISPLAY));
+            if (!egl_inited) {
+                using PFN_eglQueryDevicesEXT = EGLBoolean (*)(EGLint, void**, EGLint*);
+                using PFN_eglGetPlatformDisplayEXT = EGLDisplay (*)(EGLenum, void*, const EGLint*);
+                constexpr EGLenum kEglPlatformDeviceExt = 0x313F;
+                auto queryDevices = reinterpret_cast<PFN_eglQueryDevicesEXT>(eglGetProcAddress("eglQueryDevicesEXT"));
+                auto getPlatformDpy = reinterpret_cast<PFN_eglGetPlatformDisplayEXT>(eglGetProcAddress("eglGetPlatformDisplayEXT"));
+                if (queryDevices && getPlatformDpy) {
+                    void* devices[8] = {};
+                    EGLint num_devs = 0;
+                    if (queryDevices(8, devices, &num_devs) == EGL_TRUE) {
+                        for (EGLint di = 0; di < num_devs && !egl_inited; ++di) {
+                            egl_inited = tryInitEglDisplay(getPlatformDpy(kEglPlatformDeviceExt, devices[di], nullptr));
+                        }
                     }
                 }
             }
@@ -207,6 +235,19 @@ struct MuJoCoSimSource::Impl {
         const bool floor_obj = isFloorObj();
         const double table_h = floor_obj ? 0.0 : 0.75;
         const double base_z = table_h - bmin[2];
+        const double obj_diag = std::max(0.06, cv::norm(bmax - bmin));
+        const double occ_r = std::max(0.065, 0.70 * obj_diag);
+        const double occ_h = std::max(0.095, 0.90 * obj_diag);
+
+        bool use_tex = false;
+        bool is_grid_2x3 = false;
+        if (!tex_path.empty() && fs::exists(tex_path)) {
+            cv::Mat tex_probe = cv::imread(tex_path, cv::IMREAD_UNCHANGED);
+            if (!tex_probe.empty() && tex_probe.cols > 0 && tex_probe.rows > 0) {
+                use_tex = true;
+                is_grid_2x3 = (tex_probe.cols * 2 == tex_probe.rows * 3);
+            }
+        }
 
         std::ostringstream ss;
         ss << "<mujoco model='z2c_virtual_cam'>\n"
@@ -216,23 +257,32 @@ struct MuJoCoSimSource::Impl {
            << "    <global offwidth='" << width << "' offheight='" << height << "'/>\n"
            << "    <map znear='0.05' zfar='3.50'/>\n"
            << "    <quality shadowsize='512' offsamples='0'/>\n"
-           << "    <headlight ambient='0.72 0.72 0.72' diffuse='0.82 0.82 0.82' specular='0.30 0.30 0.30'/>\n"
+           << "    <headlight ambient='0.34 0.34 0.34' diffuse='0.36 0.36 0.36' specular='0.12 0.12 0.12'/>\n"
            << "  </visual>\n"
            << "  <asset>\n"
            << "    <texture name='floor_tex' type='2d' builtin='checker' rgb1='0.24 0.26 0.29' rgb2='0.18 0.20 0.23' width='512' height='512'/>\n"
            << "    <material name='floor_mat' texture='floor_tex' texrepeat='12 12' roughness='0.8'/>\n"
-           << "    <material name='table_mat' rgba='0.80 0.82 0.85 1' roughness='0.4' specular='0.2'/>\n"
-           << "    <material name='metal_mat' rgba='0.28 0.30 0.33 1' roughness='0.3' specular='0.6'/>\n"
-           << "    <material name='target_mat' specular='0.42' shininess='0.35' rgba='0.20 0.62 0.86 1'/>\n";
+           << "    <material name='table_mat' rgba='0.72 0.74 0.77 1' roughness='0.5' specular='0.12'/>\n"
+           << "    <material name='metal_mat' rgba='0.28 0.30 0.33 1' roughness='0.3' specular='0.6'/>\n";
+        if (use_tex) {
+            if (is_grid_2x3) {
+                ss << "    <texture name='target_tex' type='cube' gridsize='2 3' gridlayout='RLUDFB' file='" << tex_path << "'/>\n";
+            } else {
+                ss << "    <texture name='target_tex' type='cube' file='" << tex_path << "'/>\n";
+            }
+            ss << "    <material name='target_mat' texture='target_tex' specular='0.25' shininess='0.20' rgba='1 1 1 1'/>\n";
+        } else {
+            ss << "    <material name='target_mat' specular='0.42' shininess='0.35' rgba='0.20 0.62 0.86 1'/>\n";
+        }
         if (!stl_path.empty()) {
             ss << "    <mesh name='target_mesh' file='" << stl_path << "' scale='1 1 1'/>\n";
         }
         ss << "  </asset>\n"
            << "  <worldbody>\n"
            << "    <geom name='floor' type='plane' size='5 5 0.1' pos='0 0 0' material='floor_mat'/>\n"
-           << "    <light directional='true' castshadow='true' pos='0.2 -1.0 2.4' dir='-0.1 0.6 -1' diffuse='0.9 0.9 0.9'/>\n"
-           << "    <light directional='true' castshadow='false' pos='-1.0 0.2 2.0' dir='0.6 -0.2 -0.8' diffuse='0.7 0.7 0.7'/>\n"
-           << "    <light directional='true' castshadow='false' pos='0.8 0.6 2.0' dir='-0.4 -0.4 -0.8' diffuse='0.6 0.6 0.6'/>\n";
+           << "    <light directional='true' castshadow='true' pos='0.2 -1.0 2.4' dir='-0.1 0.6 -1' diffuse='0.48 0.48 0.48'/>\n"
+           << "    <light directional='true' castshadow='false' pos='-1.0 0.2 2.0' dir='0.6 -0.2 -0.8' diffuse='0.32 0.32 0.32'/>\n"
+           << "    <light directional='true' castshadow='false' pos='0.8 0.6 2.0' dir='-0.4 -0.4 -0.8' diffuse='0.24 0.24 0.24'/>\n";
         if (!floor_obj) {
             ss << "    <body name='worktable' pos='0 0 0'>\n"
                << "      <geom name='table_top' type='box' size='0.50 0.35 0.02' pos='0 0 0.73' material='table_mat'/>\n"
@@ -250,7 +300,7 @@ struct MuJoCoSimSource::Impl {
         }
         ss << "    </body>\n"
            << "    <body name='occluder_body' pos='100 100 100'>\n"
-           << "      <geom name='occluder_geom' type='cylinder' size='0.036 0.055' rgba='0.86 0.58 0.22 1'/>\n"
+           << "      <geom name='occluder_geom' type='cylinder' size='" << occ_r << " " << occ_h << "' rgba='0.86 0.58 0.22 1'/>\n"
            << "    </body>\n"
            << "    <body name='camera_rig' pos='0 -0.65 0.98'>\n"
            << "      <camera name='d435if_cam' pos='0 0.02 0' mode='targetbody' target='target_body' fovy='" << fovy_deg << "'/>\n"
@@ -264,8 +314,24 @@ struct MuJoCoSimSource::Impl {
         if (!m || !d) return;
         const bool floor_obj = isFloorObj();
         const double table_h = floor_obj ? 0.0 : 0.75;
-        const double base_z = table_h - bmin[2];
-        const double center_z = base_z + 0.5 * (bmin[2] + bmax[2]);
+
+        // Orientation-aware tabletop seating: lowest rotated bounding-box corner rests flush on table_h
+        double min_rot_z = 1e9;
+        double max_rot_z = -1e9;
+        for (int ix = 0; ix < 2; ++ix) {
+            for (int iy = 0; iy < 2; ++iy) {
+                for (int iz = 0; iz < 2; ++iz) {
+                    const cv::Vec3d corner(ix ? bmax[0] : bmin[0],
+                                           iy ? bmax[1] : bmin[1],
+                                           iz ? bmax[2] : bmin[2]);
+                    const double rz = (target_R * corner)[2];
+                    min_rot_z = std::min(min_rot_z, rz);
+                    max_rot_z = std::max(max_rot_z, rz);
+                }
+            }
+        }
+        const double base_z = table_h - min_rot_z;
+        const double center_z = base_z + 0.5 * (min_rot_z + max_rot_z);
 
         const int tid = mj_name2id(m, mjOBJ_BODY, "target_body");
         if (tid >= 0) {
@@ -277,14 +343,14 @@ struct MuJoCoSimSource::Impl {
             for (int k = 0; k < 4; ++k) m->body_quat[4 * tid + k] = q[k];
         }
 
+        const double cz = std::clamp(cam_height_m, 0.12, 1.85);
+        const double hdist = std::max(floor_obj ? 0.85 : 0.24, cam_dist_m);
+        const double az = cam_azimuth_deg * kPi / 180.0;
+        const double cx = target_t[0] + cam_pan_x_m + hdist * std::sin(az);
+        const double cy = target_t[1] - hdist * std::cos(az);
+
         const int cid = mj_name2id(m, mjOBJ_BODY, "camera_rig");
         if (cid >= 0) {
-            const double cz = std::clamp(cam_height_m, 0.12, 1.85);
-            const double hdist = std::max(floor_obj ? 0.85 : 0.35, cam_dist_m);
-            const double az = cam_azimuth_deg * kPi / 180.0;
-            const double cx = target_t[0] + cam_pan_x_m + hdist * std::sin(az);
-            const double cy = target_t[1] - hdist * std::cos(az);
-
             m->body_pos[3 * cid + 0] = cx;
             m->body_pos[3 * cid + 1] = cy;
             m->body_pos[3 * cid + 2] = cz;
@@ -300,13 +366,32 @@ struct MuJoCoSimSource::Impl {
         const int oid = mj_name2id(m, mjOBJ_BODY, "occluder_body");
         if (oid >= 0) {
             if (occlusion_pct > 0.5) {
-                const double az = cam_azimuth_deg * kPi / 180.0;
-                const double r_obj = std::max(0.05, 0.5 * cv::norm(cv::Vec2d(bmax[0] - bmin[0], bmax[1] - bmin[1])));
-                const double lat_shift = (1.0 - occlusion_pct / 60.0) * (r_obj + 0.025);
-                const double fwd = r_obj + 0.045;
-                m->body_pos[3 * oid + 0] = target_t[0] + fwd * std::sin(az) + lat_shift * std::cos(az);
-                m->body_pos[3 * oid + 1] = target_t[1] - fwd * std::cos(az) + lat_shift * std::sin(az);
-                m->body_pos[3 * oid + 2] = table_h + 0.055;
+                const double obj_diag = std::max(0.06, cv::norm(bmax - bmin));
+                const double r_obj = std::max(0.04, 0.5 * obj_diag);
+                const double occ_r = std::max(0.065, 0.70 * obj_diag);
+                const cv::Vec3d p_tgt(target_t[0], target_t[1], center_z + target_t[2]);
+                const cv::Vec3d p_cam_w(cx, cy, cz);
+                const cv::Vec3d v_los = p_cam_w - p_tgt;
+                const double los_len = std::max(0.15, cv::norm(v_los));
+                const cv::Vec3d dir_los = v_los * (1.0 / los_len);
+
+                // Place occluder squarely on the 3D camera-to-target line of sight
+                const double fwd_min = r_obj + occ_r + 0.025;
+                const double fwd_max = std::max(fwd_min, los_len - 0.14);
+                const double fwd = std::clamp(0.40 * los_len, fwd_min, fwd_max);
+                const cv::Vec3d p_los = p_tgt + fwd * dir_los;
+
+                double lat_shift = 0.0;
+                if (occlusion_pct <= 60.0) {
+                    lat_shift = (1.0 - occlusion_pct / 60.0) * (r_obj + occ_r) + 0.25 * occ_r;
+                } else if (occlusion_pct < 95.0) {
+                    lat_shift = (1.0 - (occlusion_pct - 60.0) / 35.0) * (0.25 * occ_r);
+                }
+                const cv::Vec3d u_lat(std::cos(az), std::sin(az), 0.0);
+                const cv::Vec3d p_occ = p_los + lat_shift * u_lat;
+                m->body_pos[3 * oid + 0] = p_occ[0];
+                m->body_pos[3 * oid + 1] = p_occ[1];
+                m->body_pos[3 * oid + 2] = p_occ[2];
             } else {
                 m->body_pos[3 * oid + 0] = 100.0;
                 m->body_pos[3 * oid + 1] = 100.0;
@@ -359,11 +444,11 @@ bool MuJoCoSimSource::loadTargetMesh(const std::string& mesh_path, const std::st
         return false;
     }
 
-    // Scale raw mm meshes to meters while keeping canonical origin exact
+    // Scale raw mm meshes to meters while keeping canonical origin exact (guard negative "not found" sentinel!)
     const bool is_canonical_ply = (mesh_path.find("_mesh.ply") != std::string::npos);
     double unit_scale = CanonicalMesh::detectUnitScaleFromSidecar(mesh_path);
-    if (!is_canonical_ply && mesh.bounding_diag_m > 5.0 && unit_scale > 0.5) {
-        unit_scale = 0.001;
+    if (unit_scale <= 0.0) {
+        unit_scale = (!is_canonical_ply && mesh.bounding_diag_m > 5.0) ? 0.001 : 1.0;
     }
     if (std::abs(unit_scale - 1.0) > 1e-9) {
         for (auto& v : mesh.vertices) v *= unit_scale;
@@ -460,7 +545,7 @@ std::string MuJoCoSimSource::lastErrorMessage() const { return _impl->last_err; 
 
 void MuJoCoSimSource::setCameraOrbitPose(double height_m, double distance_m, double azimuth_deg, double pan_x_m) {
     _impl->cam_height_m = std::clamp(height_m, 0.12, 1.85);
-    _impl->cam_dist_m = std::clamp(distance_m, 0.35, 3.00);
+    _impl->cam_dist_m = std::clamp(distance_m, 0.24, 3.00);
     _impl->cam_azimuth_deg = std::clamp(azimuth_deg, -180.0, 180.0);
     _impl->cam_pan_x_m = std::clamp(pan_x_m, -0.80, 0.80);
 #ifdef Z2C_HAS_MUJOCO
@@ -491,7 +576,7 @@ void MuJoCoSimSource::setTargetOffsetXY(double x_m, double y_m) {
 }
 
 void MuJoCoSimSource::setOcclusionPercent(double pct) {
-    _impl->occlusion_pct = std::clamp(pct, 0.0, 60.0);
+    _impl->occlusion_pct = std::clamp(pct, 0.0, 100.0);
 #ifdef Z2C_HAS_MUJOCO
     if (_impl->mj_inited) _impl->updateKinematics();
 #endif

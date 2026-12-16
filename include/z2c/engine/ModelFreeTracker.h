@@ -26,7 +26,7 @@ enum class ModelFreeState {
 class ModelFreeTracker {
 public:
     struct Config {
-        int tsdf_resolution = 128;         // 128^3 = 16.8 MB flat RAM
+        int tsdf_resolution = 128;         // 128^3 = 18.9 MB (18.0 MiB) flat RAM (8B voxel + 1B carve counter)
         double default_voxel_m = 0.002;    // Auto-adapts to object initial extent
         bool enable_live_tsdf = true;      // Grow 3D mesh online during tracking (In-Hand 6-Face Scan)
         bool enable_visual_hull = true;    // Carve background ghost voxels

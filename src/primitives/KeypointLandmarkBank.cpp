@@ -24,7 +24,15 @@ int KeypointLandmarkBank::harvestKeypoints(const cv::Mat& gray,
                                            const cv::Vec3d& t_cam_from_obj,
                                            int frame_idx,
                                            double merge_radius_m) {
-    if (gray.empty() || depth_z16.empty() || !intr.valid()) return 0;
+    if (gray.empty() || gray.type() != CV_8UC1 ||
+        depth_z16.empty() || depth_z16.type() != CV_16UC1 ||
+        gray.size() != depth_z16.size() || !intr.valid()) {
+        return 0;
+    }
+    if (!fg_mask_u8.empty() &&
+        (fg_mask_u8.type() != CV_8UC1 || fg_mask_u8.size() != depth_z16.size())) {
+        return 0;
+    }
 
     cv::Mat eroded_mask;
     if (!fg_mask_u8.empty()) {
@@ -120,7 +128,11 @@ bool KeypointLandmarkBank::relocalizeOrAnchorPose(const cv::Mat& gray,
                                                   cv::Vec3d& out_t_cam_from_obj,
                                                   int* out_inliers,
                                                   const cv::Rect& search_roi) const {
-    if (_landmarks.size() < 8 || gray.empty() || !intr.valid()) return false;
+    if (_landmarks.size() < 8 || gray.empty() || gray.type() != CV_8UC1 || !intr.valid()) return false;
+    if (!depth_z16.empty() &&
+        (depth_z16.type() != CV_16UC1 || depth_z16.size() != gray.size())) {
+        return false;
+    }
 
     cv::Rect roi = search_roi & cv::Rect(0, 0, gray.cols, gray.rows);
     const bool use_roi = (roi.width >= 48 && roi.height >= 48);

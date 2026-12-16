@@ -34,6 +34,16 @@ struct RgbdFrame {
                height > 0 &&
                !depth_z16.empty() &&
                depth_z16.type() == CV_16UC1 &&
+               depth_z16.cols == static_cast<int>(width) &&
+               depth_z16.rows == static_cast<int>(height) &&
+               (rgb.empty() ||
+                (rgb.type() == CV_8UC3 &&
+                 rgb.cols == depth_z16.cols &&
+                 rgb.rows == depth_z16.rows)) &&
+               (!intrinsics.valid() ||
+                (intrinsics.width == depth_z16.cols &&
+                 intrinsics.height == depth_z16.rows)) &&
+               std::isfinite(depth_scale) &&
                depth_scale > 0.0;
     }
 };

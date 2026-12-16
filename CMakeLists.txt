@@ -223,15 +223,17 @@ if(Z2C_BUILD_TESTS)
         COMMAND z2c_unit_tests --integration-only
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     )
-    set_tests_properties(z2c_replay_integration_tests PROPERTIES LABELS "integration" TIMEOUT 120)
+    set_tests_properties(z2c_replay_integration_tests PROPERTIES LABELS "integration" TIMEOUT 120 SKIP_RETURN_CODE 77)
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.venv_v2/bin/python")
+    if(_Z2C_ORT_PY AND EXISTS "${_Z2C_ORT_PY}")
         add_test(
             NAME z2c_python_recon_tests
-            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/.venv_v2/bin/python" -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_*.py" -v
+            COMMAND "${_Z2C_ORT_PY}" -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p "test_*.py" -v
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         set_tests_properties(z2c_python_recon_tests PROPERTIES LABELS "python" TIMEOUT 90)
+    else()
+        message(WARNING "Zero2CAD: Python interpreter not found; z2c_python_recon_tests not registered")
     endif()
 endif()
 

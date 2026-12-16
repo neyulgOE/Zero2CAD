@@ -718,6 +718,9 @@ int main(int argc, char** argv) {
                 std::cout << "[PASS] Suite 7d Real Session Replay (170404 & 170418)\n";
             } else {
                 std::cout << "[SKIP] Suite 7d Real Session Replay (sessions not found under live_scans_root)\n";
+                if (!run_unit) {
+                    return 77;
+                }
             }
         }
         if (run_unit) {

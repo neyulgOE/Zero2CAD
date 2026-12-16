@@ -73,13 +73,6 @@ public:
         return estimate(rgb, depth_z16, intr_copy, roi_hint);
     }
 
-    void pollAndScheduleMeshRefinement(const cv::Mat& depth_z16,
-                                       double depth_scale,
-                                       const CameraIntrinsics& intr,
-                                       ObjectPose& io_pose) {
-        (void)depth_z16; (void)depth_scale; (void)intr; (void)io_pose;
-    }
-
     std::vector<ObjectPose> estimateMultiObjects(const cv::Mat& rgb,
                                                  const cv::Mat& depth_z16,
                                                  const CameraIntrinsics& intr,

@@ -65,7 +65,8 @@ def export_dinov2(out_path: str):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out-dir", default="/home/huyen1905/TMCAD/models/shared")
+    _default_out = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "models", "shared"))
+    parser.add_argument("--out-dir", default=_default_out)
     parser.add_argument("--fastsam-pt", default="/tmp/FastSAM-s.pt")
     args = parser.parse_args()
 

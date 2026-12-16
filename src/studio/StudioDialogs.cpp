@@ -9,6 +9,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QProcess>
+#include <QSet>
 #include <QUrl>
 
 namespace z2c {
@@ -189,11 +190,17 @@ RknnExportSimDialog::RknnExportSimDialog(const QString& project_root,
     auto* form = new QFormLayout;
 
     _combo_cad = new QComboBox(this);
-    QDir mdir(_root + "/models");
-    for (const QFileInfo& fi : mdir.entryInfoList(QStringList{"*.onnx"}, QDir::Files, QDir::Name)) {
-        const QString fn = fi.fileName();
-        if (fn.contains("backbone") || fn.contains("npu") || fn.contains("dinov2") || fn.contains("fastsam")) continue;
-        _combo_cad->addItem(fi.completeBaseName());
+    QSet<QString> seen_cads;
+    for (const QString& dir_path : {_root + "/output/cad2pose/onnx_models", _root + "/models"}) {
+        QDir mdir(dir_path);
+        for (const QFileInfo& fi : mdir.entryInfoList(QStringList{"*.onnx"}, QDir::Files, QDir::Name)) {
+            const QString fn = fi.fileName();
+            if (fn.contains("backbone") || fn.contains("npu") || fn.contains("dinov2") || fn.contains("fastsam")) continue;
+            const QString stem = fi.completeBaseName();
+            if (seen_cads.contains(stem)) continue;
+            seen_cads.insert(stem);
+            _combo_cad->addItem(stem);
+        }
     }
     if (!initial_cad_name.isEmpty()) {
         const int idx = _combo_cad->findText(initial_cad_name);
@@ -274,7 +281,10 @@ RknnExportSimDialog::RknnExportSimDialog(const QString& project_root,
                    "--num-samples", QString::number(_spin_samples->value())});
     });
     connect(btn_open, &QPushButton::clicked, this, [this] {
-        const QString d = _root + "/deploy_orange_pi_5b/" + _combo_cad->currentText();
+        const QString cad_name = _combo_cad->currentText();
+        const QString z2c_dir = _root + "/output/cad2pose/rknn_embedded/" + cad_name;
+        const QString leg_dir = _root + "/deploy_orange_pi_5b/" + cad_name;
+        const QString d = QDir(z2c_dir).exists() ? z2c_dir : (QDir(leg_dir).exists() ? leg_dir : z2c_dir);
         QDir().mkpath(d);
         QDesktopServices::openUrl(QUrl::fromLocalFile(d));
     });

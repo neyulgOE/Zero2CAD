@@ -4,7 +4,7 @@
     {
       "name": "hokori_mug",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140612",
-      "cad": "/home/huyen1905/TMCAD/CAD_DATA/Coc_Hokori_330ml_STL-v3/Hokori_330ml_Mug_M8xD8xC9.5cm_mm-v3.stl",
+      "cad": "CAD_DATA/Coc_Hokori_330ml_STL-v3/Hokori_330ml_Mug_M8xD8xC9.5cm_mm-v3.stl",
       "cad_unit": "mm",
       "cad_exact": true,
       "measured_extent_mm": [
@@ -17,7 +17,7 @@
     {
       "name": "rubik_handheld",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140905",
-      "cad": "/home/huyen1905/TMCAD/CAD_DATA/rubix_cube_3x3/rubix_cube_3x3.stl",
+      "cad": "CAD_DATA/rubix_cube_3x3/rubix_cube_3x3.stl",
       "cad_unit": "cm",
       "cad_exact": false,
       "_cad_note": "Generic 60 mm cube CAD (unit file wrong: geometry in cm). Physical cube edge 57.7 mm (caliper, user) -> gate uses measured extents.",
@@ -31,7 +31,7 @@
     {
       "name": "paper_cup_2pass",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_165427",
-      "cad": "/home/huyen1905/TMCAD/CAD_DATA/paper_cup_9oz_78x91x55/paper_cup_9oz_78x91x55.stl",
+      "cad": "CAD_DATA/paper_cup_9oz_78x91x55/paper_cup_9oz_78x91x55.stl",
       "measured_extent_mm": [
         78.0,
         78.0,
@@ -45,7 +45,7 @@
     {
       "name": "paper_cup_1pass",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_165650",
-      "cad": "/home/huyen1905/TMCAD/CAD_DATA/paper_cup_9oz_78x91x55/paper_cup_9oz_78x91x55.stl",
+      "cad": "CAD_DATA/paper_cup_9oz_78x91x55/paper_cup_9oz_78x91x55.stl",
       "measured_extent_mm": [
         78.0,
         78.0,

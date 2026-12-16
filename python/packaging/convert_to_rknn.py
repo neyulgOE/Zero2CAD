@@ -23,18 +23,28 @@ def parse_args():
 
 def main():
     args = parse_args()
-    cad_subfolder = os.path.join(ROOT_DIR, "deploy_orange_pi_5b", args.cad_name) if args.cad_name else ""
+    z2c_subfolder = os.path.join(ROOT_DIR, "output", "cad2pose", "rknn_embedded", args.cad_name) if args.cad_name else ""
+    z2c_onnx = os.path.join(ROOT_DIR, "output", "cad2pose", "onnx_models", f"{args.cad_name}.onnx") if args.cad_name else ""
+    leg_subfolder = os.path.join(ROOT_DIR, "deploy_orange_pi_5b", args.cad_name) if args.cad_name else ""
     if not args.onnx:
         for cand in (
-            os.path.join(cad_subfolder, "model_obs_backbone.onnx"),
-            os.path.join(cad_subfolder, "model_obs_npu.onnx"),
+            os.path.join(z2c_subfolder, "model_obs_backbone.onnx"),
+            os.path.join(z2c_subfolder, "model_obs_npu.onnx"),
+            z2c_onnx,
+            os.path.join(leg_subfolder, "model_obs_backbone.onnx"),
+            os.path.join(leg_subfolder, "model_obs_npu.onnx"),
             os.path.join(ROOT_DIR, "models", f"{args.cad_name}.onnx"),
         ):
             if cand and os.path.isfile(cand):
                 args.onnx = cand
                 break
     if not args.output:
-        out_dir = cad_subfolder if cad_subfolder else os.path.join(ROOT_DIR, "deploy_orange_pi_5b")
+        if z2c_subfolder and (os.path.isdir(z2c_subfolder) or os.path.isfile(z2c_onnx)):
+            out_dir = z2c_subfolder
+        elif leg_subfolder:
+            out_dir = leg_subfolder
+        else:
+            out_dir = os.path.join(ROOT_DIR, "output", "cad2pose", "rknn_embedded")
         os.makedirs(out_dir, exist_ok=True)
         args.output = os.path.join(out_dir, f"model_obs_{args.target}.rknn")
 

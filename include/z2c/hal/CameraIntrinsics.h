@@ -50,6 +50,24 @@ struct CameraIntrinsics {
         if (raw_z_m <= 0.0 || !std::isfinite(raw_z_m)) return 0.0;
         return raw_z_m + bias_c2 * raw_z_m * raw_z_m + bias_c1 * raw_z_m;
     }
+
+    CameraIntrinsics scaledTo(int target_w, int target_h) const noexcept {
+        CameraIntrinsics out = *this;
+        if (target_w <= 0 || target_h <= 0) return out;
+        if (width > 0 && height > 0 && (width != target_w || height != target_h)) {
+            const double sx = static_cast<double>(target_w) / static_cast<double>(width);
+            const double sy = static_cast<double>(target_h) / static_cast<double>(height);
+            out.fx *= sx;
+            out.fy *= sy;
+            out.cx *= sx;
+            out.cy *= sy;
+            out.ppx *= sx;
+            out.ppy *= sy;
+        }
+        out.width = target_w;
+        out.height = target_h;
+        return out;
+    }
 };
 
 } // namespace z2c

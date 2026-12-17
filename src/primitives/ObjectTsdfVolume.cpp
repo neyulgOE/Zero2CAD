@@ -103,12 +103,20 @@ int ObjectTsdfVolume::integrateFrame(const cv::Mat& bgr,
                     if (_carve_counts[base + x] > 0) {
                         --_carve_counts[base + x];
                     }
+                    const uint8_t prev_oct = vox.octant_mask;
                     vox.octant_mask |= oct_flag;
                     if (has_rgb) {
                         const cv::Vec3b c = bgr.at<cv::Vec3b>(v, u); // BGR -> store RGB
-                        vox.r = static_cast<uint8_t>((vox.r * w_old + c[2]) / (w_old + 1));
-                        vox.g = static_cast<uint8_t>((vox.g * w_old + c[1]) / (w_old + 1));
-                        vox.b = static_cast<uint8_t>((vox.b * w_old + c[0]) / (w_old + 1));
+                        if (prev_oct == 0 || (vox.r == 0 && vox.g == 0 && vox.b == 0)) {
+                            vox.r = c[2];
+                            vox.g = c[1];
+                            vox.b = c[0];
+                        } else {
+                            const uint32_t w_col = std::min<uint32_t>(w_old, 8);
+                            vox.r = static_cast<uint8_t>((static_cast<uint32_t>(vox.r) * w_col + c[2] + (w_col / 2)) / (w_col + 1));
+                            vox.g = static_cast<uint8_t>((static_cast<uint32_t>(vox.g) * w_col + c[1] + (w_col / 2)) / (w_col + 1));
+                            vox.b = static_cast<uint8_t>((static_cast<uint32_t>(vox.b) * w_col + c[0] + (w_col / 2)) / (w_col + 1));
+                        }
                     }
                     ++surface_voxels;
                 }
@@ -250,6 +258,7 @@ CanonicalMesh ObjectTsdfVolume::extractMesh(bool color_by_coverage, uint16_t min
                 int pos_cnt = 0;
                 uint8_t oct_union = 0;
                 int r_acc = 0, g_acc = 0, b_acc = 0;
+                int r_surf = 0, g_surf = 0, b_surf = 0, surf_col_cnt = 0;
 
                 for (int c = 0; c < 8; ++c) {
                     const Voxel& vx = _voxels[idx(x + kCornerOff[c][0],
@@ -266,6 +275,12 @@ CanonicalMesh ObjectTsdfVolume::extractMesh(bool color_by_coverage, uint16_t min
                     r_acc += vx.r;
                     g_acc += vx.g;
                     b_acc += vx.b;
+                    if (vx.octant_mask != 0) {
+                        r_surf += vx.r;
+                        g_surf += vx.g;
+                        b_surf += vx.b;
+                        ++surf_col_cnt;
+                    }
                 }
                 if (!all_valid || neg_cnt == 0 || pos_cnt == 0) continue;
 
@@ -350,6 +365,11 @@ CanonicalMesh ObjectTsdfVolume::extractMesh(bool color_by_coverage, uint16_t min
                     } else {
                         mesh.vertex_colors.emplace_back(251, 191, 36);  // Amber warning (single view)
                     }
+                } else if (surf_col_cnt > 0) {
+                    mesh.vertex_colors.emplace_back(
+                        static_cast<uint8_t>((r_surf + surf_col_cnt / 2) / surf_col_cnt),
+                        static_cast<uint8_t>((g_surf + surf_col_cnt / 2) / surf_col_cnt),
+                        static_cast<uint8_t>((b_surf + surf_col_cnt / 2) / surf_col_cnt));
                 } else {
                     mesh.vertex_colors.emplace_back(
                         static_cast<uint8_t>(r_acc >> 3),

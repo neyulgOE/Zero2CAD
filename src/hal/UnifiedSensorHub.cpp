@@ -14,7 +14,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <regex>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -28,10 +30,14 @@ struct RealSenseLiveSource::Impl {
     int req_w = 640;
     int req_h = 480;
     int req_fps = 30;
-    bool req_imu = true;
+    bool req_imu = false;
     rs2::pipeline pipe;
     rs2::config cfg;
     std::unique_ptr<rs2::align> align;
+    rs2::sensor motion_sensor;
+    bool motion_started = false;
+    mutable std::mutex imu_mtx;
+    std::deque<ImuSample> pending_imu;
     std::atomic<bool> opened{false};
     std::atomic<bool> stop_worker{false};
     std::thread capture_thread;
@@ -42,7 +48,7 @@ struct RealSenseLiveSource::Impl {
     CameraIntrinsics intr;
     std::string dev_name = "RealSense D400 (Live)";
 
-    bool extractRgbdFromFrameset(const rs2::frameset& fs_raw, RgbdFrame& out_f) const {
+    bool extractRgbdFromFrameset(const rs2::frameset& fs_raw, RgbdFrame& out_f) {
         rs2::frameset aligned = align ? align->process(fs_raw) : fs_raw;
         rs2::video_frame cf = aligned.get_color_frame();
         rs2::depth_frame df = aligned.get_depth_frame();
@@ -65,7 +71,7 @@ struct RealSenseLiveSource::Impl {
             out_f.depth_z16 = d16.clone();
         }
 
-        out_f.intrinsics = intr;
+        out_f.intrinsics = intr.scaledTo(w, h);
         out_f.width = static_cast<uint32_t>(w);
         out_f.height = static_cast<uint32_t>(h);
         out_f.color_stride_bytes = static_cast<uint32_t>(out_f.rgb.step[0]);
@@ -73,6 +79,11 @@ struct RealSenseLiveSource::Impl {
         out_f.depth_scale = intr.depth_scale;
         out_f.rgb_timestamp_ms = cf.get_timestamp();
         out_f.depth_timestamp_ms = df.get_timestamp();
+        {
+            std::lock_guard<std::mutex> lk(imu_mtx);
+            out_f.imu_samples.assign(pending_imu.begin(), pending_imu.end());
+            pending_imu.clear();
+        }
         return out_f.valid() && !out_f.rgb.empty();
     }
 
@@ -178,6 +189,60 @@ bool RealSenseLiveSource::open() {
     }
     if (!ok) return false;
 
+    if (_impl->req_imu) {
+        try {
+            auto dev = _impl->pipe.get_active_profile().get_device();
+            bool found_motion = false;
+            for (auto&& s : dev.query_sensors()) {
+                if (!s.is<rs2::motion_sensor>()) continue;
+                std::vector<rs2::stream_profile> chosen;
+                bool has_accel = false, has_gyro = false;
+                for (const auto& sp : s.get_stream_profiles()) {
+                    if (sp.format() != RS2_FORMAT_MOTION_XYZ32F) continue;
+                    if (!has_accel && sp.stream_type() == RS2_STREAM_ACCEL) {
+                        chosen.push_back(sp);
+                        has_accel = true;
+                    } else if (!has_gyro && sp.stream_type() == RS2_STREAM_GYRO) {
+                        chosen.push_back(sp);
+                        has_gyro = true;
+                    }
+                }
+                if (!chosen.empty()) {
+                    s.open(chosen);
+                    Impl* impl_ptr = _impl.get();
+                    s.start([impl_ptr](rs2::frame f) {
+                        if (auto mf = f.as<rs2::motion_frame>()) {
+                            const rs2_vector md = mf.get_motion_data();
+                            ImuSample sample;
+                            sample.timestamp_ns = static_cast<uint64_t>(std::max(0.0, mf.get_timestamp()) * 1e6);
+                            sample.is_accel = (f.get_profile().stream_type() == RS2_STREAM_ACCEL);
+                            sample.data = cv::Vec3d(md.x, md.y, md.z);
+                            std::lock_guard<std::mutex> lk(impl_ptr->imu_mtx);
+                            if (impl_ptr->pending_imu.size() >= 512) {
+                                impl_ptr->pending_imu.pop_front();
+                            }
+                            impl_ptr->pending_imu.push_back(sample);
+                        }
+                    });
+                    _impl->motion_sensor = s;
+                    _impl->motion_started = true;
+                    found_motion = true;
+                    break;
+                }
+            }
+            if (!found_motion) {
+                std::cerr << "[RealSenseLiveSource] Connected device has no hardware IMU sensor; continuing RGB-D without IMU.\n";
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[RealSenseLiveSource] IMU stream unavailable (" << e.what() << "); continuing RGB-D without IMU.\n";
+            if (_impl->motion_started) {
+                try { _impl->motion_sensor.stop(); } catch (...) {}
+                try { _impl->motion_sensor.close(); } catch (...) {}
+                _impl->motion_started = false;
+            }
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lk(_impl->frame_mtx);
         _impl->latest_frame = std::move(first_frame);
@@ -194,6 +259,15 @@ void RealSenseLiveSource::close() {
     _impl->stop_worker.store(true, std::memory_order_release);
     if (_impl->capture_thread.joinable()) {
         _impl->capture_thread.join();
+    }
+    if (_impl->motion_started) {
+        try { _impl->motion_sensor.stop(); } catch (...) {}
+        try { _impl->motion_sensor.close(); } catch (...) {}
+        _impl->motion_started = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(_impl->imu_mtx);
+        _impl->pending_imu.clear();
     }
     if (_impl->opened.exchange(false)) {
         try { _impl->pipe.stop(); } catch (...) {}
@@ -275,9 +349,7 @@ struct RealSenseBagSource::Impl {
                 out_frame.depth_z16 = raw_d.clone();
             }
 
-            out_frame.intrinsics = intr;
-            out_frame.intrinsics.width = w;
-            out_frame.intrinsics.height = h;
+            out_frame.intrinsics = intr.scaledTo(w, h);
             out_frame.width = static_cast<uint32_t>(w);
             out_frame.height = static_cast<uint32_t>(h);
             out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
@@ -324,10 +396,12 @@ RealSenseBagSource::~RealSenseBagSource() { close(); }
 
 bool RealSenseBagSource::open() {
     if (_impl->opened) return true;
+    bool pipe_started = false;
     try {
         _impl->cfg = rs2::config();
         _impl->cfg.enable_device_from_file(_impl->bag_path, false);
         auto profile = _impl->pipe.start(_impl->cfg);
+        pipe_started = true;
         _impl->align = std::make_unique<rs2::align>(RS2_STREAM_COLOR);
 
         auto dev = profile.get_device();
@@ -357,6 +431,9 @@ bool RealSenseBagSource::open() {
         _impl->prefetch_thread = std::thread(&Impl::prefetchLoop, _impl.get());
         return true;
     } catch (const std::exception& e) {
+        if (pipe_started) {
+            try { _impl->pipe.stop(); } catch (...) {}
+        }
         std::cerr << "[RealSenseBagSource] open failed: " << e.what() << "\n";
         return false;
     }
@@ -410,7 +487,7 @@ struct RealSenseLiveSource::Impl {
     int req_w = 640;
     int req_h = 480;
     int req_fps = 30;
-    bool req_imu = true;
+    bool req_imu = false;
 };
 
 RealSenseLiveSource::RealSenseLiveSource(int width, int height, int fps, bool enable_imu)
@@ -467,7 +544,9 @@ FolderDatasetSource::FolderDatasetSource(std::string session_dir, bool loop)
 bool FolderDatasetSource::open() {
     _rgb_files.clear();
     _depth_files.clear();
+    _imu_samples.clear();
     _cursor = 0;
+    _imu_cursor = 0;
 
     const fs::path base(_session_dir);
     const fs::path rgb_dir = base / "rgb";
@@ -514,6 +593,47 @@ bool FolderDatasetSource::open() {
         double ds = parseNum("depth_scale", 1000.0);
         if (ds > 1.0) ds = 1.0 / ds; // convert 1000.0 units/m -> 0.001 m/unit
         _intrinsics = CameraIntrinsics(w, h, fx, fy, cx, cy, ds);
+    } else {
+        std::cerr << "[FolderDatasetSource] Warning: intrinsics.json missing in "
+                  << _session_dir << "; using scaled default profile.\n";
+    }
+
+    // Scale base intrinsics to the actual first-frame resolution so intrinsics() matches frame dimensions
+    cv::Mat probe_bgr = cv::imread(_rgb_files[0], cv::IMREAD_COLOR);
+    if (!probe_bgr.empty()) {
+        _intrinsics = _intrinsics.scaledTo(probe_bgr.cols, probe_bgr.rows);
+    }
+
+    // Parse imu.csv (timestamp_ns,type,x,y,z) if recorded in the session
+    const fs::path imu_path = base / "imu.csv";
+    if (fs::exists(imu_path)) {
+        std::ifstream imu_in(imu_path);
+        std::string line;
+        while (std::getline(imu_in, line)) {
+            if (line.empty() || line.find("timestamp") != std::string::npos) continue;
+            std::stringstream ss(line);
+            std::string tok_ts, tok_type, tok_x, tok_y, tok_z;
+            if (!std::getline(ss, tok_ts, ',')) continue;
+            if (!std::getline(ss, tok_type, ',')) continue;
+            if (!std::getline(ss, tok_x, ',')) continue;
+            if (!std::getline(ss, tok_y, ',')) continue;
+            if (!std::getline(ss, tok_z, ',')) continue;
+            try {
+                ImuSample sample;
+                sample.timestamp_ns = std::stoull(tok_ts);
+                sample.is_accel = (tok_type.find("gyro") == std::string::npos);
+                sample.data = cv::Vec3d(std::stod(tok_x), std::stod(tok_y), std::stod(tok_z));
+                if (std::isfinite(sample.data[0]) && std::isfinite(sample.data[1]) && std::isfinite(sample.data[2])) {
+                    _imu_samples.push_back(sample);
+                }
+            } catch (...) {
+                continue;
+            }
+        }
+        std::stable_sort(_imu_samples.begin(), _imu_samples.end(),
+                         [](const ImuSample& a, const ImuSample& b) {
+                             return a.timestamp_ns < b.timestamp_ns;
+                         });
     }
 
     _opened = true;
@@ -525,10 +645,15 @@ void FolderDatasetSource::close() { _opened = false; }
 bool FolderDatasetSource::grabFrame(RgbdFrame& out_frame) {
     if (!_opened || _rgb_files.empty()) return false;
     if (_cursor >= _rgb_files.size()) {
-        if (_loop) _cursor = 0;
-        else return false;
+        if (_loop) {
+            _cursor = 0;
+            _imu_cursor = 0;
+        } else {
+            return false;
+        }
     }
 
+    const size_t frame_idx = _cursor;
     cv::Mat bgr = cv::imread(_rgb_files[_cursor], cv::IMREAD_COLOR);
     cv::Mat d16 = cv::imread(_depth_files[_cursor], cv::IMREAD_UNCHANGED);
     ++_cursor;
@@ -542,14 +667,36 @@ bool FolderDatasetSource::grabFrame(RgbdFrame& out_frame) {
     out_frame.depth_z16 = std::move(d16);
     out_frame.width = static_cast<uint32_t>(out_frame.rgb.cols);
     out_frame.height = static_cast<uint32_t>(out_frame.rgb.rows);
-    out_frame.intrinsics = _intrinsics;
-    out_frame.intrinsics.width = out_frame.rgb.cols;
-    out_frame.intrinsics.height = out_frame.rgb.rows;
-    out_frame.depth_scale = _intrinsics.depth_scale;
+    out_frame.intrinsics = _intrinsics.scaledTo(out_frame.rgb.cols, out_frame.rgb.rows);
+    out_frame.depth_scale = out_frame.intrinsics.depth_scale;
     out_frame.color_stride_bytes = static_cast<uint32_t>(out_frame.rgb.step[0]);
     out_frame.depth_stride_bytes = static_cast<uint32_t>(out_frame.depth_z16.step[0]);
     out_frame.rgb_timestamp_ms = static_cast<double>(_cursor) * 33.333;
     out_frame.depth_timestamp_ms = out_frame.rgb_timestamp_ms;
+
+    out_frame.imu_samples.clear();
+    if (!_imu_samples.empty() && _imu_cursor < _imu_samples.size()) {
+        const size_t total_frames = _rgb_files.size();
+        if (total_frames <= 1 || frame_idx + 1 >= total_frames) {
+            out_frame.imu_samples.assign(_imu_samples.begin() + static_cast<std::ptrdiff_t>(_imu_cursor),
+                                         _imu_samples.end());
+            _imu_cursor = _imu_samples.size();
+        } else {
+            const uint64_t t0 = _imu_samples.front().timestamp_ns;
+            const uint64_t t1 = _imu_samples.back().timestamp_ns;
+            if (t1 > t0) {
+                const uint64_t win_end = t0 + ((t1 - t0) * (frame_idx + 1)) / total_frames;
+                while (_imu_cursor < _imu_samples.size() && _imu_samples[_imu_cursor].timestamp_ns <= win_end) {
+                    out_frame.imu_samples.push_back(_imu_samples[_imu_cursor++]);
+                }
+            } else {
+                const size_t target_end = (_imu_samples.size() * (frame_idx + 1)) / total_frames;
+                while (_imu_cursor < target_end && _imu_cursor < _imu_samples.size()) {
+                    out_frame.imu_samples.push_back(_imu_samples[_imu_cursor++]);
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -741,11 +888,13 @@ CameraIntrinsics StaticRgbdPairSource::autoDetectIntrinsics(const std::string& r
         const double fx = parseNum("fx", 0.0);
         const double fy = parseNum("fy", fx);
         if (fx > 50.0) {
-            const double cx = parseNum("cx", parseNum("ppx", img_w * 0.5));
-            const double cy = parseNum("cy", parseNum("ppy", img_h * 0.5));
+            const int cal_w = static_cast<int>(parseNum("width", img_w));
+            const int cal_h = static_cast<int>(parseNum("height", img_h));
+            const double cx = parseNum("cx", parseNum("ppx", cal_w * 0.5));
+            const double cy = parseNum("cy", parseNum("ppy", cal_h * 0.5));
             double ds = parseNum("depth_scale", 0.001);
             if (ds > 1.0) ds = 1.0 / ds;
-            return CameraIntrinsics(img_w, img_h, fx, fy, cx, cy, ds);
+            return CameraIntrinsics(cal_w, cal_h, fx, fy, cx, cy, ds).scaledTo(img_w, img_h);
         }
     }
 
@@ -754,19 +903,22 @@ CameraIntrinsics StaticRgbdPairSource::autoDetectIntrinsics(const std::string& r
     if (fs::exists(meta_txt)) {
         std::ifstream in(meta_txt);
         std::string line;
+        int cal_w = img_w, cal_h = img_h;
         double fx = intr.fx, fy = intr.fy, cx = intr.cx, cy = intr.cy, ds = intr.depth_scale;
         while (std::getline(in, line)) {
             const auto eq = line.find('=');
             if (eq == std::string::npos) continue;
             const std::string k = line.substr(0, eq);
             const double v = std::atof(line.substr(eq + 1).c_str());
-            if (k.find("fx") != std::string::npos && v > 50.0) fx = v;
+            if (k.find("width") != std::string::npos && v >= 16.0) cal_w = static_cast<int>(std::round(v));
+            else if (k.find("height") != std::string::npos && v >= 16.0) cal_h = static_cast<int>(std::round(v));
+            else if (k.find("fx") != std::string::npos && v > 50.0) fx = v;
             else if (k.find("fy") != std::string::npos && v > 50.0) fy = v;
             else if ((k.find("cx") != std::string::npos || k.find("ppx") != std::string::npos) && v > 1.0) cx = v;
             else if ((k.find("cy") != std::string::npos || k.find("ppy") != std::string::npos) && v > 1.0) cy = v;
             else if (k.find("depth_scale") != std::string::npos && v > 0.0) ds = (v > 1.0) ? (1.0 / v) : v;
         }
-        return CameraIntrinsics(img_w, img_h, fx, fy, cx, cy, ds);
+        return CameraIntrinsics(cal_w, cal_h, fx, fy, cx, cy, ds).scaledTo(img_w, img_h);
     }
 
     return intr;
@@ -792,8 +944,7 @@ bool StaticRgbdPairSource::open() {
     if (_intrinsics.fx <= 50.0) {
         _intrinsics = autoDetectIntrinsics(_rgb_path, bgr.cols, bgr.rows);
     } else {
-        _intrinsics.width = bgr.cols;
-        _intrinsics.height = bgr.rows;
+        _intrinsics = _intrinsics.scaledTo(bgr.cols, bgr.rows);
     }
 
     _cached_frame.rgb = std::move(bgr);

@@ -8,6 +8,12 @@ namespace z2c {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 
+uint64_t packTrackerMeshToken(int instance_id, uint64_t mesh_rev) noexcept {
+    if (instance_id <= 0 || mesh_rev == 0) return 0;
+    return (static_cast<uint64_t>(static_cast<uint32_t>(instance_id)) << 32) |
+           (mesh_rev & 0xFFFFFFFFULL);
+}
+
 void applyDeadbandAndEma(const ObjectPose& prev, ObjectPose& cur) {
     if (cur.method == "warm_start_icp") return; // Already smoothed inside TemporalPoseTracker
     const double disp_m = cv::norm(cur.t - prev.t);
@@ -120,18 +126,22 @@ void SceneGraphManager::refreshCachedSnapshotLocked(bool extract_live_mesh, bool
 
     CanonicalMesh extracted_mesh;
     bool did_extract = false;
-    uint64_t active_rev = 0;
+    int extracted_id = 0;
+    uint64_t active_token = 0;
     if (!_free_trackers.empty()) {
         snap.has_active_free = true;
         snap.active_free = snap.free_entities.back();
-        active_rev = snap.active_free.mesh_revision;
+        extracted_id = snap.active_free.instance_id;
+        active_token = packTrackerMeshToken(extracted_id, snap.active_free.mesh_revision);
         if (extract_live_mesh) {
-            uint64_t cached_rev = 0;
+            uint64_t cached_token = 0;
+            int cached_id = 0;
             {
                 std::lock_guard<std::mutex> slk(_state_mtx);
-                cached_rev = color_by_coverage ? _cached_mesh_rev_cov : _cached_mesh_rev_plain;
+                cached_token = color_by_coverage ? _cached_mesh_rev_cov : _cached_mesh_rev_plain;
+                cached_id = color_by_coverage ? _cached_mesh_id_cov : _cached_mesh_id_plain;
             }
-            if (active_rev != cached_rev) {
+            if (active_token != cached_token || extracted_id != cached_id) {
                 extracted_mesh = _free_trackers.back()->extractLiveMesh(color_by_coverage);
                 did_extract = true;
             }
@@ -145,6 +155,8 @@ void SceneGraphManager::refreshCachedSnapshotLocked(bool extract_live_mesh, bool
         snap.combined_fg_mask.release();
         _cached_mesh_plain = CanonicalMesh{};
         _cached_mesh_cov = CanonicalMesh{};
+        _cached_mesh_id_plain = 0;
+        _cached_mesh_id_cov = 0;
         _cached_mesh_rev_plain = 0;
         _cached_mesh_rev_cov = 0;
     } else {
@@ -160,19 +172,36 @@ void SceneGraphManager::refreshCachedSnapshotLocked(bool extract_live_mesh, bool
             snap.has_active_free = !snap.free_entities.empty();
             if (snap.has_active_free) snap.active_free = snap.free_entities.back();
         }
-        if (did_extract) {
-            if (color_by_coverage) {
-                _cached_mesh_cov = std::move(extracted_mesh);
-                _cached_mesh_rev_cov = active_rev;
-            } else {
-                _cached_mesh_plain = std::move(extracted_mesh);
-                _cached_mesh_rev_plain = active_rev;
-            }
-        } else if (!snap.has_active_free) {
+        if (!snap.has_active_free) {
             _cached_mesh_plain = CanonicalMesh{};
             _cached_mesh_cov = CanonicalMesh{};
+            _cached_mesh_id_plain = 0;
+            _cached_mesh_id_cov = 0;
             _cached_mesh_rev_plain = 0;
             _cached_mesh_rev_cov = 0;
+        } else {
+            const int cur_id = snap.active_free.instance_id;
+            if (_cached_mesh_id_plain != cur_id) {
+                _cached_mesh_plain = CanonicalMesh{};
+                _cached_mesh_id_plain = 0;
+                _cached_mesh_rev_plain = 0;
+            }
+            if (_cached_mesh_id_cov != cur_id) {
+                _cached_mesh_cov = CanonicalMesh{};
+                _cached_mesh_id_cov = 0;
+                _cached_mesh_rev_cov = 0;
+            }
+            if (did_extract && extracted_id == cur_id) {
+                if (color_by_coverage) {
+                    _cached_mesh_cov = std::move(extracted_mesh);
+                    _cached_mesh_id_cov = cur_id;
+                    _cached_mesh_rev_cov = active_token;
+                } else {
+                    _cached_mesh_plain = std::move(extracted_mesh);
+                    _cached_mesh_id_plain = cur_id;
+                    _cached_mesh_rev_plain = active_token;
+                }
+            }
         }
     }
     _cached_snap = std::move(snap);
@@ -311,6 +340,17 @@ void SceneGraphManager::removeModelFreeObject(int instance_id) {
             _cached_snap.free_entities.end());
         _cached_snap.has_active_free = !_cached_snap.free_entities.empty();
         if (_cached_snap.has_active_free) _cached_snap.active_free = _cached_snap.free_entities.back();
+        const int cur_active_id = _cached_snap.has_active_free ? _cached_snap.active_free.instance_id : 0;
+        if (!_cached_snap.has_active_free || _cached_mesh_id_plain == instance_id || _cached_mesh_id_plain != cur_active_id) {
+            _cached_mesh_plain = CanonicalMesh{};
+            _cached_mesh_id_plain = 0;
+            _cached_mesh_rev_plain = 0;
+        }
+        if (!_cached_snap.has_active_free || _cached_mesh_id_cov == instance_id || _cached_mesh_id_cov != cur_active_id) {
+            _cached_mesh_cov = CanonicalMesh{};
+            _cached_mesh_id_cov = 0;
+            _cached_mesh_rev_cov = 0;
+        }
         if (!clk.owns_lock()) _pending_remove_free_ids.push_back(instance_id);
     }
     if (clk.owns_lock()) {
@@ -334,6 +374,8 @@ void SceneGraphManager::clearModelFreeObjects() {
         _cached_snap.combined_fg_mask.release();
         _cached_mesh_plain = CanonicalMesh{};
         _cached_mesh_cov = CanonicalMesh{};
+        _cached_mesh_id_plain = 0;
+        _cached_mesh_id_cov = 0;
         _cached_mesh_rev_plain = 0;
         _cached_mesh_rev_cov = 0;
         if (!clk.owns_lock()) {
@@ -386,8 +428,9 @@ SceneRenderSnapshot SceneGraphManager::captureRenderSnapshot(bool include_fg_mas
 
     if (out.has_active_free) {
         const uint64_t avail_rev = color_by_coverage ? _cached_mesh_rev_cov : _cached_mesh_rev_plain;
+        const int avail_id = color_by_coverage ? _cached_mesh_id_cov : _cached_mesh_id_plain;
         const CanonicalMesh& mesh_ref = color_by_coverage ? _cached_mesh_cov : _cached_mesh_plain;
-        if (include_live_mesh && avail_rev > 0 &&
+        if (include_live_mesh && avail_rev > 0 && avail_id == out.active_free.instance_id &&
             (avail_rev != io_last_mesh_rev || color_by_coverage != io_last_cov_mode)) {
             out.live_mesh = mesh_ref;
             out.has_new_live_mesh = !out.live_mesh.empty();

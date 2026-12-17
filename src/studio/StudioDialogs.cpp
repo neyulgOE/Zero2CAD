@@ -258,6 +258,15 @@ RknnExportSimDialog::RknnExportSimDialog(const QString& project_root,
         connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
             _log->appendPlainText(QString::fromUtf8(proc->readAllStandardOutput()).trimmed());
         });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+            _log->appendPlainText("⚠ Lỗi chạy Python (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+            if (err == QProcess::FailedToStart) {
+                _bar->hide();
+                _btn_export->setEnabled(true);
+                _btn_sim->setEnabled(true);
+                proc->deleteLater();
+            }
+        });
         connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this, [this, proc](int, QProcess::ExitStatus) {
             _bar->hide();
             _btn_export->setEnabled(true);

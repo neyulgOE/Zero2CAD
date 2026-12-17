@@ -122,13 +122,13 @@ def compute_feature_metrics(img1, img2, mask1, mask2):
     inlier_ratio = round(num_inliers / num_features, 4) if num_features > 0 else 0.0
     return num_features, num_matches, num_inliers, inlier_ratio
 
-def refine_pose_against_scene_map(frame_index, initial_pose_guess, scene_history, color_np, depth_np, masks, intrinsic_tensor, voxel_size=0.0025, object_only=False, use_colored_icp=False):
+def refine_pose_against_scene_map(frame_index, initial_pose_guess, scene_history, color_np, depth_np, masks, intrinsic_tensor, voxel_size=0.0025, object_only=False, use_colored_icp=False, depth_scale=1000.0):
     """Refine camera→world pose against recent full-scene clouds using Tensor ICP."""
     if len(scene_history) < 2:
         return initial_pose_guess, {"used": False, "reason": "scene_map_warmup"}
         
     source = frame_point_cloud(frame_index, color_np, depth_np, masks, intrinsic_tensor,
-                               object_only=object_only).voxel_down_sample(voxel_size)
+                               object_only=object_only, depth_scale=depth_scale).voxel_down_sample(voxel_size)
                                
     target = None
     for cloud in scene_history[-10:]:

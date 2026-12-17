@@ -28,11 +28,22 @@ bool KissCompatibilityGraph::solveWeightedKabsch(const std::vector<Correspondenc
     c_cad *= (1.0 / w_sum);
 
     cv::Matx33d H = cv::Matx33d::zeros();
+    cv::Matx33d Cov_p = cv::Matx33d::zeros();
+    cv::Matx33d Cov_q = cv::Matx33d::zeros();
     for (int idx : indices) {
         const double w = std::max(1e-4, static_cast<double>(corrs[idx].weight));
         const cv::Vec3d dp = cv::Vec3d(corrs[idx].p_obs[0], corrs[idx].p_obs[1], corrs[idx].p_obs[2]) - c_obs;
         const cv::Vec3d dq = cv::Vec3d(corrs[idx].q_cad[0], corrs[idx].q_cad[1], corrs[idx].q_cad[2]) - c_cad;
         H += w * (dq * dp.t());
+        Cov_p += (w / w_sum) * (dp * dp.t());
+        Cov_q += (w / w_sum) * (dq * dq.t());
+    }
+    cv::Vec3d evals_p, evals_q;
+    if (!cv::eigen(Cov_p, evals_p) || !cv::eigen(Cov_q, evals_q)) return false;
+    // Reject 1D collinear configurations where rotation around the line is unobservable
+    if (evals_p[0] <= 1e-10 || evals_q[0] <= 1e-10 ||
+        evals_p[1] <= 1e-6 * evals_p[0] || evals_q[1] <= 1e-6 * evals_q[0]) {
+        return false;
     }
 
     cv::Mat U, S, Vt;

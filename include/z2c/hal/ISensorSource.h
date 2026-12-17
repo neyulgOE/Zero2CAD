@@ -36,7 +36,7 @@ public:
 
 class RealSenseLiveSource final : public ISensorSource {
 public:
-    RealSenseLiveSource(int width = 640, int height = 480, int fps = 30, bool enable_imu = true);
+    RealSenseLiveSource(int width = 640, int height = 480, int fps = 30, bool enable_imu = false);
     ~RealSenseLiveSource() override;
 
     bool open() override;
@@ -91,6 +91,8 @@ private:
     CameraIntrinsics _intrinsics;
     std::vector<std::string> _rgb_files;
     std::vector<std::string> _depth_files;
+    std::vector<ImuSample> _imu_samples;
+    size_t _imu_cursor = 0;
 };
 
 // Static single RGB + 16-bit Depth image pair source (auto-loads companion intrinsics.json / dump_meta.txt)

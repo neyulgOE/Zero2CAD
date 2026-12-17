@@ -1971,6 +1971,7 @@ void Zero2CADMainWindow::startInferWorker() {
             bool use_smart_scan = false;
             bool is_bag_step = false;
             uint64_t job_epoch = 0;
+            uint64_t job_seq = 0;
             {
                 std::unique_lock<std::mutex> lk(_infer_mtx);
                 _infer_cv.wait(lk, [this] {
@@ -2006,9 +2007,11 @@ void Zero2CADMainWindow::startInferWorker() {
                     use_smart_scan = _infer_job_use_smart_scan;
                     is_bag_step = _infer_job_is_bag_step;
                     job_epoch = _infer_job_epoch;
+                    job_seq = _infer_job_seq;
+                    _infer_active_seq = job_seq;
                     _infer_job_is_bag_step = false;
                     _infer_has_job = false;
-                    _infer_busy.store(true);
+                    _infer_busy.store(true, std::memory_order_release);
                 }
             }
 
@@ -2049,7 +2052,7 @@ void Zero2CADMainWindow::startInferWorker() {
 
             if (!has_frame_job) continue;
             if (job_epoch != _session_epoch.load()) {
-                _infer_busy.store(false);
+                finishInferJobSeq(job_seq);
                 continue;
             }
 
@@ -2096,9 +2099,9 @@ void Zero2CADMainWindow::startInferWorker() {
             }
             const double lat_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-            QMetaObject::invokeMethod(this, [this, poses = std::move(poses), snap = std::move(snap), smart_st, used_smart, lat_ms, is_bag_step, job_epoch]() mutable {
+            QMetaObject::invokeMethod(this, [this, poses = std::move(poses), snap = std::move(snap), smart_st, used_smart, lat_ms, is_bag_step, job_epoch, job_seq]() mutable {
                 if (job_epoch != _session_epoch.load()) {
-                    _infer_busy.store(false);
+                    finishInferJobSeq(job_seq);
                     return;
                 }
                 _latest_poses = std::move(poses);
@@ -2133,10 +2136,18 @@ void Zero2CADMainWindow::startInferWorker() {
 
                 updateTelemetryReadouts(_latest_poses, lat_ms);
                 refreshDisplayViews();
-                _infer_busy.store(false);
+                finishInferJobSeq(job_seq);
             }, Qt::QueuedConnection);
         }
     });
+}
+
+void Zero2CADMainWindow::finishInferJobSeq(uint64_t completed_seq) {
+    std::lock_guard<std::mutex> lk(_infer_mtx);
+    if (_infer_active_seq == completed_seq) {
+        _infer_active_seq = 0;
+    }
+    _infer_busy.store(_infer_has_job || (_infer_active_seq != 0), std::memory_order_release);
 }
 
 void Zero2CADMainWindow::stopInferWorker() {
@@ -2150,6 +2161,12 @@ void Zero2CADMainWindow::stopInferWorker() {
     }
     _infer_cv.notify_all();
     if (_infer_thread.joinable()) _infer_thread.join();
+    {
+        std::lock_guard<std::mutex> lk(_infer_mtx);
+        _infer_has_job = false;
+        _infer_active_seq = 0;
+        _infer_busy.store(false, std::memory_order_release);
+    }
 }
 
 void Zero2CADMainWindow::requestAsyncTrackerReset() {
@@ -2166,13 +2183,14 @@ void Zero2CADMainWindow::requestAsyncTrackerReset() {
         std::lock_guard<std::mutex> lk(_infer_mtx);
         _pending_reset_track = true;
         _infer_has_job = false;
+        _infer_busy.store(_infer_active_seq != 0, std::memory_order_release);
     }
     _infer_cv.notify_one();
 }
 
 void Zero2CADMainWindow::submitAsyncInference(const RgbdFrame& frame, bool single_shot, bool force_override) {
     if (!frame.valid()) return;
-    if (!force_override && _infer_busy.load()) return; // Latest-frame drop during live stream: zero stale backlog!
+    if (!force_override && _infer_busy.load(std::memory_order_acquire)) return; // Latest-frame drop during live stream: zero stale backlog!
 
     const bool run_cad = (_mode == ModeRun6DoF) || (_mode == ModePoint2Pose && _chk_p2p_hybrid->isChecked());
     const cv::Rect roi = (_mode == ModeRun6DoF)
@@ -2196,7 +2214,9 @@ void Zero2CADMainWindow::submitAsyncInference(const RgbdFrame& frame, bool singl
         _infer_job_cov_color = cov_col;
         _infer_job_use_smart_scan = use_smart_scan;
         _infer_job_epoch = epoch;
+        _infer_job_seq = ++_infer_latest_seq;
         _infer_has_job = true;
+        _infer_busy.store(true, std::memory_order_release);
     }
     _infer_cv.notify_one();
 }
@@ -2511,6 +2531,14 @@ void Zero2CADMainWindow::runAsynccrystallizeOnMesh(const QString& input_ply, boo
     }
     auto* proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, switch_to_train_after](QProcess::ProcessError err) {
+                appendLog("⚠ Lỗi tiến trình kết tinh CAD (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+                if (err == QProcess::FailedToStart) {
+                    if (switch_to_train_after) switchWorkspace(ModeCadTrain);
+                    proc->deleteLater();
+                }
+            });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, proc, input_ply, switch_to_train_after](int code, QProcess::ExitStatus) {
                 if (code == 0 && QFileInfo::exists(input_ply)) {
@@ -2718,9 +2746,10 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
     const QString out_ply = out_dir + "/" + name + "_" + ts + "_mesh.ply";
     const QString report_json = out_dir + "/smart_scan_report_" + ts + ".json";
 
-    _smart_build_proc = new QProcess(this);
-    _smart_build_proc->setWorkingDirectory(resolveProjectRoot());
-    _smart_build_proc->setProcessChannelMode(QProcess::MergedChannels);
+    auto* proc = new QProcess(this);
+    _smart_build_proc = proc;
+    proc->setWorkingDirectory(resolveProjectRoot());
+    proc->setProcessChannelMode(QProcess::MergedChannels);
     if (_btn_smart_build) _btn_smart_build->setText("⏹ Dừng Ghép Mesh");
     if (_bar_smart_build) {
         _bar_smart_build->setRange(0, 0);
@@ -2728,12 +2757,25 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
     }
     if (_lbl_live_scan_hint) _lbl_live_scan_hint->setText("⚙ Đang chạy SAM2 + LightGlue + Pose Graph + TSDF (< 2 GB VRAM)...");
 
-    connect(_smart_build_proc, &QProcess::readyReadStandardOutput, this, [this] {
-        const QString out = QString::fromUtf8(_smart_build_proc->readAllStandardOutput());
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
+        const QString out = QString::fromUtf8(proc->readAllStandardOutput());
         for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[Smart3D] " + line.trimmed());
     });
-    connect(_smart_build_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, out_ply, report_json, session_dir, name](int code, QProcess::ExitStatus) {
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        appendLog("⚠ Lỗi tiến trình smart_multiview_builder (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+        if (err == QProcess::FailedToStart) {
+            if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
+            if (_bar_smart_build) _bar_smart_build->hide();
+            if (_lbl_live_scan_hint) {
+                _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:600;");
+                _lbl_live_scan_hint->setText("⚠ Không khởi chạy được Python (" + proc->errorString() + ").");
+            }
+            if (_smart_build_proc == proc) _smart_build_proc = nullptr;
+            proc->deleteLater();
+        }
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, out_ply, report_json, session_dir, name](int code, QProcess::ExitStatus) {
                 if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
                 if (_bar_smart_build) _bar_smart_build->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
@@ -2803,8 +2845,8 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
                     }
                     appendLog("⚠ smart_multiview_builder kết thúc với mã " + QString::number(code));
                 }
-                _smart_build_proc->deleteLater();
-                _smart_build_proc = nullptr;
+                if (_smart_build_proc == proc) _smart_build_proc = nullptr;
+                proc->deleteLater();
             });
 
     appendLog(QString("💎 Bắt đầu ghép %1 góc (L1=%2, L2=%3) -> %4")
@@ -2924,19 +2966,29 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
         args << "--depth-refiner" << (_chk_offline_promptda->isChecked() ? "promptda" : "none");
     }
 
-    _offline_recon_proc = new QProcess(this);
-    _offline_recon_proc->setWorkingDirectory(resolveProjectRoot());
-    _offline_recon_proc->setProcessChannelMode(QProcess::MergedChannels);
+    auto* proc = new QProcess(this);
+    _offline_recon_proc = proc;
+    proc->setWorkingDirectory(resolveProjectRoot());
+    proc->setProcessChannelMode(QProcess::MergedChannels);
     _btn_offline_run->setText("⏹ Dừng Tiến Trình Dựng Mesh");
     _bar_offline_prog->setRange(0, 0);
     _bar_offline_prog->show();
 
-    connect(_offline_recon_proc, &QProcess::readyReadStandardOutput, this, [this] {
-        const QString out = QString::fromUtf8(_offline_recon_proc->readAllStandardOutput());
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
+        const QString out = QString::fromUtf8(proc->readAllStandardOutput());
         for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) appendLog("[SfM] " + line.trimmed());
     });
-    connect(_offline_recon_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, out_ply, report_path](int code, QProcess::ExitStatus) {
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        appendLog("⚠ Lỗi tiến trình dựng Mesh Offline (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+        if (err == QProcess::FailedToStart) {
+            _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
+            _bar_offline_prog->hide();
+            if (_offline_recon_proc == proc) _offline_recon_proc = nullptr;
+            proc->deleteLater();
+        }
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, out_ply, report_path](int code, QProcess::ExitStatus) {
                 _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
                 _bar_offline_prog->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
@@ -2968,8 +3020,8 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
                 } else {
                     appendLog("⚠ Không tìm thấy file đầu ra: " + out_ply);
                 }
-                _offline_recon_proc->deleteLater();
-                _offline_recon_proc = nullptr;
+                if (_offline_recon_proc == proc) _offline_recon_proc = nullptr;
+                proc->deleteLater();
             });
 
     appendLog("🚀 Khởi chạy Pipeline Dựng Mesh Offline v2.0 trên: " + rec_dir);
@@ -3073,6 +3125,14 @@ void Zero2CADMainWindow::onRunCadPostprocessClicked() {
     _btn_postprocess_cad->setText("⏳ Đang chuẩn hóa hình học CAD...");
     auto* proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        appendLog("⚠ Lỗi tiến trình hậu xử lý CAD (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+        if (err == QProcess::FailedToStart) {
+            _btn_postprocess_cad->setEnabled(true);
+            _btn_postprocess_cad->setText("✨ Làm Mịn && Sắc Cạnh Chuẩn CAD");
+            proc->deleteLater();
+        }
+    });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
             [this, proc, out_ply](int code, QProcess::ExitStatus) {
                 _btn_postprocess_cad->setEnabled(true);
@@ -3198,14 +3258,15 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
     };
     if (_chk_skip_train->isChecked()) args << "--skip-train";
 
-    _train_proc = new QProcess(this);
-    _train_proc->setProcessChannelMode(QProcess::MergedChannels);
+    auto* proc = new QProcess(this);
+    _train_proc = proc;
+    proc->setProcessChannelMode(QProcess::MergedChannels);
     _btn_train_onnx->setText("⏹ Hủy Huấn Luyện");
     _bar_train->setValue(5);
     _bar_train->show();
 
-    connect(_train_proc, &QProcess::readyReadStandardOutput, this, [this] {
-        const QString out = QString::fromUtf8(_train_proc->readAllStandardOutput());
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
+        const QString out = QString::fromUtf8(proc->readAllStandardOutput());
         QRegularExpression re("\\[PROGRESS\\s+(\\d+)\\]\\s*(.*)");
         for (const QString& raw : out.split('\n', Qt::SkipEmptyParts)) {
             const QString line = raw.trimmed();
@@ -3217,9 +3278,19 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
             appendLog(line);
         }
     });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        appendLog("⚠ Lỗi tiến trình huấn luyện AI (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+        if (err == QProcess::FailedToStart) {
+            _btn_train_onnx->setText("🚀 Train AI && Đóng Gói .onnx (GPU)");
+            _bar_train->hide();
+            _lbl_train_metrics->setText("⚠ Không khởi chạy được Python: " + proc->errorString());
+            if (_train_proc == proc) _train_proc = nullptr;
+            proc->deleteLater();
+        }
+    });
 
-    connect(_train_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, expected_onnx, name](int code, QProcess::ExitStatus) {
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, expected_onnx, name](int code, QProcess::ExitStatus) {
                 _btn_train_onnx->setText("🚀 Train AI && Đóng Gói .onnx (GPU)");
                 if (code == 0 && QFileInfo::exists(expected_onnx)) {
                     _bar_train->setValue(100);
@@ -3235,8 +3306,8 @@ void Zero2CADMainWindow::onStartOrCancelTrainingClicked() {
                 } else if (code != 0) {
                     _lbl_train_metrics->setText("⚠ Huấn luyện dừng sớm (mở Nhật ký ở góc dưới trái để xem chi tiết).");
                 }
-                _train_proc->deleteLater();
-                _train_proc = nullptr;
+                if (_train_proc == proc) _train_proc = nullptr;
+                proc->deleteLater();
             });
 
     appendLog(QString("🚀 Bắt đầu Huấn luyện AI 6DoF cho '%1' (%2 epochs)...").arg(name).arg(_spin_epochs->value()));
@@ -3272,6 +3343,12 @@ void Zero2CADMainWindow::onRunMathBenchmarksClicked() {
     connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc] {
         for (const QString& l : QString::fromUtf8(proc->readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
             appendLog(l.trimmed());
+        }
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        appendLog("⚠ Lỗi tiến trình benchmark CAD (" + QString::number(static_cast<int>(err)) + "): " + proc->errorString());
+        if (err == QProcess::FailedToStart) {
+            proc->deleteLater();
         }
     });
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), proc, &QObject::deleteLater);

@@ -37,9 +37,19 @@ def inverse_consistency(transform_forward, transform_backward):
     cycle = transform_forward @ transform_backward
     return float(np.linalg.norm(cycle[:3, 3])), rotation_angle_deg(cycle)
 
-def frame_point_cloud(index, color_np, depth_np, masks, intrinsic_tensor, object_only=True):
+def depth_array_to_o3d_tensor(depth_arr, depth_scale=1000.0):
+    """Convert depth ndarray to Open3D Tensor without truncating float meters or clipping non-1000 scales."""
+    ds = float(depth_scale)
+    if np.issubdtype(np.asarray(depth_arr).dtype, np.floating) or ds < 10.0:
+        arr = np.ascontiguousarray(depth_arr, dtype=np.float32)
+        return o3d.core.Tensor(arr, o3d.core.Dtype.Float32, O3D_DEVICE_GPU)
+    arr = np.clip(np.rint(depth_arr), 0, 65535).astype(np.uint16)
+    return o3d.core.Tensor(np.ascontiguousarray(arr), o3d.core.Dtype.UInt16, O3D_DEVICE_GPU)
+
+
+def frame_point_cloud(index, color_np, depth_np, masks, intrinsic_tensor, object_only=True, depth_scale=1000.0):
     """Create either a target-only cloud, a background cloud, or a near-scene handheld cloud."""
-    depth_m = depth_np[index].copy().astype(np.float32)
+    depth_m = depth_np[index].copy()
     mask = masks[index]
     
     if object_only is True:
@@ -55,15 +65,15 @@ def frame_point_cloud(index, color_np, depth_np, masks, intrinsic_tensor, object
         depth_max = 1.2
     
     color_t = o3d.core.Tensor(cv2.cvtColor(color_np[index], cv2.COLOR_BGR2RGB), o3d.core.Dtype.UInt8, O3D_DEVICE_GPU)
-    depth_t = o3d.core.Tensor(depth_m.astype(np.uint16), o3d.core.Dtype.UInt16, O3D_DEVICE_GPU)
+    depth_t = depth_array_to_o3d_tensor(depth_m, depth_scale=depth_scale)
     t_color = o3d.t.geometry.Image(color_t)
     t_depth = o3d.t.geometry.Image(depth_t)
     rgbd = o3d.t.geometry.RGBDImage(t_color, t_depth)
     
     return o3d.t.geometry.PointCloud.create_from_rgbd_image(
-        rgbd, intrinsic_tensor, depth_scale=1000.0, depth_max=depth_max)
+        rgbd, intrinsic_tensor, depth_scale=float(depth_scale), depth_max=depth_max)
 
-def background_rgbd_image(index, color_np, depth_np, masks):
+def background_rgbd_image(index, color_np, depth_np, masks, depth_scale=1000.0):
     depth = depth_np[index].copy()
     color = color_np[index].copy()
     mask = masks[index]
@@ -73,30 +83,31 @@ def background_rgbd_image(index, color_np, depth_np, masks):
         color[exclusion > 0] = 0
         
     color_t = o3d.core.Tensor(cv2.cvtColor(color, cv2.COLOR_BGR2RGB), o3d.core.Dtype.UInt8, O3D_DEVICE_GPU)
-    depth_t = o3d.core.Tensor(depth.astype(np.uint16), o3d.core.Dtype.UInt16, O3D_DEVICE_GPU)
+    depth_t = depth_array_to_o3d_tensor(depth, depth_scale=depth_scale)
     t_color = o3d.t.geometry.Image(color_t)
     t_depth = o3d.t.geometry.Image(depth_t)
     return o3d.t.geometry.RGBDImage(t_color, t_depth)
 
-def full_rgbd_image(index, color_np, depth_np, masks):
+def full_rgbd_image(index, color_np, depth_np, masks, depth_scale=1000.0):
     depth = depth_np[index].copy()
     color = color_np[index].copy()
-    # Loại bỏ các điểm nền quá xa (> 1200mm) để tránh nhiễu nền làm trôi RGB-D odometry
-    depth[depth > 1200] = 0
+    # Loại bỏ các điểm nền quá xa (> 1.2m) để tránh nhiễu nền làm trôi RGB-D odometry
+    depth[depth > (1.2 * float(depth_scale))] = 0
     
     color_t = o3d.core.Tensor(cv2.cvtColor(color, cv2.COLOR_BGR2RGB), o3d.core.Dtype.UInt8, O3D_DEVICE_GPU)
-    depth_t = o3d.core.Tensor(depth.astype(np.uint16), o3d.core.Dtype.UInt16, O3D_DEVICE_GPU)
+    depth_t = depth_array_to_o3d_tensor(depth, depth_scale=depth_scale)
     t_color = o3d.t.geometry.Image(color_t)
     t_depth = o3d.t.geometry.Image(depth_t)
     return o3d.t.geometry.RGBDImage(t_color, t_depth)
 
 def estimate_turntable_camera_poses(indices, rgbd_images, color_np, depth_np, masks,
-                                    intrinsic_tensor, init_poses):
+                                    intrinsic_tensor, init_poses, depth_scale=1000.0):
     poses = [np.eye(4) for _ in range(len(rgbd_images))]
     if not indices:
         return poses, [], []
         
-    background = {index: background_rgbd_image(index, color_np, depth_np, masks)
+    ds = float(depth_scale)
+    background = {index: background_rgbd_image(index, color_np, depth_np, masks, depth_scale=ds)
                   for index in indices}
     anchor = indices[0]
     accepted = [anchor]
@@ -109,7 +120,7 @@ def estimate_turntable_camera_poses(indices, rgbd_images, color_np, depth_np, ma
             forward = o3d.t.pipelines.odometry.rgbd_odometry_multi_scale(
                 background[index], background[anchor],
                 intrinsic_tensor, initial_tensor,
-                depth_scale=1000.0, depth_max=1.5)
+                depth_scale=ds, depth_max=1.5)
         except RuntimeError as e:
             if "Singular 6x6 linear system" in str(e):
                 forward = type('obj', (object,), {'fitness': 0.0, 'transformation': initial_tensor})()
@@ -126,7 +137,7 @@ def estimate_turntable_camera_poses(indices, rgbd_images, color_np, depth_np, ma
         info_f_tensor = o3d.t.pipelines.odometry.compute_odometry_information_matrix(
             background[index].depth, background[anchor].depth,
             intrinsic_tensor, forward.transformation,
-            dist_threshold=0.05, depth_scale=1000.0, depth_max=1.5)
+            dist_threshold=0.05, depth_scale=ds, depth_max=1.5)
         info_f = info_f_tensor.cpu().numpy()
         
         information = float(np.trace(info_f))
@@ -143,9 +154,10 @@ def estimate_turntable_camera_poses(indices, rgbd_images, color_np, depth_np, ma
         anchor = index
     return poses, accepted, events
 
-def estimate_turntable_pivots(indices, depth_np, masks, intrinsic):
+def estimate_turntable_pivots(indices, depth_np, masks, intrinsic, depth_scale=1000.0):
     fx, fy = intrinsic.get_focal_length()
     cx, cy = intrinsic.get_principal_point()
+    ds = float(depth_scale)
     estimates = []
     per_frame = {}
     for index in indices:
@@ -156,7 +168,7 @@ def estimate_turntable_pivots(indices, depth_np, masks, intrinsic):
         if len(xs) < 500:
             continue
         depth = depth_np[index][ys, xs].astype(np.float32)
-        good = depth > 50
+        good = depth > (0.05 * ds)
         if np.count_nonzero(good) < 500:
             continue
         xs = xs[good].astype(np.float32)
@@ -168,7 +180,7 @@ def estimate_turntable_pivots(indices, depth_np, masks, intrinsic):
         if x_hi <= x_lo or y_hi <= y_lo:
             continue
 
-        front_m = float(np.percentile(depth, 8)) / 1000.0
+        front_m = float(np.percentile(depth, 8)) / ds
         center_x_px = float((x_lo + x_hi) * 0.5)
         center_y_px = float((y_lo + y_hi) * 0.5)
         body_width_m = ((x_hi - x_lo) / 0.70) * front_m / fx
@@ -194,8 +206,9 @@ def estimate_turntable_pivots(indices, depth_np, masks, intrinsic):
                               "median_centre_drift_mm": round(float(np.median(drift)) * 1000.0, 2),
                               "p95_centre_drift_mm": round(float(np.percentile(drift, 95)) * 1000.0, 2)}
 
-def estimate_turntable_pivot(indices, depth_np, masks, intrinsic):
-    pivot, _, diagnostics = estimate_turntable_pivots(indices, depth_np, masks, intrinsic)
+def estimate_turntable_pivot(indices, depth_np, masks, intrinsic, depth_scale=1000.0):
+    pivot, _, diagnostics = estimate_turntable_pivots(
+        indices, depth_np, masks, intrinsic, depth_scale=depth_scale)
     return pivot, diagnostics
 
 def turntable_pose(pivot, axis, angle_deg):
@@ -282,7 +295,7 @@ def estimate_turntable_yaw(source, reference, feature_source, feature_reference,
     diagnostics["reason"] = "verified" if accepted else "quality_gate_failed"
     return (pose if accepted else None), diagnostics
 
-def estimate_turntable_axis_from_table(indices, depth_np, masks, intrinsic, pivot=None):
+def estimate_turntable_axis_from_table(indices, depth_np, masks, intrinsic, pivot=None, depth_scale=1000.0):
     """Ước lượng vector trục quay vuông góc mặt bàn bằng RANSAC trên vùng nền ngoài mask.
     Trả về (axis_unit_vec, diagnostics). Fallback về (0, 1, 0) nếu không tìm được mặt phẳng bàn hợp lệ.
     """
@@ -292,6 +305,7 @@ def estimate_turntable_axis_from_table(indices, depth_np, masks, intrinsic, pivo
 
     fx, fy = intrinsic.get_focal_length()
     cx, cy = intrinsic.get_principal_point()
+    ds = float(depth_scale)
 
     # Lấy tối đa 6 frame trải đều để gộp nền tĩnh, giảm nhiễu depth D435f
     sample_pos = np.linspace(0, len(indices) - 1, min(6, len(indices))).round().astype(int)
@@ -299,18 +313,18 @@ def estimate_turntable_axis_from_table(indices, depth_np, masks, intrinsic, pivo
 
     # Giới hạn dải độ sâu quanh vật thể để chỉ bắt mặt bàn đỡ, tránh tường/nền xa
     if pivot is not None:
-        z_min_mm = max(120.0, (float(pivot[2]) - 0.25) * 1000.0)
-        z_max_mm = min(1500.0, (float(pivot[2]) + 0.35) * 1000.0)
+        z_min_m = max(0.12, float(pivot[2]) - 0.25)
+        z_max_m = min(1.50, float(pivot[2]) + 0.35)
     else:
-        z_min_mm, z_max_mm = 150.0, 1200.0
+        z_min_m, z_max_m = 0.15, 1.20
 
     dilate_kernel = np.ones((25, 25), np.uint8)
     bg_pts_list = []
 
     for idx in sample_indices:
-        depth = depth_np[idx].astype(np.float32)
-        H_img = depth.shape[0]
-        valid = (depth >= z_min_mm) & (depth <= z_max_mm)
+        depth_m = depth_np[idx].astype(np.float32) / ds
+        H_img = depth_m.shape[0]
+        valid = (depth_m >= z_min_m) & (depth_m <= z_max_m)
         valid &= (np.arange(H_img)[:, None] > int(H_img * 0.55))
         mask = masks[idx]
         if mask is not None:
@@ -325,7 +339,7 @@ def estimate_turntable_axis_from_table(indices, depth_np, masks, intrinsic, pivo
             step = len(xs) // 4000
             xs, ys = xs[::step], ys[::step]
 
-        zs = depth[ys, xs] / 1000.0
+        zs = depth_m[ys, xs]
         pts = np.stack([(xs - cx) * zs / fx, (ys - cy) * zs / fy, zs], axis=1)
         bg_pts_list.append(pts)
 
@@ -450,23 +464,23 @@ def estimate_turntable_axis_from_object_lines(
             if vs.size < 18:
                 continue
 
-            z_mm = depth[vs, u].astype(np.float64)
-            valid = (z_mm >= 120.0) & (z_mm <= 1500.0)
+            z_col_m = depth[vs, u].astype(np.float64) / float(depth_scale)
+            valid = (z_col_m >= 0.12) & (z_col_m <= 1.50)
             vs = vs[valid]
-            z_mm = z_mm[valid]
+            z_col_m = z_col_m[valid]
             if vs.size < 18:
                 continue
 
             # Tách các đoạn liên tục theo pixel (v_gap <= 3) và độ sâu (dz <= 15mm)
             # để không khớp đường thẳng xuyên qua lỗ quai cốc hoặc khe hở
-            breaks = np.nonzero((np.diff(vs) > 3) | (np.abs(np.diff(z_mm)) > 15.0))[0] + 1
+            breaks = np.nonzero((np.diff(vs) > 3) | (np.abs(np.diff(z_col_m)) > 0.015))[0] + 1
             segments = np.split(np.arange(vs.size), breaks)
             best_seg = max(segments, key=len)
             if best_seg.size < 18:
                 continue
 
             v_seg = vs[best_seg].astype(np.float64)
-            z_seg = z_mm[best_seg] / float(depth_scale)
+            z_seg = z_col_m[best_seg]
             x_seg = (float(u) - cx) * z_seg / fx
             y_seg = (v_seg - cy) * z_seg / fy
             pts = np.stack([x_seg, y_seg, z_seg], axis=1)
@@ -619,11 +633,12 @@ def refine_turntable_pivot_by_normal_rays(
             continue
 
         eroded = cv2.erode((mask > 0).astype(np.uint8), kernel, iterations=1)
-        vs, us = np.nonzero((eroded > 0) & (depth >= 120) & (depth <= 1500))
+        ds = float(depth_scale)
+        vs, us = np.nonzero((eroded > 0) & (depth >= (0.12 * ds)) & (depth <= (1.50 * ds)))
         if vs.size < 200:
             continue
 
-        z = depth[vs, us].astype(np.float64) / float(depth_scale)
+        z = depth[vs, us].astype(np.float64) / ds
         x = (us.astype(np.float64) - cx) * z / fx
         y = (vs.astype(np.float64) - cy) * z / fy
         pts = np.stack([x, y, z], axis=1)
@@ -790,14 +805,16 @@ def _score_turntable_alignment(src_pts, src_cols, ref_tree, ref_cols, pose, max_
 
 
 def detect_turntable_direction(valid_candidates, color_np, depth_np, masks,
-                               intrinsic_tensor, pivot, axis, turn_start, timeline_span, args):
+                               intrinsic_tensor, pivot, axis, turn_start, timeline_span, args,
+                               depth_scale=1000.0):
     """Tự động dò chiều quay bàn xoay (+1.0 hoặc -1.0) trên cung đầu tiên (~60-70°)."""
     n_probe = min(24, len(valid_candidates))
     if n_probe < 3:
         return -1.0, {"reason": "too_few_frames_default_neg"}
 
     anchor_cloud = frame_point_cloud(
-        valid_candidates[0], color_np, depth_np, masks, intrinsic_tensor
+        valid_candidates[0], color_np, depth_np, masks, intrinsic_tensor,
+        depth_scale=depth_scale,
     ).voxel_down_sample(args.turntable_voxel).cpu().to_legacy()
     ref_pts = np.asarray(anchor_cloud.points)
     if len(ref_pts) < 100:
@@ -814,7 +831,8 @@ def detect_turntable_direction(valid_candidates, color_np, depth_np, masks,
         for idx in probe_indices:
             angle = sign * 360.0 * (idx - turn_start) / max(1, timeline_span)
             pcd = frame_point_cloud(
-                idx, color_np, depth_np, masks, intrinsic_tensor
+                idx, color_np, depth_np, masks, intrinsic_tensor,
+                depth_scale=depth_scale,
             ).voxel_down_sample(args.turntable_voxel).cpu().to_legacy()
             pts = np.asarray(pcd.points)
             if len(pts) < 100:
@@ -902,6 +920,7 @@ def find_turntable_loop_frame(
     intrinsic=None,
     min_loop_frac: float = 0.40,
     use_lightglue: bool = True,
+    depth_scale: float = 1000.0,
 ):
     """Tìm chính xác frame khép vòng 360° cho chế độ bàn xoay:
       - Tầng 1 (Coarse): Quét nhanh Fixed-Box Mask IoU toàn nửa sau chuỗi.
@@ -975,7 +994,7 @@ def find_turntable_loop_frame(
             K = np.asarray(intrinsic.intrinsic_matrix, dtype=np.float64)
             tracker = LightGlueFeatureTracker(
                 max_keypoints=1024,
-                depth_scale=1000.0,
+                depth_scale=float(depth_scale),
                 min_depth_m=0.08,
                 max_depth_m=1.50,
             )
@@ -1435,11 +1454,12 @@ def refine_turntable_global_pass(active_indices, init_yaws, frame_clouds, frame_
     }
 
 def submap_cloud(indices, poses, color_np, depth_np, masks, intrinsic_tensor, voxel_size,
-                 object_only=None):
+                 object_only=None, depth_scale=1000.0):
     cloud = None
     stride = max(1, len(indices) // 40)
     for index in indices[::stride]:
-        frame_cloud = frame_point_cloud(index, color_np, depth_np, masks, intrinsic_tensor, object_only)
+        frame_cloud = frame_point_cloud(
+            index, color_np, depth_np, masks, intrinsic_tensor, object_only, depth_scale=depth_scale)
         pose_t = o3d.core.Tensor(poses[index], o3d.core.Dtype.Float64, O3D_DEVICE_CPU)
         frame_cloud.transform(pose_t)
         if cloud is None:
@@ -1456,12 +1476,13 @@ def submap_cloud(indices, poses, color_np, depth_np, masks, intrinsic_tensor, vo
     return cloud
 
 def filter_mesh_by_view_support(mesh, indices, poses, depth_np, masks, intrinsic,
-                                min_support, depth_tolerance_m):
+                                min_support, depth_tolerance_m, depth_scale=1000.0):
     if min_support <= 0 or len(mesh.vertices) == 0:
         return mesh, None
     vertices = np.asarray(mesh.vertices)
     support = np.zeros(len(vertices), dtype=np.uint16)
     fx, fy, cx, cy = intrinsic.get_focal_length()[0], intrinsic.get_focal_length()[1], *intrinsic.get_principal_point()
+    ds = float(depth_scale)
     for index in indices:
         mask = masks[index]
         if mask is None:
@@ -1475,7 +1496,7 @@ def filter_mesh_by_view_support(mesh, indices, poses, depth_np, masks, intrinsic
         ids = np.where(in_image)[0]
         if len(ids) == 0:
             continue
-        observed_depth = depth_np[index][v[ids], u[ids]].astype(np.float32) / 1000.0
+        observed_depth = depth_np[index][v[ids], u[ids]].astype(np.float32) / ds
         observed = ((mask[v[ids], u[ids]] > 0) & (observed_depth > 0) &
                     (np.abs(observed_depth - points[ids, 2]) <= depth_tolerance_m))
         support[ids[observed]] += 1

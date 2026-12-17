@@ -152,12 +152,12 @@ bool KeypointLandmarkBank::relocalizeOrAnchorPose(const cv::Mat& gray,
         std::memcpy(frame_descs[i].data(), desc.ptr<uint8_t>(static_cast<int>(i)), 32);
     }
 
-    // Lowe ratio + Hamming threshold matching via hardware popcntll
-    std::vector<cv::Point3f> obj_pts;
-    std::vector<cv::Point2f> img_pts;
-    std::vector<Correspondence3D> corrs_3d;
+    // Lowe ratio + Hamming threshold matching via hardware popcntll with 1-to-1 keypoint deduplication
+    std::vector<int> best_lm_for_kp(frame_descs.size(), -1);
+    std::vector<int> best_dist_for_kp(frame_descs.size(), 257);
 
-    for (const auto& lm : _landmarks) {
+    for (size_t li = 0; li < _landmarks.size(); ++li) {
+        const auto& lm = _landmarks[li];
         int best_d = 257;
         int second_d = 257;
         int best_j = -1;
@@ -172,26 +172,42 @@ bool KeypointLandmarkBank::relocalizeOrAnchorPose(const cv::Mat& gray,
             }
         }
         if (best_j >= 0 && best_d <= 54 && best_d < static_cast<int>(0.80f * second_d)) {
-            obj_pts.push_back(lm.pos_obj);
-            img_pts.push_back(kpts[best_j].pt);
+            if (best_d < best_dist_for_kp[best_j]) {
+                best_dist_for_kp[best_j] = best_d;
+                best_lm_for_kp[best_j] = static_cast<int>(li);
+            }
+        }
+    }
 
-            if (!depth_z16.empty()) {
-                const int u = static_cast<int>(std::round(kpts[best_j].pt.x));
-                const int v = static_cast<int>(std::round(kpts[best_j].pt.y));
-                if (u >= 0 && u < depth_z16.cols && v >= 0 && v < depth_z16.rows) {
-                    const uint16_t rz = depth_z16.at<uint16_t>(v, u);
-                    if (rz > 0) {
-                        const double zm = intr.compensateDepthM(rz * intr.depth_scale);
-                        if (zm >= 0.12 && zm <= 2.50) {
-                            Correspondence3D c;
-                            c.p_obs = cv::Vec3f(
-                                static_cast<float>((kpts[best_j].pt.x - intr.principalX()) * zm / intr.fx),
-                                static_cast<float>((kpts[best_j].pt.y - intr.principalY()) * zm / intr.fy),
-                                static_cast<float>(zm));
-                            c.q_cad = cv::Vec3f(lm.pos_obj.x, lm.pos_obj.y, lm.pos_obj.z);
-                            c.weight = 1.0f - static_cast<float>(best_d) / 64.0f;
-                            corrs_3d.push_back(c);
-                        }
+    std::vector<cv::Point3f> obj_pts;
+    std::vector<cv::Point2f> img_pts;
+    std::vector<Correspondence3D> corrs_3d;
+
+    for (size_t j = 0; j < frame_descs.size(); ++j) {
+        const int li = best_lm_for_kp[j];
+        if (li < 0) continue;
+        const auto& lm = _landmarks[static_cast<size_t>(li)];
+        const int best_d = best_dist_for_kp[j];
+
+        obj_pts.push_back(lm.pos_obj);
+        img_pts.push_back(kpts[j].pt);
+
+        if (!depth_z16.empty()) {
+            const int u = static_cast<int>(std::round(kpts[j].pt.x));
+            const int v = static_cast<int>(std::round(kpts[j].pt.y));
+            if (u >= 0 && u < depth_z16.cols && v >= 0 && v < depth_z16.rows) {
+                const uint16_t rz = depth_z16.at<uint16_t>(v, u);
+                if (rz > 0) {
+                    const double zm = intr.compensateDepthM(rz * intr.depth_scale);
+                    if (zm >= 0.12 && zm <= 2.50) {
+                        Correspondence3D c;
+                        c.p_obs = cv::Vec3f(
+                            static_cast<float>((kpts[j].pt.x - intr.principalX()) * zm / intr.fx),
+                            static_cast<float>((kpts[j].pt.y - intr.principalY()) * zm / intr.fy),
+                            static_cast<float>(zm));
+                        c.q_cad = cv::Vec3f(lm.pos_obj.x, lm.pos_obj.y, lm.pos_obj.z);
+                        c.weight = 1.0f - static_cast<float>(best_d) / 64.0f;
+                        corrs_3d.push_back(c);
                     }
                 }
             }

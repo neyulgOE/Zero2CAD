@@ -128,6 +128,8 @@ private:
     mutable SceneRenderSnapshot _cached_snap;
     mutable CanonicalMesh _cached_mesh_plain;
     mutable CanonicalMesh _cached_mesh_cov;
+    mutable int _cached_mesh_id_plain = 0;
+    mutable int _cached_mesh_id_cov = 0;
     mutable uint64_t _cached_mesh_rev_plain = 0;
     mutable uint64_t _cached_mesh_rev_cov = 0;
 

@@ -854,6 +854,54 @@ class TestReconQualityGates(unittest.TestCase):
             self.assertEqual(rep["num_registered_keyframes"], 12)
             self.assertLess(rep["median_view_residual_mm"], 2.0)
 
+    def test_slam_depth_scale_invariance(self):
+        import open3d as o3d
+        import geometry_utils as gu
+
+        H, W = 120, 160
+        fx = fy = 200.0
+        cx, cy = W * 0.5, H * 0.5
+        intr = o3d.camera.PinholeCameraIntrinsic(W, H, fx, fy, cx, cy)
+        intr_t = o3d.core.Tensor(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+            o3d.core.Dtype.Float64,
+            gu.O3D_DEVICE_CPU,
+        )
+
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        mask = ((xx - cx) ** 2 + (yy - cy) ** 2 <= 28.0 ** 2).astype(np.uint8)
+        depth_m_gt = np.where(mask > 0, 0.42 + 0.0005 * (xx - cx), 0.0).astype(np.float32)
+        color_bgr = np.full((H, W, 3), 180, dtype=np.uint8)
+
+        centroids = {}
+        pivots = {}
+        for ds in (1000.0, 5000.0, 1.0):
+            if ds == 1.0:
+                d_arr = depth_m_gt.copy()
+            else:
+                d_arr = np.rint(depth_m_gt * ds).astype(np.uint16)
+            color_list = [color_bgr, color_bgr, color_bgr]
+            depth_list = [d_arr, d_arr, d_arr]
+            mask_list = [mask, mask, mask]
+
+            pcd = gu.frame_point_cloud(0, color_list, depth_list, mask_list, intr_t, object_only=True, depth_scale=ds)
+            pts = pcd.point.positions.cpu().numpy()
+            self.assertGreater(len(pts), 1500)
+            centroids[ds] = np.mean(pts, axis=0)
+
+            piv, _, _ = gu.estimate_turntable_pivots([0, 1, 2], depth_list, mask_list, intr, depth_scale=ds)
+            self.assertIsNotNone(piv)
+            pivots[ds] = piv
+
+            rgbd_full = gu.full_rgbd_image(0, color_list, depth_list, mask_list, depth_scale=ds)
+            self.assertGreater(int(np.count_nonzero(rgbd_full.depth.as_tensor().cpu().numpy())), 1500)
+
+        for ds in (5000.0, 1.0):
+            c_err_mm = float(np.linalg.norm(centroids[ds] - centroids[1000.0])) * 1000.0
+            p_err_mm = float(np.linalg.norm(pivots[ds] - pivots[1000.0])) * 1000.0
+            self.assertLess(c_err_mm, 0.5)
+            self.assertLess(p_err_mm, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -88,13 +88,13 @@ if sys.stdout.encoding != 'utf-8':
 
 
 def export_debug_stage(dataset_dir, stage_name, indices, poses, color_np, depth_np,
-                        masks, intrinsic_tensor, voxel=0.003):
+                        masks, intrinsic_tensor, voxel=0.003, depth_scale=1000.0):
     if not indices:
         print(f"      [Debug Stage] '{stage_name}': rỗng, bỏ qua export.")
         return None
     try:
         cloud = submap_cloud(list(indices), poses, color_np, depth_np, masks,
-                             intrinsic_tensor, voxel, object_only=True)
+                             intrinsic_tensor, voxel, object_only=True, depth_scale=depth_scale)
     except Exception as e:
         print(f"      [Debug Stage] '{stage_name}': lỗi khi dựng cloud ({e}), bỏ qua.")
         return None
@@ -254,13 +254,14 @@ def close_nonplanar_mesh_boundaries(mesh, voxel_size):
         return mesh, {"closed": False, "reason": f"vtk_unavailable_or_failed: {error}", "loops": loop_reports}
 
 
-def filter_fusion_frames_by_depth_spread(indices, depth_np, masks):
+def filter_fusion_frames_by_depth_spread(indices, depth_np, masks, depth_scale=1000.0):
     metrics = []
+    raw_to_mm = 1000.0 / float(depth_scale)
     for index in indices:
         mask = masks[index]
         if mask is None:
             continue
-        values = depth_np[index][mask > 0]
+        values = depth_np[index][mask > 0].astype(np.float32) * raw_to_mm
         values = values[(values > 50) & (values < 2000)]
         if len(values) < 100:
             continue
@@ -286,7 +287,8 @@ def filter_fusion_frames_by_depth_spread(indices, depth_np, masks):
 
 def estimate_loop_closure(verified_indices, optimized_poses, color_np, depth_np, masks,
                            intrinsic_tensor, voxel, min_fitness, max_rmse,
-                           max_cycle_translation, max_cycle_rotation, n_cluster=10):
+                           max_cycle_translation, max_cycle_rotation, n_cluster=10,
+                           depth_scale=1000.0):
     """Ước lượng sai số đóng vòng. Hỗ trợ cả trường hợp người dùng quay đúng 360°
     (TAIL khớp HEAD ở đầu video) lẫn trường hợp quay dư > 360° (TAIL khớp với
     một cụm ở nửa đầu video có cùng góc nhìn)."""
@@ -316,7 +318,8 @@ def estimate_loop_closure(verified_indices, optimized_poses, color_np, depth_np,
 
     lc_voxel = min(voxel, 0.006)
     tail_cloud = submap_cloud(tail_idx, optimized_poses, color_np, depth_np,
-                              masks, intrinsic_tensor, lc_voxel, object_only=None)
+                              masks, intrinsic_tensor, lc_voxel, object_only=None,
+                              depth_scale=depth_scale)
 
     best_T = None
     best_diag = None
@@ -325,7 +328,8 @@ def estimate_loop_closure(verified_indices, optimized_poses, color_np, depth_np,
         if len(head_idx) < 3:
             continue
         head_cloud = submap_cloud(head_idx, optimized_poses, color_np, depth_np,
-                                  masks, intrinsic_tensor, lc_voxel, object_only=None)
+                                  masks, intrinsic_tensor, lc_voxel, object_only=None,
+                                  depth_scale=depth_scale)
         T_loop, diagnostics = relocalize_submap(
             tail_cloud, head_cloud, lc_voxel, min_fitness, max_rmse,
             max_cycle_translation, max_cycle_rotation, [np.eye(4)],
@@ -725,6 +729,7 @@ def main():
         loop_pos, loop_info = find_turntable_loop_frame(
             valid_candidates, color_np, masks,
             depth_np=depth_np, intrinsic=intrinsic,
+            depth_scale=dataset_depth_scale,
         )
         has_closed_loop = loop_pos is not None
         if has_closed_loop:
@@ -738,7 +743,7 @@ def main():
 
         # 2. Ước lượng 1 tâm quay cố định duy nhất
         estimated_pivot, _, pivot_info = estimate_turntable_pivots(
-            valid_candidates, depth_np, masks, intrinsic)
+            valid_candidates, depth_np, masks, intrinsic, depth_scale=dataset_depth_scale)
         pivot = (np.asarray(args.turntable_pivot, dtype=np.float64)
                  if args.turntable_pivot is not None else estimated_pivot)
 
@@ -753,14 +758,14 @@ def main():
             print(f"   [Turntable] Dùng trục thủ công: {np.round(world_axis, 4).tolist()}")
         else:
             world_axis, axis_info = estimate_turntable_axis_from_table(
-                valid_candidates, depth_np, masks, intrinsic, pivot=pivot)
+                valid_candidates, depth_np, masks, intrinsic, pivot=pivot, depth_scale=dataset_depth_scale)
             if not axis_info.get("fallback", False):
                 axis_info["source"] = "table_plane"
                 print(f"   [Turntable][Tier 1] Trục mặt bàn RANSAC: {np.round(world_axis, 4).tolist()} ({axis_info})")
             else:
                 print(f"   [Turntable][Tier 1] Bỏ qua mặt bàn ({axis_info}) -> thử Tầng 2 (Vertical Lines)...")
                 world_axis, line_axis_info = estimate_turntable_axis_from_object_lines(
-                    valid_candidates, depth_np, masks, intrinsic)
+                    valid_candidates, depth_np, masks, intrinsic, depth_scale=dataset_depth_scale)
                 axis_info = {**line_axis_info, "tier1_table": axis_info}
                 if not line_axis_info.get("fallback", False):
                     print(f"   [Turntable][Tier 2] Trục đường sinh dọc: {np.round(world_axis, 4).tolist()} ({line_axis_info})")
@@ -772,7 +777,7 @@ def main():
         if args.turntable_pivot is None and pivot is not None:
             pivot, pivot_refine_info = refine_turntable_pivot_by_normal_rays(
                 valid_candidates, depth_np, masks, intrinsic,
-                world_axis=world_axis, init_pivot=pivot)
+                world_axis=world_axis, init_pivot=pivot, depth_scale=dataset_depth_scale)
             print(f"   [Turntable] Tinh chỉnh tâm giao tia pháp tuyến: {np.round(pivot, 4).tolist()} ({pivot_refine_info})")
 
         if len(valid_candidates) > args.turntable_max_tracking_frames:
@@ -783,12 +788,14 @@ def main():
         camera_poses = [np.eye(4) for _ in range(n_frames)]
         if args.turntable_yaw_mode == "uniform" and args.turntable_camera_motion:
             camera_poses, camera_trusted, _ = estimate_turntable_camera_poses(
-                valid_candidates, rgbd_images, color_np, depth_np, masks, intrinsic_tensor, init_poses)
+                valid_candidates, rgbd_images, color_np, depth_np, masks, intrinsic_tensor, init_poses,
+                depth_scale=dataset_depth_scale)
             valid_candidates = camera_trusted
 
         anchor = valid_candidates[0]
         anchor_cloud = frame_point_cloud(
-            anchor, color_np, depth_np, masks, intrinsic_tensor
+            anchor, color_np, depth_np, masks, intrinsic_tensor,
+            depth_scale=dataset_depth_scale,
         ).voxel_down_sample(args.turntable_voxel).cpu().to_legacy()
         if pivot is None:
             pivot = np.median(np.asarray(anchor_cloud.points), axis=0)
@@ -801,7 +808,8 @@ def main():
         # 4. Tự động dò chiều quay (+1 / -1)
         rot_sign, dir_info = detect_turntable_direction(
             valid_candidates, color_np, depth_np, masks, intrinsic_tensor,
-            canonical_pivot, world_axis, turn_start, timeline_span, args)
+            canonical_pivot, world_axis, turn_start, timeline_span, args,
+            depth_scale=dataset_depth_scale)
         print(f"   [Turntable] Chiều quay tự động: sign={rot_sign:+.0f} ({dir_info})")
 
         anchor_cloud_world = o3d.geometry.PointCloud(anchor_cloud)
@@ -820,7 +828,8 @@ def main():
             expected_step = rot_sign * 360.0 * (index - prev_index) / timeline_span
 
             source_world = frame_point_cloud(
-                index, color_np, depth_np, masks, intrinsic_tensor
+                index, color_np, depth_np, masks, intrinsic_tensor,
+                depth_scale=dataset_depth_scale,
             ).voxel_down_sample(args.turntable_voxel).cpu().to_legacy()
 
             reference_cloud = o3d.geometry.PointCloud()
@@ -909,13 +918,17 @@ def main():
 
     elif args.assume_turntable:
         mask_0 = masks[0] if masks[0] is not None else np.ones(color_np[0].shape[:2], dtype=bool)
-        d_0 = depth_np[0].copy().astype(np.float32)
+        d_0 = depth_np[0].copy()
         d_0[~mask_0.astype(bool)] = 0
+        if np.issubdtype(d_0.dtype, np.floating) or float(dataset_depth_scale) < 10.0:
+            d_0_img = o3d.geometry.Image(np.ascontiguousarray(d_0, dtype=np.float32))
+        else:
+            d_0_img = o3d.geometry.Image(np.ascontiguousarray(d_0, dtype=np.uint16))
         pcd_0 = o3d.geometry.PointCloud.create_from_rgbd_image(
             o3d.geometry.RGBDImage.create_from_color_and_depth(
                 o3d.geometry.Image(cv2.cvtColor(color_np[0], cv2.COLOR_BGR2RGB)),
-                o3d.geometry.Image(d_0.astype(np.uint16)),
-                depth_scale=1000.0, depth_trunc=2.5, convert_rgb_to_intensity=False),
+                d_0_img,
+                depth_scale=float(dataset_depth_scale), depth_trunc=2.5, convert_rgb_to_intensity=False),
             intrinsic
         )
         center = pcd_0.get_center()
@@ -955,7 +968,7 @@ def main():
 
         scene_history = []
         first_scene_cloud = frame_point_cloud(anchor, color_np, depth_np, masks, intrinsic_tensor,
-                                              object_only=None).voxel_down_sample(args.scene_voxel)
+                                              object_only=None, depth_scale=dataset_depth_scale).voxel_down_sample(args.scene_voxel)
         first_scene_cloud.transform(optimized_poses[anchor])
         scene_history.append(first_scene_cloud)
 
@@ -966,12 +979,14 @@ def main():
             prior_step = np.linalg.inv(init_poses[anchor]) @ init_poses[i]
             initial_tensor = o3d.core.Tensor(prior_step, o3d.core.Dtype.Float64, O3D_DEVICE_CPU)
             
+            rgbd_i = full_rgbd_image(i, color_np, depth_np, masks, depth_scale=dataset_depth_scale)
+            rgbd_anchor = full_rgbd_image(anchor, color_np, depth_np, masks, depth_scale=dataset_depth_scale)
             try:
                 forward_res = o3d.t.pipelines.odometry.rgbd_odometry_multi_scale(
-                    full_rgbd_image(i, color_np, depth_np, masks),
-                    full_rgbd_image(anchor, color_np, depth_np, masks),
+                    rgbd_i,
+                    rgbd_anchor,
                     intrinsic_tensor, initial_tensor,
-                    depth_scale=1000.0, depth_max=1.2)
+                    depth_scale=float(dataset_depth_scale), depth_max=1.2)
             except RuntimeError as e:
                 if "Singular 6x6 linear system" in str(e):
                     forward_res = type('obj', (object,), {'fitness': 0.0, 'transformation': initial_tensor})()
@@ -985,10 +1000,10 @@ def main():
             if ok_f:
                 forward = forward_res.transformation.cpu().numpy()
                 info_f_tensor = o3d.t.pipelines.odometry.compute_odometry_information_matrix(
-                    full_rgbd_image(i, color_np, depth_np, masks).depth,
-                    full_rgbd_image(anchor, color_np, depth_np, masks).depth,
+                    rgbd_i.depth,
+                    rgbd_anchor.depth,
                     intrinsic_tensor, forward_res.transformation,
-                    dist_threshold=0.05, depth_scale=1000.0, depth_max=1.2)
+                    dist_threshold=0.05, depth_scale=float(dataset_depth_scale), depth_max=1.2)
                 info_f = info_f_tensor.cpu().numpy()
 
             ok_b, backward, info_b = False, np.eye(4), np.zeros((6, 6))
@@ -996,10 +1011,10 @@ def main():
                 inv_initial_tensor = o3d.core.Tensor(np.linalg.inv(forward), o3d.core.Dtype.Float64, O3D_DEVICE_CPU)
                 try:
                     backward_res = o3d.t.pipelines.odometry.rgbd_odometry_multi_scale(
-                        full_rgbd_image(anchor, color_np, depth_np, masks),
-                        full_rgbd_image(i, color_np, depth_np, masks),
+                        rgbd_anchor,
+                        rgbd_i,
                         intrinsic_tensor, inv_initial_tensor,
-                        depth_scale=1000.0, depth_max=1.2)
+                        depth_scale=float(dataset_depth_scale), depth_max=1.2)
                 except RuntimeError as e:
                     if "Singular 6x6 linear system" in str(e):
                         backward_res = type('obj', (object,), {'fitness': 0.0, 'transformation': inv_initial_tensor})()
@@ -1010,10 +1025,10 @@ def main():
                 if ok_b:
                     backward = backward_res.transformation.cpu().numpy()
                     info_b_tensor = o3d.t.pipelines.odometry.compute_odometry_information_matrix(
-                        full_rgbd_image(anchor, color_np, depth_np, masks).depth,
-                        full_rgbd_image(i, color_np, depth_np, masks).depth,
+                        rgbd_anchor.depth,
+                        rgbd_i.depth,
                         intrinsic_tensor, backward_res.transformation,
-                        dist_threshold=0.05, depth_scale=1000.0, depth_max=1.2)
+                        dist_threshold=0.05, depth_scale=float(dataset_depth_scale), depth_max=1.2)
                     info_b = info_b_tensor.cpu().numpy()
 
             max_step_t = min(0.080, args.max_step_translation * frame_gap)
@@ -1045,7 +1060,8 @@ def main():
 
             scene_pose, scene_diag = refine_pose_against_scene_map(
                 i, initial_world_pose, scene_history, color_np, depth_np, masks,
-                intrinsic_tensor, args.scene_voxel, object_only=None) if args.scene_tracking else (initial_world_pose, {"used": False})
+                intrinsic_tensor, args.scene_voxel, object_only=None,
+                depth_scale=dataset_depth_scale) if args.scene_tracking else (initial_world_pose, {"used": False})
             scene_accepted = False
             if scene_diag.get("used", False):
                 scene_relative = np.linalg.inv(optimized_poses[anchor]) @ scene_pose
@@ -1085,7 +1101,8 @@ def main():
             optimized_poses[i] = scene_pose if scene_accepted else initial_world_pose
             active.append(i)
             accepted_scene_cloud = frame_point_cloud(
-                i, color_np, depth_np, masks, intrinsic_tensor, object_only=None).voxel_down_sample(args.scene_voxel)
+                i, color_np, depth_np, masks, intrinsic_tensor, object_only=None,
+                depth_scale=dataset_depth_scale).voxel_down_sample(args.scene_voxel)
             accepted_scene_cloud.transform(optimized_poses[i])
             scene_history.append(accepted_scene_cloud)
             if len(scene_history) > 15:
@@ -1099,7 +1116,8 @@ def main():
         for sm_id, sm in enumerate(submaps):
             export_debug_stage(args.dataset_dir, f"part{sm_id + 1}_raw", sm,
                                optimized_poses, color_np, depth_np, masks,
-                               intrinsic_tensor, voxel=args.merge_voxel)
+                               intrinsic_tensor, voxel=args.merge_voxel,
+                               depth_scale=dataset_depth_scale)
 
         # ── STEP 5 & 6: Submap PGO Full-Scene (SuperPoint + LightGlue + ICP) ──
         print("   -> (STEP 5-6) Chạy Submap PGO Full-Scene (SuperPoint + LightGlue + ICP)...")
@@ -1119,7 +1137,7 @@ def main():
             masks=masks,             # Chỉ dùng để tự tính depth_trunc cận cảnh (0.65m - 0.95m)
             submap_size=6,
             voxel_size=0.007,
-            depth_scale=1000.0,
+            depth_scale=float(dataset_depth_scale),
             depth_trunc=None,          # Tự động trong khoảng [0.65m, 0.95m]
             loop_min_submap_gap=None,  # Tự động = max(8, M // 5)
             max_loops_per_submap=3,    # Chỉ giữ Top-3 cạnh loop tốt nhất mỗi Submap
@@ -1153,6 +1171,7 @@ def main():
                     max_cycle_translation=args.max_cycle_translation * 2.0,
                     max_cycle_rotation=args.max_cycle_rotation * 2.5,
                     n_cluster=_n_lc_cluster,
+                    depth_scale=dataset_depth_scale,
                 )
                 if _T_global_loop is not None:
                     _head_start = _glc_diag.get("head_frames", [trusted_indices[0]])[0]
@@ -1220,7 +1239,8 @@ def main():
     export_debug_stage(args.dataset_dir, "final_strict_pool",
                        sorted(world_verified_indices) if 'world_verified_indices' in locals() else trusted_indices,
                        optimized_poses, color_np, depth_np, masks,
-                       intrinsic_tensor, voxel=args.merge_voxel)
+                       intrinsic_tensor, voxel=args.merge_voxel,
+                       depth_scale=dataset_depth_scale)
 
     if len(trusted_indices) < 3:
         raise RuntimeError("Tracking is not stable enough: fewer than 3 trusted views.")
@@ -1261,7 +1281,7 @@ def main():
             max_frame_gap=args.keyframe_max_gap)
 
     fuse_indices, _depth_spread_report = filter_fusion_frames_by_depth_spread(
-        fuse_indices, depth_np, masks)
+        fuse_indices, depth_np, masks, depth_scale=dataset_depth_scale)
 
     samples_per_frame = max(300, 30000 // max(1, len(fuse_indices)))
     for i in fuse_indices:
@@ -1278,7 +1298,7 @@ def main():
             sample_depths.extend(d_sample.tolist())
 
     if sample_depths:
-        arr = np.array(sample_depths)
+        arr = np.array(sample_depths, dtype=np.float64) * (1000.0 / float(dataset_depth_scale))
         lo  = max(50,  int(np.percentile(arr, 3)  - 30))
         hi  = min(3000, int(np.percentile(arr, 97) + 80))
         print(f"   Depth range: {lo}mm – {hi}mm")
@@ -1332,6 +1352,7 @@ def main():
             num_neighbors=args.mv_neighbors,
             depth_tol_mm=args.mv_depth_tol_mm,
             enable_hole_fill=args.mv_hole_fill,
+            depth_scale=float(dataset_depth_scale),
         )
         print(f"   [MultiViewFusion] Done: {mv_info}")
 
@@ -1382,9 +1403,11 @@ def main():
             if np.count_nonzero(mask_eroded) >= int(0.40 * obj_px):
                 mask_u8 = mask_eroded
 
-        depth_m = fused_depths.get(i, depth_np[i]).copy().astype(np.float32)
-        d_in_mask = depth_m[mask_u8 > 0]
-        d_valid   = d_in_mask[(d_in_mask > 50) & (d_in_mask < 2000)]
+        depth_raw = fused_depths.get(i, depth_np[i]).copy()
+        raw_to_mm = 1000.0 / float(dataset_depth_scale)
+        depth_mm = depth_raw.astype(np.float32) * raw_to_mm
+        d_in_mask = depth_mm[mask_u8 > 0]
+        d_valid   = d_in_mask[(d_in_mask > 50.0) & (d_in_mask < 2000.0)]
         if len(d_valid) < 100:
             skipped += 1
             continue
@@ -1399,29 +1422,31 @@ def main():
         lower_cut = max(50.0, frame_median - half_band)
         upper_cut = min(2000.0, frame_median + half_band)
 
-        depth_m[mask_u8 == 0] = 0
-        depth_m[depth_m < lower_cut] = 0
-        depth_m[depth_m > upper_cut] = 0
+        invalid_mask = (mask_u8 == 0) | (depth_mm < lower_cut) | (depth_mm > upper_cut)
+        depth_mm[invalid_mask] = 0.0
+        depth_raw[invalid_mask] = 0
 
         disc_mm = (18.0 if args.manual_turntable else float(args.depth_discontinuity_mm))
         if disc_mm > 0:
-            _valid = (depth_m > 0).astype(np.uint8)
+            _valid = (depth_mm > 0).astype(np.uint8)
             _k = np.ones((3, 3), np.uint8)
-            _filled = np.where(depth_m > 0, depth_m, np.float32(1e5))
+            _filled = np.where(depth_mm > 0, depth_mm, np.float32(1e5))
             _dmin = cv2.erode(_filled, _k)
-            _dmax = cv2.dilate(depth_m, _k)
+            _dmax = cv2.dilate(depth_mm, _k)
             _span = _dmax - _dmin
-            depth_m[(_valid > 0) & (_span > disc_mm)] = 0
+            disc_drop = (_valid > 0) & (_span > disc_mm)
+            depth_mm[disc_drop] = 0.0
+            depth_raw[disc_drop] = 0
 
         frame_lo = int(lower_cut)
         frame_hi = int(upper_cut)
 
-        if np.count_nonzero(depth_m) < 200:
+        if np.count_nonzero(depth_raw) < 200:
             skipped += 1
             continue
 
         color_t = o3d.core.Tensor(cv2.cvtColor(color_np[i], cv2.COLOR_BGR2RGB), o3d.core.Dtype.UInt8, O3D_DEVICE_GPU)
-        depth_t = o3d.core.Tensor(depth_m.astype(np.uint16), o3d.core.Dtype.UInt16, O3D_DEVICE_GPU)
+        depth_t = depth_array_to_o3d_tensor(depth_raw, depth_scale=dataset_depth_scale)
         t_color = o3d.t.geometry.Image(color_t)
         t_depth = o3d.t.geometry.Image(depth_t)
         depth_max_m = frame_hi / 1000.0 + 0.02
@@ -1493,7 +1518,7 @@ def main():
         before_support_filter = len(mesh.triangles)
         mesh, support = filter_mesh_by_view_support(
             mesh, fuse_indices, optimized_poses, depth_np, masks, intrinsic,
-            required_view_support, tsdf_voxel * 3.0)
+            required_view_support, tsdf_voxel * 3.0, depth_scale=dataset_depth_scale)
         print(f"   Multi-view support filter: {before_support_filter:,} -> {len(mesh.triangles):,} triangles "
               f"(minimum {required_view_support} views)")
         if len(mesh.triangles) == 0:

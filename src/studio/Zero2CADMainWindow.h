@@ -135,6 +135,7 @@ private:
     // Async Latest-Frame Worker (ALL inference runs off-UI-thread so GUI stays 60 FPS!)
     void startInferWorker();
     void stopInferWorker();
+    void finishInferJobSeq(uint64_t completed_seq);
     void submitAsyncInference(const RgbdFrame& frame, bool single_shot = false, bool force_override = false);
     void runAsynccrystallizeOnMesh(const QString& input_ply, bool switch_to_train_after);
 
@@ -192,6 +193,9 @@ private:
     std::condition_variable _infer_cv;
     bool _infer_stop = false;
     bool _infer_has_job = false;
+    uint64_t _infer_latest_seq = 0;
+    uint64_t _infer_job_seq = 0;
+    uint64_t _infer_active_seq = 0;
     std::atomic<bool> _infer_busy{false};
     std::atomic<uint64_t> _session_epoch{1};
     RgbdFrame _infer_job_frame;

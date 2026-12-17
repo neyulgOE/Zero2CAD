@@ -2074,6 +2074,261 @@ int main(int argc, char** argv) {
                           << reloc_t_err_mm << " mm, " << reloc_r_err_deg << " deg, lm=" << trk.landmarkCount()
                           << ", p50=" << p50_ms << " ms, p95=" << p95_ms << " ms)\n";
             }
+
+            // 16. Gói A + B regression suite: so3Log(180°), HAL intrinsics scaling + IMU replay,
+            //     collinear Kabsch rejection, TSDF surface RGB preservation, SceneGraphManager cache isolation
+            {
+                constexpr double kPi16 = 3.14159265358979323846;
+
+                // 16a. so3Log exact 180° and near-180° rotations
+                const std::vector<cv::Vec3d> axes = {
+                    cv::Vec3d(1.0, 0.0, 0.0),
+                    cv::Vec3d(0.0, 1.0, 0.0),
+                    cv::Vec3d(0.0, 0.0, 1.0),
+                    cv::Vec3d(1.0, -2.0, 3.0) * (1.0 / std::sqrt(14.0)),
+                };
+                const std::vector<double> angles = {kPi16, kPi16 - 1e-4, 179.995 * kPi16 / 180.0, 1.2345};
+                for (const auto& u : axes) {
+                    for (double th : angles) {
+                        const cv::Matx33d R_gt = so3Exp(u * th);
+                        const cv::Vec3d w = so3Log(R_gt);
+                        const double th_est = cv::norm(w);
+                        const cv::Matx33d R_rec = so3Exp(w);
+                        const double frob = cv::norm(R_rec - R_gt);
+                        if (std::abs(th_est - th) > 1e-6 || frob > 1e-6) {
+                            std::cerr << "[FAIL] Suite 16a so3Log failed at theta=" << th
+                                      << " est=" << th_est << " frob=" << frob << "\n";
+                            return 76;
+                        }
+                    }
+                }
+
+                // 16b. FolderDatasetSource intrinsics scaling (640x480 cal -> 320x240 images) + imu.csv replay
+                {
+                    namespace fs = std::filesystem;
+                    std::error_code ec16;
+                    const fs::path d16 = "/tmp/z2c_test_hal_replay_suite16";
+                    fs::remove_all(d16, ec16);
+                    fs::create_directories(d16 / "rgb", ec16);
+                    fs::create_directories(d16 / "depth_raw", ec16);
+                    {
+                        std::ofstream jf(d16 / "intrinsics.json");
+                        jf << "{\n"
+                           << "  \"width\": 640,\n"
+                           << "  \"height\": 480,\n"
+                           << "  \"fx\": 600.0,\n"
+                           << "  \"fy\": 600.0,\n"
+                           << "  \"cx\": 320.0,\n"
+                           << "  \"cy\": 240.0,\n"
+                           << "  \"depth_scale\": 1000.0\n"
+                           << "}\n";
+                    }
+                    {
+                        std::ofstream imuf(d16 / "imu.csv");
+                        imuf << "timestamp_ns,type,x,y,z\n";
+                        imuf << "1000,accel,0.1,9.81,-0.2\n";
+                        imuf << "1500,gyro,0.01,-0.02,0.03\n";
+                        imuf << "2000,accel,0.2,9.80,-0.1\n";
+                        imuf << "2500,gyro,-0.01,0.04,0.02\n";
+                    }
+                    cv::Mat rgb_s(240, 320, CV_8UC3, cv::Scalar(40, 80, 120));
+                    cv::Mat dep_s(240, 320, CV_16UC1, cv::Scalar(350));
+                    cv::imwrite((d16 / "rgb/000000.png").string(), rgb_s);
+                    cv::imwrite((d16 / "depth_raw/000000.png").string(), dep_s);
+                    cv::imwrite((d16 / "rgb/000001.png").string(), rgb_s);
+                    cv::imwrite((d16 / "depth_raw/000001.png").string(), dep_s);
+
+                    FolderDatasetSource src(d16.string(), false);
+                    if (!src.open()) {
+                        fs::remove_all(d16, ec16);
+                        std::cerr << "[FAIL] Suite 16b FolderDatasetSource::open failed\n";
+                        return 77;
+                    }
+                    RgbdFrame rf0, rf1;
+                    if (!src.grabFrame(rf0) || !src.grabFrame(rf1) || !rf0.valid() || !rf1.valid()) {
+                        fs::remove_all(d16, ec16);
+                        std::cerr << "[FAIL] Suite 16b grabFrame failed\n";
+                        return 78;
+                    }
+                    const bool intr_ok =
+                        std::abs(rf0.intrinsics.fx - 300.0) < 1e-6 &&
+                        std::abs(rf0.intrinsics.fy - 300.0) < 1e-6 &&
+                        std::abs(rf0.intrinsics.cx - 160.0) < 1e-6 &&
+                        std::abs(rf0.intrinsics.cy - 120.0) < 1e-6 &&
+                        std::abs(src.intrinsics().fx - 300.0) < 1e-6;
+                    const size_t total_imu = rf0.imu_samples.size() + rf1.imu_samples.size();
+                    int n_accel = 0, n_gyro = 0;
+                    for (const auto& s : rf0.imu_samples) { if (s.is_accel) ++n_accel; else ++n_gyro; }
+                    for (const auto& s : rf1.imu_samples) { if (s.is_accel) ++n_accel; else ++n_gyro; }
+                    fs::remove_all(d16, ec16);
+                    if (!intr_ok || total_imu != 4 || n_accel != 2 || n_gyro != 2) {
+                        std::cerr << "[FAIL] Suite 16b HAL replay mismatch: fx=" << rf0.intrinsics.fx
+                                  << " cx=" << rf0.intrinsics.cx << " imu=" << total_imu
+                                  << " accel=" << n_accel << " gyro=" << n_gyro << "\n";
+                        return 79;
+                    }
+                }
+
+                // 16c. KissCompatibilityGraph::solveWeightedKabsch collinear rejection
+                {
+                    std::vector<Correspondence3D> col_corrs;
+                    std::vector<int> idxs;
+                    const cv::Matx33d R_true = so3Exp(cv::Vec3d(0.3, -0.5, 0.2));
+                    const cv::Vec3d t_true(0.05, -0.02, 0.35);
+                    for (int i = 0; i < 4; ++i) {
+                        const cv::Vec3d q(0.02 * i, 0.01 * i, -0.015 * i);
+                        const cv::Vec3d p = R_true * q + t_true;
+                        Correspondence3D c;
+                        c.q_cad = cv::Vec3f(static_cast<float>(q[0]), static_cast<float>(q[1]), static_cast<float>(q[2]));
+                        c.p_obs = cv::Vec3f(static_cast<float>(p[0]), static_cast<float>(p[1]), static_cast<float>(p[2]));
+                        c.weight = 1.0f;
+                        col_corrs.push_back(c);
+                        idxs.push_back(i);
+                    }
+                    cv::Matx33d R_out;
+                    cv::Vec3d t_out;
+                    if (KissCompatibilityGraph::solveWeightedKabsch(col_corrs, idxs, R_out, t_out)) {
+                        std::cerr << "[FAIL] Suite 16c collinear Kabsch was not rejected\n";
+                        return 80;
+                    }
+                    // Perturb one point off the line -> must succeed and recover R_true, t_true
+                    const cv::Vec3d q3(0.01, 0.04, 0.02);
+                    const cv::Vec3d p3 = R_true * q3 + t_true;
+                    col_corrs[3].q_cad = cv::Vec3f(static_cast<float>(q3[0]), static_cast<float>(q3[1]), static_cast<float>(q3[2]));
+                    col_corrs[3].p_obs = cv::Vec3f(static_cast<float>(p3[0]), static_cast<float>(p3[1]), static_cast<float>(p3[2]));
+                    if (!KissCompatibilityGraph::solveWeightedKabsch(col_corrs, idxs, R_out, t_out) ||
+                        cv::norm(R_out - R_true) > 1e-4 || cv::norm(t_out - t_true) > 1e-4) {
+                        std::cerr << "[FAIL] Suite 16c non-collinear Kabsch failed\n";
+                        return 81;
+                    }
+                }
+
+                // 16d. ObjectTsdfVolume surface RGB preservation after free-space ray integrations
+                {
+                    ObjectTsdfVolume tsdf;
+                    tsdf.reset(64, 0.0025); // 64^3 * 2.5mm = 0.16m cube (half_extent = 0.08m, trunc = 10mm)
+                    const CameraIntrinsics intr_c(160, 120, 150.0, 150.0, 80.0, 60.0, 0.001);
+                    const cv::Matx33d R_id = cv::Matx33d::eye();
+                    const cv::Vec3d t_obj(0.0, 0.0, 0.30);
+
+                    cv::Mat fs_depth(120, 160, CV_16UC1, cv::Scalar(460)); // 0.46 m behind volume -> pure free space
+                    cv::Mat fs_rgb(120, 160, CV_8UC3, cv::Scalar(10, 10, 10));
+                    for (int k = 0; k < 6; ++k) {
+                        tsdf.integrateFrame(fs_rgb, fs_depth, cv::Mat(), intr_c, R_id, t_obj);
+                    }
+
+                    // Render front disc at z_cam = 0.280m (z_obj = -0.020m) with vivid BGR (20, 40, 240) => RGB (240, 40, 20)
+                    cv::Mat surf_depth = cv::Mat::zeros(120, 160, CV_16UC1);
+                    cv::Mat surf_rgb(120, 160, CV_8UC3, cv::Scalar(20, 40, 240));
+                    const double rad = 0.035;
+                    for (int v = 0; v < 120; ++v) {
+                        for (int u = 0; u < 160; ++u) {
+                            const double dx = (u - intr_c.cx) * 0.28 / intr_c.fx;
+                            const double dy = (v - intr_c.cy) * 0.28 / intr_c.fy;
+                            if (dx * dx + dy * dy <= rad * rad) {
+                                surf_depth.at<uint16_t>(v, u) = 280;
+                            }
+                        }
+                    }
+                    for (int k = 0; k < 30; ++k) {
+                        tsdf.integrateFrame(surf_rgb, surf_depth, cv::Mat(), intr_c, R_id, t_obj);
+                    }
+                    CanonicalMesh m_col = tsdf.extractMesh(false);
+                    if (m_col.empty() || m_col.vertex_colors.size() != m_col.vertices.size()) {
+                        std::cerr << "[FAIL] Suite 16d TSDF mesh extraction failed\n";
+                        return 82;
+                    }
+                    double sr = 0.0, sg = 0.0, sb = 0.0;
+                    int front_cnt = 0;
+                    for (size_t i = 0; i < m_col.vertices.size(); ++i) {
+                        if (m_col.vertices[i][2] < -0.015) {
+                            const auto& vc = m_col.vertex_colors[i];
+                            sr += vc[0]; sg += vc[1]; sb += vc[2];
+                            ++front_cnt;
+                        }
+                    }
+                    if (front_cnt < 50) {
+                        std::cerr << "[FAIL] Suite 16d too few front surface vertices: " << front_cnt << "\n";
+                        return 82;
+                    }
+                    const double inv_n = 1.0 / static_cast<double>(front_cnt);
+                    const double mr = sr * inv_n, mg = sg * inv_n, mb = sb * inv_n;
+                    if (mr < 230.0 || mg > 48.0 || mb > 28.0) {
+                        std::cerr << "[FAIL] Suite 16d TSDF color diluted by free-space weight: RGB=("
+                                  << mr << "," << mg << "," << mb << ") expected ~(240,40,20)\n";
+                        return 83;
+                    }
+                }
+
+                // 16e. SceneGraphManager tracker-instance-aware mesh cache & removal invalidation
+                {
+                    const CameraIntrinsics intr_m(320, 240, 300.0, 300.0, 160.0, 120.0, 0.001);
+                    auto makeSphereFrame = [&](double cx_obj, double rad_obj, const cv::Vec3b& bgr_c) -> RgbdFrame {
+                        RgbdFrame f;
+                        f.width = 320; f.height = 240; f.intrinsics = intr_m; f.depth_scale = 0.001;
+                        f.rgb = cv::Mat(240, 320, CV_8UC3, cv::Scalar(15, 15, 15));
+                        f.depth_z16 = cv::Mat::zeros(240, 320, CV_16UC1);
+                        for (int v = 0; v < 240; ++v) {
+                            for (int u = 0; u < 320; ++u) {
+                                const double x = (u - intr_m.cx) * 0.35 / intr_m.fx - cx_obj;
+                                const double y = (v - intr_m.cy) * 0.35 / intr_m.fy;
+                                const double r2 = x * x + y * y;
+                                if (r2 < rad_obj * rad_obj) {
+                                    const double z = 0.35 - std::sqrt(rad_obj * rad_obj - r2);
+                                    f.depth_z16.at<uint16_t>(v, u) = static_cast<uint16_t>(std::round(z * 1000.0));
+                                    f.rgb.at<cv::Vec3b>(v, u) = bgr_c;
+                                }
+                            }
+                        }
+                        return f;
+                    };
+
+                    SceneGraphManager sgm;
+                    RgbdFrame f_a = makeSphereFrame(-0.07, 0.042, cv::Vec3b(40, 180, 220));
+                    RgbdFrame f_b = makeSphereFrame( 0.07, 0.032, cv::Vec3b(220, 90, 40));
+
+                    const int id_a = sgm.spawnModelFreeFromBox(f_a, cv::Rect(50, 70, 100, 100), "obj_a");
+                    if (id_a < 0) {
+                        std::cerr << "[FAIL] Suite 16e spawn obj_a failed\n";
+                        return 84;
+                    }
+                    uint64_t seen_rev = 0;
+                    bool seen_cov = false;
+                    SceneRenderSnapshot snap_a = sgm.captureRenderSnapshot(false, true, false, seen_rev, seen_cov);
+                    if (!snap_a.has_active_free || snap_a.active_free.instance_id != id_a || !snap_a.has_new_live_mesh) {
+                        std::cerr << "[FAIL] Suite 16e snapshot for obj_a failed\n";
+                        return 85;
+                    }
+
+                    // Spawn second tracker with SAME initial mesh_revision == 1 -> MUST emit new live mesh!
+                    const int id_b = sgm.spawnModelFreeFromBox(f_b, cv::Rect(170, 70, 100, 100), "obj_b");
+                    if (id_b < 0 || id_b == id_a) {
+                        std::cerr << "[FAIL] Suite 16e spawn obj_b failed\n";
+                        return 86;
+                    }
+                    SceneRenderSnapshot snap_b = sgm.captureRenderSnapshot(false, true, false, seen_rev, seen_cov);
+                    if (!snap_b.has_active_free || snap_b.active_free.instance_id != id_b || !snap_b.has_new_live_mesh) {
+                        std::cerr << "[FAIL] Suite 16e cache collided across trackers with same revision\n";
+                        return 87;
+                    }
+
+                    // Remove active tracker id_b -> cache must invalidate and switch back to id_a!
+                    sgm.removeModelFreeObject(id_b);
+                    SceneRenderSnapshot snap_back = sgm.captureRenderSnapshot(false, true, false, seen_rev, seen_cov);
+                    if (!snap_back.has_active_free || snap_back.active_free.instance_id != id_a || !snap_back.has_new_live_mesh) {
+                        std::cerr << "[FAIL] Suite 16e removing active tracker did not invalidate mesh cache\n";
+                        return 88;
+                    }
+                    sgm.removeModelFreeObject(id_a);
+                    SceneRenderSnapshot snap_empty = sgm.captureRenderSnapshot(false, true, false, seen_rev, seen_cov);
+                    if (snap_empty.has_active_free || snap_empty.has_new_live_mesh || seen_rev != 0) {
+                        std::cerr << "[FAIL] Suite 16e removing last tracker left stale cache\n";
+                        return 89;
+                    }
+                }
+
+                std::cout << "[PASS] Suite 16: so3Log(180°), HAL Intrinsics+IMU Replay, Collinear Kabsch, TSDF RGB, Multi-Tracker Mesh Cache\n";
+            }
         }
     }
 

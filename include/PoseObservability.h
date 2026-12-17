@@ -44,17 +44,48 @@ struct IcpObservability6DoF {
 };
 
 inline cv::Vec3d so3Log(const cv::Matx33d& dR) {
-    const double tr = dR(0, 0) + dR(1, 1) + dR(2, 2);
-    const double cos_theta = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
-    const double theta = std::acos(cos_theta);
     const cv::Vec3d v(
         dR(2, 1) - dR(1, 2),
         dR(0, 2) - dR(2, 0),
         dR(1, 0) - dR(0, 1));
-    if (theta < 1e-5) return 0.5 * v;
-    const double sin_theta = std::sin(theta);
-    if (std::abs(sin_theta) < 1e-6) return 0.5 * v;
-    return (0.5 * theta / sin_theta) * v;
+    const double v_norm = cv::norm(v);
+    const double tr = dR(0, 0) + dR(1, 1) + dR(2, 2);
+    const double cos_theta = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+    const double theta = std::atan2(0.5 * v_norm, 0.5 * (tr - 1.0));
+
+    if (theta < 1e-7) {
+        return (0.5 + (theta * theta) / 12.0) * v;
+    }
+    if (theta <= 3.10 && v_norm > 1e-6) {
+        return (theta / v_norm) * v;
+    }
+
+    // Near pi (theta -> 180 deg): 0.5*(dR + dR^T) = cos(theta)*I + (1 - cos(theta))*u*u^T
+    const double inv_omc = 1.0 / std::max(1e-12, 1.0 - cos_theta);
+    cv::Matx33d B;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const double sym = 0.5 * (dR(r, c) + dR(c, r));
+            B(r, c) = (sym - (r == c ? cos_theta : 0.0)) * inv_omc;
+        }
+    }
+    int best_k = 0;
+    if (B(1, 1) > B(best_k, best_k)) best_k = 1;
+    if (B(2, 2) > B(best_k, best_k)) best_k = 2;
+
+    cv::Vec3d u(B(0, best_k), B(1, best_k), B(2, best_k));
+    const double u_norm = cv::norm(u);
+    if (u_norm > 1e-12) {
+        u *= (1.0 / u_norm);
+    } else {
+        u = cv::Vec3d(best_k == 0 ? 1.0 : 0.0,
+                      best_k == 1 ? 1.0 : 0.0,
+                      best_k == 2 ? 1.0 : 0.0);
+    }
+    if (v.dot(u) < 0.0) {
+        u = -u;
+    }
+    return theta * u;
 }
 
 inline cv::Matx33d so3Exp(const cv::Vec3d& w) {

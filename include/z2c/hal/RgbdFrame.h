@@ -40,9 +40,9 @@ struct RgbdFrame {
                 (rgb.type() == CV_8UC3 &&
                  rgb.cols == depth_z16.cols &&
                  rgb.rows == depth_z16.rows)) &&
-               (!intrinsics.valid() ||
-                (intrinsics.width == depth_z16.cols &&
-                 intrinsics.height == depth_z16.rows)) &&
+               intrinsics.valid() &&
+               intrinsics.width == depth_z16.cols &&
+               intrinsics.height == depth_z16.rows &&
                std::isfinite(depth_scale) &&
                depth_scale > 0.0;
     }

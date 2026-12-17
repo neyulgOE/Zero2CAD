@@ -39,9 +39,13 @@ namespace z2c {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 
-void readSmartReportQuality(const QString& report_json_path, QString& out_status, QString& out_reasons) {
+void readSmartReportQuality(const QString& report_json_path,
+                            QString& out_status,
+                            QString& out_reasons,
+                            QString* out_provenance = nullptr) {
     out_status.clear();
     out_reasons.clear();
+    if (out_provenance) out_provenance->clear();
     QFile f(report_json_path);
     if (!f.open(QIODevice::ReadOnly)) return;
     const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
@@ -54,6 +58,28 @@ void readSmartReportQuality(const QString& report_json_path, QString& out_status
         if (v.isString()) list << v.toString();
     }
     out_reasons = list.join(", ");
+
+    if (out_provenance) {
+        const QString basis = obj.value("completion_basis").toString();
+        const QJsonValue obs_v = obj.value("observed_surface_ratio");
+        const QJsonValue inf_v = obj.value("inferred_surface_ratio");
+        if (!basis.isEmpty() && obs_v.isDouble()) {
+            const double obs_pct = obs_v.toDouble() * 100.0;
+            const double inf_pct = inf_v.isDouble() ? (inf_v.toDouble() * 100.0) : std::max(0.0, 100.0 - obs_pct);
+            if (basis == "empirical") {
+                *out_provenance = QString("Thực nghiệm TSDF (đo trực tiếp %1%, suy diễn %2%)")
+                                      .arg(obs_pct, 0, 'f', 1).arg(inf_pct, 0, 'f', 1);
+            } else if (basis == "prior_assisted") {
+                *out_provenance = QString("Hỗ trợ tiên nghiệm hình học (đo trực tiếp %1%, suy diễn %2%)")
+                                      .arg(obs_pct, 0, 'f', 1).arg(inf_pct, 0, 'f', 1);
+            } else if (basis == "underconstrained_prior") {
+                *out_provenance = QString("Tiên nghiệm đơn lượt (đo trực tiếp %1%, suy diễn %2%)")
+                                      .arg(obs_pct, 0, 'f', 1).arg(inf_pct, 0, 'f', 1);
+            } else if (basis == "open_surface") {
+                *out_provenance = QString("Bề mặt hở (đo trực tiếp %1%)").arg(obs_pct, 0, 'f', 1);
+            }
+        }
+    }
 }
 
 void fillEulerDeg(ObjectPose& p) {
@@ -2711,8 +2737,8 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
                 if (_btn_smart_build) _btn_smart_build->setText("💎 Ghép && Đúc Mesh 3D");
                 if (_bar_smart_build) _bar_smart_build->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
-                    QString q_status, q_reasons;
-                    readSmartReportQuality(report_json, q_status, q_reasons);
+                    QString q_status, q_reasons, q_prov;
+                    readSmartReportQuality(report_json, q_status, q_reasons, &q_prov);
                     const bool is_complete = (q_status == "complete");
                     const bool is_partial = (q_status == "partial");
 
@@ -2732,20 +2758,24 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
                         if (_lbl_saved_mesh_path) {
                             const QString rel = QDir(resolveProjectRoot()).relativeFilePath(out_ply);
                             _lbl_saved_mesh_path->setText("💾 Đã lưu: " + (rel.startsWith("..") ? out_ply : rel));
-                            _lbl_saved_mesh_path->setToolTip(out_ply);
+                            _lbl_saved_mesh_path->setToolTip(q_prov.isEmpty() ? out_ply : (out_ply + "\n" + q_prov));
                         }
                         if (_lbl_live_scan_hint) {
                             _lbl_live_scan_hint->setStyleSheet("color:#4ade80; font-size:11px; font-weight:700;");
-                            _lbl_live_scan_hint->setText("🎉 Hoàn tất Mesh 6 mặt chuẩn tâm OBB! Sẵn sàng chuẩn hóa CAD hoặc Train AI.");
+                            const QString prov_suffix = q_prov.isEmpty() ? QString() : (" — " + q_prov);
+                            _lbl_live_scan_hint->setText(
+                                "🎉 Hoàn tất Mesh chuẩn tâm OBB" + prov_suffix + ". Sẵn sàng chuẩn hóa CAD hoặc Train AI.");
                         }
-                        appendLog("🎉 Đúc Mesh 6 mặt thành công: " + out_ply);
+                        appendLog("🎉 Đúc Mesh hoàn tất" + (q_prov.isEmpty() ? QString() : (" [" + q_prov + "]")) + ": " + out_ply);
                     } else if (is_partial) {
                         _scan_has_mesh = false;
                         _current_mesh_path.clear();
                         if (_lbl_saved_mesh_path) {
                             const QString rel = QDir(resolveProjectRoot()).relativeFilePath(out_ply);
                             _lbl_saved_mesh_path->setText("⚠ [PARTIAL] " + (rel.startsWith("..") ? out_ply : rel));
-                            _lbl_saved_mesh_path->setToolTip(out_ply + "\nLý do: " + q_reasons);
+                            QString tip = out_ply + "\nLý do: " + q_reasons;
+                            if (!q_prov.isEmpty()) tip += "\n" + q_prov;
+                            _lbl_saved_mesh_path->setToolTip(tip);
                         }
                         if (_lbl_live_scan_hint) {
                             _lbl_live_scan_hint->setStyleSheet("color:#fbbf24; font-size:11px; font-weight:700;");
@@ -2753,7 +2783,9 @@ void Zero2CADMainWindow::onSmartBuildMeshClicked() {
                             _lbl_live_scan_hint->setText(
                                 "⚠ Mesh PARTIAL (" + reason_txt + "): chỉ xem trước, chưa đánh dấu hoàn tất. Hãy chụp thêm góc chồng lấn.");
                         }
-                        appendLog("⚠ Mesh chỉ đạt mức PARTIAL (" + q_reasons + ") — không đánh dấu hoàn tất: " + out_ply);
+                        appendLog("⚠ Mesh chỉ đạt mức PARTIAL (" + q_reasons + ")"
+                                  + (q_prov.isEmpty() ? QString() : (" [" + q_prov + "]"))
+                                  + " — không đánh dấu hoàn tất: " + out_ply);
                     } else {
                         _scan_has_mesh = false;
                         _current_mesh_path.clear();
@@ -2908,8 +2940,8 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
                 _btn_offline_run->setText("🚀 Dựng Mesh Độ Chính Xác Cao");
                 _bar_offline_prog->hide();
                 if (code == 0 && QFileInfo::exists(out_ply)) {
-                    QString q_status, q_reasons;
-                    readSmartReportQuality(report_path, q_status, q_reasons);
+                    QString q_status, q_reasons, q_prov;
+                    readSmartReportQuality(report_path, q_status, q_reasons, &q_prov);
                     const bool is_complete = (q_status == "complete");
                     _viewport_3d->setDisplayMode(UnifiedViewport3D::DisplayMode::Mesh3D);
                     _viewport_3d->loadMeshFile(out_ply);
@@ -2918,11 +2950,14 @@ void Zero2CADMainWindow::onRunOfflineReconstructClicked() {
                         _current_mesh_path = out_ply;
                         _scan_has_mesh = true;
                         populateCadFilesList();
-                        appendLog("🎉 Dựng Mesh Offline hoàn tất: " + out_ply);
+                        appendLog("🎉 Dựng Mesh Offline hoàn tất"
+                                  + (q_prov.isEmpty() ? QString() : (" [" + q_prov + "]")) + ": " + out_ply);
                     } else if (q_status == "partial") {
                         _scan_has_mesh = false;
                         _current_mesh_path.clear();
-                        appendLog("⚠ Dựng Mesh Offline đạt mức PARTIAL (" + q_reasons + ") — chỉ xem trước, chưa đánh dấu hoàn tất: " + out_ply);
+                        appendLog("⚠ Dựng Mesh Offline đạt mức PARTIAL (" + q_reasons + ")"
+                                  + (q_prov.isEmpty() ? QString() : (" [" + q_prov + "]"))
+                                  + " — chỉ xem trước, chưa đánh dấu hoàn tất: " + out_ply);
                     } else {
                         _scan_has_mesh = false;
                         _current_mesh_path.clear();

@@ -5,6 +5,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   headless-build-and-test:
@@ -42,6 +43,19 @@ jobs:
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           python3 -m pip install numpy opencv-python-headless scipy open3d trimesh Pillow PyYAML onnx onnxruntime
 
+      - name: Verify Lockfile Schema & Any Present Checksums
+        run: |
+          set +e
+          python3 tools/verify_weights_and_data.py \
+            --verify-weights \
+            --verify-gt benchmarks/recon_gt.json \
+            --allow-missing
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 77 ]; then
+            exit "$rc"
+          fi
+
       - name: Verify CMake fail-fast on missing ONNX Runtime C/C++ SDK
         run: |
           if cmake -B /tmp/z2c_bad_ort -DZ2C_BUILD_STUDIO_GUI=OFF -DZ2C_WITH_REALSENSE=OFF -DZ2C_WITH_MUJOCO=OFF -DZ2C_ONNXRUNTIME_ROOT=/tmp/nonexistent_ort_sdk; then
@@ -60,14 +74,58 @@ jobs:
             -DZ2C_MUJOCO_ROOT="${{ github.workspace }}/libs/mujoco"
           cmake --build build_ci -j"$(nproc)"
 
-      - name: Run CTest Suite (Unit, 6DoF, MuJoCo Occlusion/Latency, Python Quality Gates)
+      - name: Run CTest Suite (Unit, 6DoF, MuJoCo Tracking/Occlusion/Latency, Python Quality Gates)
         run: |
           LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build_ci --output-on-failure
 
-      - name: Run Reproducible MuJoCo 3D Reconstruction Benchmark
+      - name: Run Reproducible 3-Pathway MuJoCo 3D Reconstruction Benchmark
         run: |
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ./build_ci/bench_mujoco_perception --export-recon-session /tmp/z2c_ci_mujoco_recon
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ./build_ci/bench_mujoco_perception --export-recon-session /tmp/z2c_ci_mujoco_recon --overwrite
           Z2C_DISABLE_SAM2=1 Z2C_STAGE2_MATCHER=sift python3 tools/run_recon_benchmark.py \
             --gt /tmp/z2c_ci_mujoco_recon/recon_gt_mujoco.json \
             --tag ci_mujoco_v2 \
             --assert-gates
+
+  realsense-default-benchmark:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Pinned Weights & RealSense Scan Dataset Availability
+        id: check_assets
+        run: |
+          set +e
+          python3 tools/verify_weights_and_data.py \
+            --verify-weights \
+            --verify-gt benchmarks/recon_gt.json \
+            --allow-missing
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "assets_ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 77 ]; then
+            if [ "${Z2C_REQUIRE_REAL_SCANS:-0}" = "1" ]; then
+              echo "[FAIL] Z2C_REQUIRE_REAL_SCANS=1 but pinned weights or RealSense scan dataset are missing."
+              exit 1
+            fi
+            echo "[SKIP] RealSense scan dataset or pinned SAM2/LightGlue weights not mounted on this runner."
+            echo "assets_ready=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$rc"
+          fi
+
+      - name: Install Python dependencies (Default SAM2 + SuperPoint/LightGlue Pipeline)
+        if: steps.check_assets.outputs.assets_ready == 'true'
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements.txt
+
+      - name: Run Default-Pipeline RealSense Benchmark (Pinned SHA-256 + Accuracy Gates)
+        if: steps.check_assets.outputs.assets_ready == 'true'
+        run: |
+          python3 tools/run_recon_benchmark.py \
+            --gt benchmarks/recon_gt.json \
+            --tag ci_realsense_default \
+            --assert-gates \
+            --verify-checksums

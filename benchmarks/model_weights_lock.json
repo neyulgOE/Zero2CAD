@@ -1,0 +1,56 @@
+{
+  "_comment": "Pinned SHA-256 checksums & byte sizes for Zero2CAD reconstruction model weights. Verified by tools/verify_weights_and_data.py so default-pipeline results cannot drift silently.",
+  "schema_version": 1,
+  "weights": [
+    {
+      "name": "sam2_hiera_small.pt",
+      "role": "Stage 1 SAM2ImagePredictor foreground mask refiner",
+      "required": true,
+      "size_bytes": 184309650,
+      "sha256": "95949964d4e548409021d47b22712d5f1abf2564cc0c3c765ba599a24ac7dce3",
+      "torch_hub_checkpoint": false,
+      "search_paths": [
+        "weights/sam2_hiera_small.pt",
+        "models/sam2_hiera_small.pt",
+        "sam2_hiera_small.pt"
+      ]
+    },
+    {
+      "name": "superpoint_v1.pth",
+      "role": "Stage 2 SuperPoint local keypoint & descriptor extractor",
+      "required": true,
+      "size_bytes": 5206086,
+      "sha256": "52b6708629640ca883673b5d5c097c4ddad37d8048b33f09c8ca0d69db12c40e",
+      "torch_hub_checkpoint": true,
+      "search_paths": [
+        "weights/superpoint_v1.pth",
+        "models/superpoint_v1.pth"
+      ]
+    },
+    {
+      "name": "superpoint_lightglue_v0-1_arxiv.pth",
+      "role": "Stage 2 LightGlue feature matcher",
+      "required": true,
+      "size_bytes": 47500279,
+      "sha256": "6ff7040d0a497fc6639337946d7538dae07428c18f77a067a0b5a960e7cc551a",
+      "torch_hub_checkpoint": true,
+      "search_paths": [
+        "weights/superpoint_lightglue_v0-1_arxiv.pth",
+        "models/superpoint_lightglue_v0-1_arxiv.pth"
+      ]
+    },
+    {
+      "name": "yolov8s-world.pt",
+      "role": "Optional Stage 1 YOLOWorld target/hand detector",
+      "required": false,
+      "size_bytes": 27169314,
+      "sha256": "095f5266bb9b654bd5ad9e21e9cdeda78e0f2c8460f5d652eaf04bab7ee251cf",
+      "torch_hub_checkpoint": false,
+      "search_paths": [
+        "weights/yolov8s-world.pt",
+        "models/yolov8s-world.pt",
+        "yolov8s-world.pt"
+      ]
+    }
+  ]
+}

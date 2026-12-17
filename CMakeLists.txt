@@ -102,10 +102,11 @@ if(Z2C_ONNXRUNTIME_ROOT)
             list(APPEND ORT_LINK_DIRS "${_ort_lib_dir}")
         endif()
     endforeach()
+    unset(Z2C_ONNXRUNTIME_LIB CACHE)
+    unset(Z2C_ONNXRUNTIME_LIB)
     find_library(Z2C_ONNXRUNTIME_LIB
         NAMES onnxruntime
         PATHS ${ORT_LIB_SEARCH_DIRS}
-        NO_CACHE
         NO_DEFAULT_PATH
     )
     if(NOT Z2C_ONNXRUNTIME_LIB)
@@ -154,14 +155,17 @@ else()
         list(APPEND ORT_LINK_DIRS "${ORT_PY_CAPI}")
     endif()
 
+    unset(Z2C_ONNXRUNTIME_LIB CACHE)
+    unset(Z2C_ONNXRUNTIME_LIB)
     find_library(Z2C_ONNXRUNTIME_LIB
         NAMES onnxruntime
         PATHS ${ORT_LIB_SEARCH_DIRS}
-        NO_CACHE
         NO_DEFAULT_PATH
     )
     if(NOT Z2C_ONNXRUNTIME_LIB)
-        find_library(Z2C_ONNXRUNTIME_LIB NAMES onnxruntime NO_CACHE)
+        unset(Z2C_ONNXRUNTIME_LIB CACHE)
+        unset(Z2C_ONNXRUNTIME_LIB)
+        find_library(Z2C_ONNXRUNTIME_LIB NAMES onnxruntime)
     endif()
     if(NOT Z2C_ONNXRUNTIME_LIB)
         message(FATAL_ERROR
@@ -305,7 +309,10 @@ if(Z2C_BUILD_TESTS)
     set_tests_properties(z2c_cad_pose_6dof_bench PROPERTIES LABELS "unit;benchmark" TIMEOUT 60)
 
     if(MUJOCO_LIB_FILE)
-        add_test(NAME z2c_mujoco_perception_bench COMMAND bench_mujoco_perception --assert-gates)
+        add_test(
+            NAME z2c_mujoco_perception_bench
+            COMMAND bench_mujoco_perception --assert-gates --max-track-t-mm 4.0 --max-track-r-deg 2.5
+        )
         set_tests_properties(z2c_mujoco_perception_bench PROPERTIES LABELS "unit;benchmark;mujoco" TIMEOUT 60)
     endif()
 

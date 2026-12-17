@@ -10,6 +10,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +18,11 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -25,6 +31,15 @@ namespace z2c {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+std::atomic<uint64_t> g_mujoco_instance_seq{1};
+
+long long currentProcessId() {
+#ifdef _WIN32
+    return static_cast<long long>(_getpid());
+#else
+    return static_cast<long long>(getpid());
+#endif
+}
 
 #ifdef Z2C_HAS_MUJOCO
 void mat33ToQuatWxyz(const cv::Matx33d& R, double q[4]) {
@@ -79,7 +94,9 @@ struct MuJoCoSimSource::Impl {
     CameraIntrinsics intr;
     bool opened = false;
 
+    std::string temp_prefix;
     std::string stl_path;
+    std::string xml_path;
     std::string tex_path;
     std::string mesh_label = "VirtualTarget";
     cv::Vec3d bmin{-0.04, -0.04, -0.05};
@@ -118,6 +135,10 @@ struct MuJoCoSimSource::Impl {
 #endif
 
     Impl(int w, int h) : width(w), height(h) {
+        const uint64_t seq = g_mujoco_instance_seq.fetch_add(1, std::memory_order_relaxed);
+        temp_prefix = (fs::temp_directory_path() /
+                       ("z2c_mujoco_" + std::to_string(currentProcessId()) + "_" + std::to_string(seq)))
+                          .string();
         const double fy = 0.5 * static_cast<double>(h) / std::tan(29.0 * kPi / 180.0);
         intr = CameraIntrinsics(w, h, fy, fy, 0.5 * w, 0.5 * h, 0.001);
 #ifdef Z2C_HAS_MUJOCO
@@ -128,7 +149,18 @@ struct MuJoCoSimSource::Impl {
 #endif
     }
 
-    ~Impl() { cleanup(); }
+    ~Impl() {
+        cleanup();
+        std::error_code ec;
+        if (!stl_path.empty()) {
+            fs::remove(stl_path, ec);
+            stl_path.clear();
+        }
+        if (!xml_path.empty()) {
+            fs::remove(xml_path, ec);
+            xml_path.clear();
+        }
+    }
 
     bool isFloorObj() const {
         const double diag = cv::norm(bmax - bmin);
@@ -428,6 +460,11 @@ struct MuJoCoSimSource::Impl {
         }
         backend = GLBackend::None;
 #endif
+        if (!xml_path.empty()) {
+            std::error_code ec;
+            fs::remove(xml_path, ec);
+            xml_path.clear();
+        }
         opened = false;
     }
 };
@@ -476,7 +513,7 @@ bool MuJoCoSimSource::loadTargetMesh(const std::string& mesh_path, const std::st
     _impl->mesh_label = fs::path(mesh_path).stem().string();
     _impl->tex_path = tex_path;
 
-    const std::string safe_stl = "/tmp/z2c_mujoco_target.stl";
+    const std::string safe_stl = _impl->temp_prefix + "_target.stl";
     if (!mesh.saveBinaryStl(safe_stl, 160000)) {
         _impl->last_err = "Không thể ghi STL tạm cho MuJoCo.";
         return false;
@@ -505,14 +542,14 @@ bool MuJoCoSimSource::open() {
 
     const double fovy = 2.0 * std::atan(static_cast<double>(_impl->height) / (2.0 * _impl->intr.fy)) * 180.0 / kPi;
     const std::string xml = _impl->buildXml(fovy);
-    const std::string xml_path = "/tmp/z2c_mujoco_scene.xml";
+    _impl->xml_path = _impl->temp_prefix + "_scene.xml";
     {
-        std::ofstream ofs(xml_path);
+        std::ofstream ofs(_impl->xml_path);
         ofs << xml;
     }
 
     char err[1024] = {};
-    _impl->m = mj_loadXML(xml_path.c_str(), nullptr, err, sizeof(err));
+    _impl->m = mj_loadXML(_impl->xml_path.c_str(), nullptr, err, sizeof(err));
     if (!_impl->m) {
         _impl->last_err = std::string("MuJoCo XML error: ") + err;
         return false;

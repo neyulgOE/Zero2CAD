@@ -209,6 +209,66 @@ CanonicalMesh buildHollowTaperedCupCad(double r_bot = 0.028,
     return m;
 }
 
+// Construct a strictly watertight, outward-wound, asymmetric tri-axial sculpted housing
+// (curved non-planar walls + non-circular cross-section + flat stable top/bottom pads).
+// Rejects both CuboidSolver and Axisymmetric Lathe -> exercises the general Stage 2-4 TSDF pipeline.
+CanonicalMesh buildAsymmetricSculptedHousingCad(double rx = 0.044,
+                                                double ry = 0.031,
+                                                double height = 0.052,
+                                                int n_seg = 64,
+                                                int n_rings = 21) {
+    CanonicalMesh m;
+    m.name = "mujoco_asym_housing";
+
+    const double half_h = 0.5 * height;
+    std::vector<std::vector<int>> ring_vid(n_rings, std::vector<int>(n_seg, -1));
+    for (int iz = 0; iz < n_rings; ++iz) {
+        const double u = -1.0 + 2.0 * static_cast<double>(iz) / static_cast<double>(n_rings - 1); // [-1, 1]
+        const double z = u * half_h;
+        // Smooth barrel profile with flat stable resting pads at z = +-half_h
+        const double sz = 0.80 + 0.20 * std::cos(0.5 * kPi * u);
+        // Subtle Z-taper so upright vs upside-down are geometrically distinct
+        const double z_asym = 1.0 - 0.07 * u;
+        for (int j = 0; j < n_seg; ++j) {
+            const double th = (2.0 * kPi * j) / static_cast<double>(n_seg);
+            const double mod = 1.0 + 0.14 * std::cos(th) + 0.08 * std::sin(2.0 * th);
+            const double x = rx * sz * z_asym * mod * std::cos(th);
+            const double y = ry * sz * z_asym * mod * std::sin(th);
+            ring_vid[iz][j] = static_cast<int>(m.vertices.size());
+            m.vertices.emplace_back(x, y, z);
+        }
+    }
+
+    const int bot_center = static_cast<int>(m.vertices.size());
+    m.vertices.emplace_back(0.0, 0.0, -half_h);
+    const int top_center = static_cast<int>(m.vertices.size());
+    m.vertices.emplace_back(0.0, 0.0, +half_h);
+
+    for (int j = 0; j < n_seg; ++j) {
+        const int jn = (j + 1) % n_seg;
+        // Bottom cap outward normal = -Z
+        m.triangles.emplace_back(bot_center, ring_vid[0][jn], ring_vid[0][j]);
+        // Top cap outward normal = +Z
+        m.triangles.emplace_back(top_center, ring_vid[n_rings - 1][j], ring_vid[n_rings - 1][jn]);
+    }
+    for (int iz = 0; iz < n_rings - 1; ++iz) {
+        for (int j = 0; j < n_seg; ++j) {
+            const int jn = (j + 1) % n_seg;
+            const int a = ring_vid[iz][j];
+            const int b = ring_vid[iz][jn];
+            const int c = ring_vid[iz + 1][jn];
+            const int d = ring_vid[iz + 1][j];
+            m.triangles.emplace_back(a, b, c);
+            m.triangles.emplace_back(a, c, d);
+        }
+    }
+
+    m.updateBounds();
+    m.computeNormals();
+    m.normalizeToCanonicalMetric(false, 1.0);
+    return m;
+}
+
 // Generate a deterministic 6-face RLUDFB cube-map PNG (768x512 = 3x2 tiles of 256x256)
 // with crisp multi-scale non-skin high-contrast patterns for ORB/SIFT/LightGlue matching.
 bool writeSixFaceCubeTexture(const std::string& png_path) {
@@ -278,7 +338,7 @@ cv::Point projectCenterUv(const cv::Vec3d& t_cam, const CameraIntrinsics& intr) 
         std::clamp(static_cast<int>(std::round(t_cam[1] * intr.fy / z + intr.principalY())), 2, intr.height - 3));
 }
 
-int runPerceptionOcclusionGate(double max_p50_ms) {
+int runPerceptionOcclusionGate(double max_p50_ms, double max_track_t_mm = -1.0, double max_track_r_deg = -1.0) {
     const fs::path work_dir = fs::temp_directory_path() / "z2c_mujoco_perc_gate";
     std::error_code ec;
     fs::remove_all(work_dir, ec);
@@ -471,11 +531,16 @@ int runPerceptionOcclusionGate(double max_p50_ms) {
         return 14;
     }
 
-    // Phase 4: Verify 3 post-relocalization tracking frames remain locked
+    // Phase 4: Verify 3 post-relocalization tracking frames remain locked and measure pose error vs GT
+    double max_post_track_t_err_mm = 0.0;
+    double max_post_track_r_err_deg = 0.0;
     for (int k = 1; k <= 3; ++k) {
         sim.setCameraOrbitPose(0.95, 0.42, 12.0 + 2.5 * k, 0.0);
         RgbdFrame fp;
         sim.grabFrame(fp);
+        cv::Matx33d R_gtp;
+        cv::Vec3d t_gtp;
+        sim.getGroundTruthPose(R_gtp, t_gtp);
         ObjectPose pp = tracker.processFrame(fp);
         latencies_ms.push_back(tracker.lastLatencyMs());
         if (!pp.valid || pp.is_hold || pp.method != "P2P_TRACKING") {
@@ -484,6 +549,12 @@ int runPerceptionOcclusionGate(double max_p50_ms) {
             fs::remove_all(work_dir, ec);
             return 15;
         }
+        const cv::Matx33d R_pred_p = pp.R * R_mft_from_gt;
+        const cv::Vec3d t_pred_p = pp.R * t_mft_from_gt + pp.t;
+        const double t_err_p = cv::norm(t_pred_p - t_gtp) * 1000.0;
+        const double r_err_p = cv::norm(so3Log(R_pred_p * R_gtp.t())) * 180.0 / kPi;
+        max_post_track_t_err_mm = std::max(max_post_track_t_err_mm, t_err_p);
+        max_post_track_r_err_deg = std::max(max_post_track_r_err_deg, r_err_p);
     }
 
     std::sort(latencies_ms.begin(), latencies_ms.end());
@@ -494,7 +565,8 @@ int runPerceptionOcclusionGate(double max_p50_ms) {
     fs::remove_all(work_dir, ec);
 
     std::cout << std::fixed << std::setprecision(2)
-              << "[MuJoCo Point2Pose] active_max_err=(" << max_track_t_err_mm << " mm, " << max_track_r_err_deg
+              << "[MuJoCo Point2Pose] phase1_max_err=(" << max_track_t_err_mm << " mm, " << max_track_r_err_deg
+              << " deg) | phase4_max_err=(" << max_post_track_t_err_mm << " mm, " << max_post_track_r_err_deg
               << " deg) | 100%_occ_reloc=(" << reloc_t_err_mm << " mm, " << reloc_r_err_deg
               << " deg) | lm=" << lm_before_occ << " | tsdf_tris=" << tris_after_occ
               << " | latency p50=" << p50_ms << " ms, p95=" << p95_ms << " ms\n";
@@ -503,15 +575,120 @@ int runPerceptionOcclusionGate(double max_p50_ms) {
         std::cerr << "[FAIL] MuJoCo Point2Pose p50 latency " << p50_ms << " ms > gate " << max_p50_ms << " ms\n";
         return 16;
     }
+    const double peak_track_t_mm = std::max(max_track_t_err_mm, max_post_track_t_err_mm);
+    const double peak_track_r_deg = std::max(max_track_r_err_deg, max_post_track_r_err_deg);
+    if ((max_track_t_mm > 0.0 && peak_track_t_mm > max_track_t_mm) ||
+        (max_track_r_deg > 0.0 && peak_track_r_deg > max_track_r_deg)) {
+        std::cerr << "[FAIL] MuJoCo Point2Pose tracking error gate failed: peak=(" << peak_track_t_mm
+                  << " mm, " << peak_track_r_deg << " deg) > gate=(" << max_track_t_mm
+                  << " mm, " << max_track_r_deg << " deg)\n";
+        return 17;
+    }
     std::cout << "[PASS] MuJoCo Point2Pose Tracking, 100% Occlusion Recovery & Latency Gate\n";
     return 0;
 }
 
-int exportReconSession(const std::string& out_dir_str) {
-    const fs::path out_dir = fs::absolute(out_dir_str);
+bool isEqualOrAncestorPath(const fs::path& cand_norm, const fs::path& target_norm) {
+    auto it_c = cand_norm.begin();
+    auto it_t = target_norm.begin();
+    for (; it_c != cand_norm.end(); ++it_c, ++it_t) {
+        if (it_t == target_norm.end() || *it_c != *it_t) return false;
+    }
+    return true;
+}
+
+bool isUnsafeExportPath(const fs::path& out_dir, std::string& out_reason) {
+    if (out_dir.empty()) {
+        out_reason = "empty path";
+        return true;
+    }
+    if (out_dir == out_dir.root_path() || out_dir.parent_path() == out_dir.root_path()) {
+        out_reason = "root or top-level system directory";
+        return true;
+    }
     std::error_code ec;
-    fs::remove_all(out_dir, ec);
+    fs::path cwd = fs::weakly_canonical(fs::current_path(ec), ec);
+    if (cwd.empty()) cwd = fs::current_path(ec).lexically_normal();
+    if (!cwd.empty() && isEqualOrAncestorPath(out_dir, cwd)) {
+        out_reason = "current working directory or an ancestor of it";
+        return true;
+    }
+    if (const char* home_env = std::getenv("HOME"); home_env && home_env[0] != '\0') {
+        fs::path home_p = fs::weakly_canonical(fs::path(home_env), ec);
+        if (home_p.empty()) home_p = fs::path(home_env).lexically_normal();
+        if (!home_p.empty() && isEqualOrAncestorPath(out_dir, home_p)) {
+            out_reason = "HOME directory or an ancestor of HOME";
+            return true;
+        }
+    }
+    if (fs::exists(out_dir / ".git", ec) || fs::exists(out_dir / "CMakeLists.txt", ec)) {
+        out_reason = "source repository directory";
+        return true;
+    }
+    return false;
+}
+
+int exportReconSession(const std::string& out_dir_str, bool allow_overwrite) {
+    if (out_dir_str.empty()) {
+        std::cerr << "[FAIL] Export directory path must not be empty.\n";
+        return 20;
+    }
+    std::error_code ec;
+    fs::path out_dir = fs::weakly_canonical(fs::absolute(out_dir_str, ec), ec);
+    if (ec || out_dir.empty()) {
+        ec.clear();
+        out_dir = fs::absolute(out_dir_str, ec).lexically_normal();
+    }
+
+    std::string unsafe_reason;
+    if (isUnsafeExportPath(out_dir, unsafe_reason)) {
+        std::cerr << "[FAIL] Refusing to export MuJoCo sessions into unsafe path '"
+                  << out_dir.string() << "' (" << unsafe_reason << ").\n";
+        return 20;
+    }
+
+    const fs::path marker_path = out_dir / ".z2c_mujoco_export";
+    if (fs::exists(out_dir, ec)) {
+        if (!fs::is_directory(out_dir, ec)) {
+            std::cerr << "[FAIL] Export target '" << out_dir.string() << "' exists and is not a directory.\n";
+            return 20;
+        }
+        const bool is_empty_dir = fs::is_empty(out_dir, ec);
+        if (!is_empty_dir) {
+            if (!allow_overwrite || !fs::exists(marker_path, ec)) {
+                std::cerr << "[FAIL] Refusing to overwrite existing non-empty directory '" << out_dir.string()
+                          << "'. Pass --overwrite only on a directory previously created by this tool "
+                             "(containing .z2c_mujoco_export), or specify a new empty directory.\n";
+                return 20;
+            }
+            // Remove only known generated artifacts, never arbitrary user files.
+            const std::vector<std::string> known_items = {
+                "session_mujoco_rubik_cube",
+                "session_mujoco_tapered_cup",
+                "session_mujoco_asym_housing",
+                "mujoco_rubik_cube_gt_mesh.ply",
+                "mujoco_tapered_cup_gt_mesh.ply",
+                "mujoco_asym_housing_gt_mesh.ply",
+                "rubik_cube_tex.png",
+                "tapered_cup_tex.png",
+                "asym_housing_tex.png",
+                "recon_gt_mujoco.json",
+            };
+            for (const auto& item : known_items) {
+                fs::remove_all(out_dir / item, ec);
+            }
+        }
+    }
+
     fs::create_directories(out_dir, ec);
+    if (ec) {
+        std::cerr << "[FAIL] Failed to create export directory '" << out_dir.string() << "': " << ec.message() << "\n";
+        return 20;
+    }
+    {
+        std::ofstream mfs(marker_path);
+        mfs << "z2c_mujoco_export_v1\n";
+    }
 
     auto recordTwoPassSession = [&](const std::string& name,
                                     const CanonicalMesh& cad,
@@ -608,10 +785,29 @@ int exportReconSession(const std::string& out_dir_str) {
         return 24;
     }
 
+    // Session 3: Textured asymmetric sculpted housing (~92 x 66 x 52 mm) -> General Stage 2-4 TSDF
+    const std::string housing_tex = (out_dir / "asym_housing_tex.png").string();
+    if (!writeSixFaceCubeTexture(housing_tex)) {
+        std::cerr << "[FAIL] Failed to write asymmetric housing texture\n";
+        return 25;
+    }
+    const CanonicalMesh housing_cad = buildAsymmetricSculptedHousingCad();
+    const cv::Vec3d housing_ext_mm = (housing_cad.bbox_max - housing_cad.bbox_min) * 1000.0;
+    fs::path housing_sess_dir;
+    std::string housing_cad_path;
+    int housing_p1 = 0, housing_p2 = 0;
+    const std::vector<double> housing_azs = {-155.0, -110.0, -65.0, -20.0, 25.0, 70.0, 115.0, 160.0};
+    if (!recordTwoPassSession("mujoco_asym_housing", housing_cad, housing_tex,
+                              housing_azs, housing_azs, 180.0, 0.98, 0.28,
+                              housing_sess_dir, housing_cad_path, housing_p1, housing_p2)) {
+        return 26;
+    }
+
     // Write benchmark GT manifest compatible with tools/run_recon_benchmark.py --assert-gates
     const fs::path gt_json = out_dir / "recon_gt_mujoco.json";
     std::ofstream ofs(gt_json);
-    ofs << "{\n"
+    ofs << std::fixed << std::setprecision(1)
+        << "{\n"
         << "  \"sessions\": [\n"
         << "    {\n"
         << "      \"name\": \"mujoco_rubik_cube\",\n"
@@ -642,13 +838,30 @@ int exportReconSession(const std::string& out_dir_str) {
         << "        \"max_extent_err_mm\": 4.0,\n"
         << "        \"min_fscore_2mm\": 0.70\n"
         << "      }\n"
+        << "    },\n"
+        << "    {\n"
+        << "      \"name\": \"mujoco_asym_housing\",\n"
+        << "      \"session_dir\": \"" << housing_sess_dir.string() << "\",\n"
+        << "      \"cad\": \"" << housing_cad_path << "\",\n"
+        << "      \"cad_unit\": \"m\",\n"
+        << "      \"cad_exact\": true,\n"
+        << "      \"measured_extent_mm\": [" << housing_ext_mm[0] << ", " << housing_ext_mm[1] << ", " << housing_ext_mm[2] << "],\n"
+        << "      \"gate\": {\n"
+        << "        \"require_quality_status\": \"complete\",\n"
+        << "        \"require_watertight\": true,\n"
+        << "        \"max_chamfer_mm\": 2.5,\n"
+        << "        \"max_extent_err_mm\": 4.5,\n"
+        << "        \"min_fscore_2mm\": 0.70\n"
+        << "      }\n"
         << "    }\n"
         << "  ]\n"
         << "}\n";
     ofs.close();
 
     std::cout << "[PASS] Exported MuJoCo 2-pass scan sessions: rubik_cube(P1=" << cube_p1 << ",P2=" << cube_p2
-              << "), tapered_cup(P1=" << cup_p1 << ",P2=" << cup_p2 << ") | manifest=" << gt_json.string() << "\n";
+              << "), tapered_cup(P1=" << cup_p1 << ",P2=" << cup_p2
+              << "), asym_housing(P1=" << housing_p1 << ",P2=" << housing_p2
+              << ") | manifest=" << gt_json.string() << "\n";
     return 0;
 }
 
@@ -658,11 +871,20 @@ int exportReconSession(const std::string& out_dir_str) {
 
 int main(int argc, char** argv) {
     bool run_gates = true;
+    bool allow_overwrite = false;
     std::string export_dir;
     double max_p50_ms = 12.0;
+    double max_track_t_mm = 4.0;
+    double max_track_r_deg = 2.5;
     if (const char* env_lat = std::getenv("Z2C_MAX_TRACK_P50_MS")) {
         const double v = std::atof(env_lat);
         if (v > 0.5) max_p50_ms = v;
+    }
+    if (const char* env_t = std::getenv("Z2C_MAX_TRACK_T_MM")) {
+        max_track_t_mm = std::atof(env_t);
+    }
+    if (const char* env_r = std::getenv("Z2C_MAX_TRACK_R_DEG")) {
+        max_track_r_deg = std::atof(env_r);
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -672,27 +894,37 @@ int main(int argc, char** argv) {
         } else if (arg == "--export-recon-session" && i + 1 < argc) {
             export_dir = argv[++i];
             run_gates = false;
+        } else if (arg == "--overwrite") {
+            allow_overwrite = true;
         } else if (arg == "--max-p50-ms" && i + 1 < argc) {
             max_p50_ms = std::atof(argv[++i]);
+        } else if (arg == "--max-track-t-mm" && i + 1 < argc) {
+            max_track_t_mm = std::atof(argv[++i]);
+        } else if (arg == "--max-track-r-deg" && i + 1 < argc) {
+            max_track_r_deg = std::atof(argv[++i]);
         } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: " << argv[0]
-                      << " [--assert-gates] [--max-p50-ms <ms>] [--export-recon-session <dir>]\n";
+                      << " [--assert-gates] [--max-p50-ms <ms>] [--max-track-t-mm <mm>] [--max-track-r-deg <deg>]"
+                      << " [--export-recon-session <dir> [--overwrite]]\n";
             return 0;
         }
     }
 
 #ifdef Z2C_HAS_MUJOCO
     if (!export_dir.empty()) {
-        return exportReconSession(export_dir);
+        return exportReconSession(export_dir, allow_overwrite);
     }
     if (run_gates) {
-        return runPerceptionOcclusionGate(max_p50_ms);
+        return runPerceptionOcclusionGate(max_p50_ms, max_track_t_mm, max_track_r_deg);
     }
     return 0;
 #else
     (void)run_gates;
+    (void)allow_overwrite;
     (void)export_dir;
     (void)max_p50_ms;
+    (void)max_track_t_mm;
+    (void)max_track_r_deg;
     std::cerr << "[SKIP] bench_mujoco_perception built without MuJoCo (Z2C_HAS_MUJOCO=0)\n";
     return 77;
 #endif

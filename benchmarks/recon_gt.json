@@ -4,7 +4,9 @@
     {
       "name": "hokori_mug",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140612",
+      "manifest_sha256": "ef931195f1382cf3ac5b995bac8a11a3c42d3f5da4ca36b4325f3eb67c440532",
       "cad": "CAD_DATA/Coc_Hokori_330ml_STL-v3/Hokori_330ml_Mug_M8xD8xC9.5cm_mm-v3.stl",
+      "cad_sha256": "c72247efbf5ce14991c52a2967fef7d03692430d8b69cb0d245673317b0e4ce6",
       "cad_unit": "mm",
       "cad_exact": true,
       "measured_extent_mm": [
@@ -12,12 +14,21 @@
         80.0,
         95.0
       ],
-      "reference_mesh": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140612/mesh.ply"
+      "reference_mesh": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140612/mesh.ply",
+      "gate": {
+        "require_quality_status": "complete",
+        "require_watertight": true,
+        "max_chamfer_mm": 2.0,
+        "max_extent_err_mm": 6.5,
+        "min_fscore_2mm": 0.82
+      }
     },
     {
       "name": "rubik_handheld",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140905",
+      "manifest_sha256": "b2b2c59cd6eb483aab0a43192a7d4fe8c80e6a3c3a21db92f63e08f9545291d0",
       "cad": "CAD_DATA/rubix_cube_3x3/rubix_cube_3x3.stl",
+      "cad_sha256": "fe897d1ee8ab7632616016c718017ef66c7d8b4d22b30272dabeae14135dee1c",
       "cad_unit": "cm",
       "cad_exact": false,
       "_cad_note": "Generic 60 mm cube CAD (unit file wrong: geometry in cm). Physical cube edge 57.7 mm (caliper, user) -> gate uses measured extents.",
@@ -26,12 +37,19 @@
         57.7,
         57.7
       ],
-      "reference_mesh": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140905/mesh.ply"
+      "reference_mesh": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_140905/mesh.ply",
+      "gate": {
+        "require_quality_status": "complete",
+        "require_watertight": true,
+        "max_extent_err_mm": 2.5
+      }
     },
     {
       "name": "paper_cup_2pass",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_165427",
+      "manifest_sha256": "6f13be165ae67317e3f5dc219199a97a8b3e267213e797fcc1cfcb103b034dff",
       "cad": "CAD_DATA/paper_cup_9oz_78x91x55/paper_cup_9oz_78x91x55.stl",
+      "cad_sha256": "0f2f82626b470819a8c95b005e6cd54c88e64f0df70ff95fd5321514365a23f8",
       "measured_extent_mm": [
         78.0,
         78.0,
@@ -40,12 +58,21 @@
       "reference_mesh": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_165427/mesh.ply",
       "cad_unit": "mm",
       "cad_exact": true,
-      "_cad_note": "9oz paper cup: top 78 mm, bottom 55 mm, height 91 mm (confirmed by user)"
+      "_cad_note": "9oz paper cup: top 78 mm, bottom 55 mm, height 91 mm (confirmed by user)",
+      "gate": {
+        "require_quality_status": "complete",
+        "require_watertight": true,
+        "max_chamfer_mm": 4.5,
+        "max_extent_err_mm": 9.0,
+        "min_fscore_2mm": 0.65
+      }
     },
     {
       "name": "paper_cup_1pass",
       "session_dir": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_165650",
+      "manifest_sha256": "5cdfc948fa378da6b0e1ef1e1249c3beecc185899b48ce20e1970d32abf2e18d",
       "cad": "CAD_DATA/paper_cup_9oz_78x91x55/paper_cup_9oz_78x91x55.stl",
+      "cad_sha256": "0f2f82626b470819a8c95b005e6cd54c88e64f0df70ff95fd5321514365a23f8",
       "measured_extent_mm": [
         78.0,
         78.0,
@@ -54,7 +81,11 @@
       "reference_mesh": "output/3d_reconstruction/live_scans/vat_quet_moi/session_20261207_165650/mesh.ply",
       "cad_unit": "mm",
       "cad_exact": true,
-      "_cad_note": "9oz paper cup: top 78 mm, bottom 55 mm, height 91 mm (confirmed by user)"
+      "_cad_note": "9oz paper cup: top 78 mm, bottom 55 mm, height 91 mm (confirmed by user); negative control must stay partial & non-watertight",
+      "gate": {
+        "require_quality_status": "partial",
+        "require_watertight": false
+      }
     }
   ]
 }

@@ -554,7 +554,7 @@ bool ModelFreeTracker::trackPyrLKAndPnP(const cv::Mat& gray,
                                         cv::Matx33d& io_R,
                                         cv::Vec3d& io_t,
                                         int* out_inliers) {
-    if (_prev_gray.empty() || gray.empty() || _flow_pts_2d.size() < 8) return false;
+    if (_prev_gray.empty() || gray.empty() || _flow_pts_2d.size() < 8 || !intr.valid()) return false;
 
     std::vector<cv::Point2f> next_pts, back_pts;
     std::vector<uint8_t> st_fwd, st_bwd;

@@ -459,10 +459,10 @@ class TestReconQualityGates(unittest.TestCase):
             self.assertEqual(rep["trusted_indices"], [0, 1, 2, 3, 4, 5, 6, 7])
             self.assertEqual(rep["pgo_diagnostics"]["edges"], 7)
 
-            # 2. Closed mesh under slam_tsdf reaches complete
+            # 2a. Closed mesh under slam_tsdf WITHOUT residual/coverage metrics MUST be partial (no silent bypass)
             closed_mesh = o3d.geometry.TriangleMesh.create_box(width=0.06, height=0.06, depth=0.06)
-            out_ply2 = os.path.join(d, "slam_closed.ply")
-            rep_json2 = os.path.join(d, "tracking_report_ok.json")
+            out_ply2 = os.path.join(d, "slam_closed_missing.ply")
+            rep_json2 = os.path.join(d, "tracking_report_missing.json")
             rep2 = rqg.evaluate_and_finalize_quality_report(
                 mode="slam_tsdf",
                 title="SLAM Object Builder",
@@ -483,8 +483,340 @@ class TestReconQualityGates(unittest.TestCase):
                 t0=0.0,
                 stage_sec=0.0,
             )
-            self.assertEqual(rep2["quality_status"], "complete")
-            self.assertTrue(rep2["ok"])
+            self.assertEqual(rep2["quality_status"], "partial")
+            self.assertFalse(rep2["ok"])
+            self.assertIn("missing_residual_metrics", rep2["quality_reasons"])
+            self.assertIn("missing_coverage_metrics", rep2["quality_reasons"])
+
+            # 2c. Closed mesh under slam_tsdf WITH coverage scalar but WITHOUT surface_observation_metrics MUST be partial
+            out_ply2c = os.path.join(d, "slam_closed_no_prov.ply")
+            rep_json2c = os.path.join(d, "tracking_report_no_prov.json")
+            rep2c = rqg.evaluate_and_finalize_quality_report(
+                mode="slam_tsdf",
+                title="SLAM Object Builder",
+                mesh=closed_mesh,
+                out_ply=out_ply2c,
+                report_path=rep_json2c,
+                n_input_kf=10,
+                n_valid_stage1_kf=10,
+                reg_ids=list(range(8)),
+                input_passes=[1],
+                passes_merged=[1],
+                num_verified_edges=7,
+                num_graph_components=1,
+                num_mesh_components_raw=1,
+                per_view_residual_mm={"0": 1.1, "1": 1.3, "2": 1.0},
+                mesh_observed_coverage=0.84,
+                extra_fields={"trusted_indices": [0, 1, 2, 3, 4, 5, 6, 7]},
+                t0=0.0,
+                stage_sec=0.0,
+            )
+            self.assertEqual(rep2c["quality_status"], "partial")
+            self.assertFalse(rep2c["ok"])
+            self.assertIn("missing_surface_provenance_metrics", rep2c["quality_reasons"])
+
+            # 2b. Closed mesh under slam_tsdf WITH valid post-hoc residual & provenance reaches complete
+            out_ply3 = os.path.join(d, "slam_closed_ok.ply")
+            rep_json3 = os.path.join(d, "tracking_report_ok.json")
+            rep3 = rqg.evaluate_and_finalize_quality_report(
+                mode="slam_tsdf",
+                title="SLAM Object Builder",
+                mesh=closed_mesh,
+                out_ply=out_ply3,
+                report_path=rep_json3,
+                n_input_kf=10,
+                n_valid_stage1_kf=10,
+                reg_ids=list(range(8)),
+                input_passes=[1],
+                passes_merged=[1],
+                num_verified_edges=7,
+                num_graph_components=1,
+                num_mesh_components_raw=1,
+                per_view_residual_mm={"0": 1.1, "1": 1.3, "2": 1.0},
+                mesh_observed_coverage=0.84,
+                extra_fields={"trusted_indices": [0, 1, 2, 3, 4, 5, 6, 7]},
+                t0=0.0,
+                stage_sec=0.0,
+                surface_observation_metrics={
+                    "observed_surface_ratio": 0.84,
+                    "multi_view_observed_surface_ratio": 0.78,
+                    "unoccluded_visible_surface_ratio": 0.91,
+                    "inferred_surface_ratio": 0.16,
+                    "free_space_violation_ratio": 0.012,
+                },
+            )
+            self.assertEqual(rep3["quality_status"], "complete")
+            self.assertTrue(rep3["ok"])
+            self.assertEqual(rep3["completion_basis"], "empirical")
+
+    def test_step2_completion_basis_calibrated_gates(self):
+        import open3d as o3d
+        import recon_quality_gate as rqg
+
+        box = o3d.geometry.TriangleMesh.create_box(width=0.06, height=0.06, depth=0.06)
+        with tempfile.TemporaryDirectory() as d:
+            def _run(tag: str, mode: str, surf: dict, extra=None):
+                return rqg.evaluate_and_finalize_quality_report(
+                    mode=mode,
+                    title=tag,
+                    mesh=box,
+                    out_ply=os.path.join(d, f"{tag}.ply"),
+                    report_path=os.path.join(d, f"{tag}.json"),
+                    n_input_kf=10,
+                    n_valid_stage1_kf=10,
+                    reg_ids=list(range(8)),
+                    input_passes=[1, 2],
+                    passes_merged=[1, 2],
+                    num_verified_edges=10 if mode.startswith("tsdf_") else None,
+                    num_graph_components=1,
+                    num_mesh_components_raw=1,
+                    per_view_residual_mm={"0": 0.8, "1": 0.9, "2": 1.0},
+                    mesh_observed_coverage=surf["observed_surface_ratio"],
+                    extra_fields=extra,
+                    t0=0.0,
+                    stage_sec=0.0,
+                    surface_observation_metrics=surf,
+                )
+
+            # Empirical TSDF: low observed_surface_ratio (< 0.70) -> partial
+            r_emp_obs = _run("emp_low_obs", "tsdf_freeform", {
+                "observed_surface_ratio": 0.62,
+                "multi_view_observed_surface_ratio": 0.55,
+                "unoccluded_visible_surface_ratio": 0.92,
+                "inferred_surface_ratio": 0.38,
+                "free_space_violation_ratio": 0.01,
+            })
+            self.assertEqual(r_emp_obs["quality_status"], "partial")
+            self.assertIn("low_observed_surface_ratio:0.62", r_emp_obs["quality_reasons"])
+
+            # Empirical TSDF: low unoccluded_visible_surface_ratio (< 0.80) -> partial
+            r_emp_vis = _run("emp_low_vis", "tsdf_freeform", {
+                "observed_surface_ratio": 0.76,
+                "multi_view_observed_surface_ratio": 0.70,
+                "unoccluded_visible_surface_ratio": 0.74,
+                "inferred_surface_ratio": 0.24,
+                "free_space_violation_ratio": 0.01,
+            })
+            self.assertEqual(r_emp_vis["quality_status"], "partial")
+            self.assertIn("low_unoccluded_visible_surface_ratio:0.74", r_emp_vis["quality_reasons"])
+
+            # Empirical TSDF: high free_space_violation_ratio (> 0.05) -> partial
+            r_emp_fsv = _run("emp_high_fsv", "tsdf_freeform", {
+                "observed_surface_ratio": 0.92,
+                "multi_view_observed_surface_ratio": 0.88,
+                "unoccluded_visible_surface_ratio": 0.95,
+                "inferred_surface_ratio": 0.08,
+                "free_space_violation_ratio": 0.08,
+            })
+            self.assertEqual(r_emp_fsv["quality_status"], "partial")
+            self.assertIn("high_free_space_violation_ratio:0.080", r_emp_fsv["quality_reasons"])
+
+            # Prior-assisted hollow vessel (matches real paper_cup_2pass distribution) -> complete
+            r_pri_ok = _run("pri_cup_ok", "axisymmetric_thin_shell", {
+                "observed_surface_ratio": 0.21,
+                "multi_view_observed_surface_ratio": 0.18,
+                "unoccluded_visible_surface_ratio": 0.30,
+                "inferred_surface_ratio": 0.79,
+                "free_space_violation_ratio": 0.002,
+            }, extra={"underside_or_multipass_constrained": True})
+            self.assertEqual(r_pri_ok["quality_status"], "complete")
+            self.assertEqual(r_pri_ok["completion_basis"], "prior_assisted")
+            self.assertAlmostEqual(r_pri_ok["inferred_surface_ratio"], 0.79, places=3)
+
+            # Prior-assisted hallucinated solid lid over open cavity (fs_viol > 0.05) -> partial
+            r_pri_lid = _run("pri_lid_fsv", "axisymmetric_thin_shell", {
+                "observed_surface_ratio": 0.45,
+                "multi_view_observed_surface_ratio": 0.40,
+                "unoccluded_visible_surface_ratio": 0.55,
+                "inferred_surface_ratio": 0.55,
+                "free_space_violation_ratio": 0.09,
+            }, extra={"underside_or_multipass_constrained": True})
+            self.assertEqual(r_pri_lid["quality_status"], "partial")
+            self.assertIn("high_free_space_violation_ratio:0.090", r_pri_lid["quality_reasons"])
+
+            # Prior-assisted under-observed exterior (< 0.25 unoccluded visible) -> partial
+            r_pri_vis = _run("pri_low_vis", "axisymmetric_thin_shell", {
+                "observed_surface_ratio": 0.15,
+                "multi_view_observed_surface_ratio": 0.12,
+                "unoccluded_visible_surface_ratio": 0.19,
+                "inferred_surface_ratio": 0.85,
+                "free_space_violation_ratio": 0.005,
+            }, extra={"underside_or_multipass_constrained": True})
+            self.assertEqual(r_pri_vis["quality_status"], "partial")
+            self.assertIn("low_unoccluded_visible_surface_ratio:0.19", r_pri_vis["quality_reasons"])
+
+    def test_weight_and_dataset_sha256_verification(self):
+        import hashlib
+        import importlib.util
+
+        vw_path = os.path.join(REPO_ROOT, "tools", "verify_weights_and_data.py")
+        spec = importlib.util.spec_from_file_location("verify_weights_and_data", vw_path)
+        vw = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vw)
+
+        with tempfile.TemporaryDirectory() as d:
+            w_dir = os.path.join(d, "weights")
+            s_dir = os.path.join(d, "sess_a")
+            os.makedirs(w_dir, exist_ok=True)
+            os.makedirs(s_dir, exist_ok=True)
+
+            w_file = os.path.join(w_dir, "dummy_weight.pt")
+            w_payload = b"zero2cad_step2_weight_bytes_v1"
+            with open(w_file, "wb") as f:
+                f.write(w_payload)
+            w_sha = hashlib.sha256(w_payload).hexdigest()
+
+            mf_file = os.path.join(s_dir, "smart_manifest.json")
+            mf_payload = b'{"keyframes": [{"filename": "000000.png"}]}'
+            with open(mf_file, "wb") as f:
+                f.write(mf_payload)
+            mf_sha = hashlib.sha256(mf_payload).hexdigest()
+
+            cad_file = os.path.join(d, "sample.stl")
+            cad_payload = b"solid dummy\nendsolid dummy\n"
+            with open(cad_file, "wb") as f:
+                f.write(cad_payload)
+            cad_sha = hashlib.sha256(cad_payload).hexdigest()
+
+            lock_file = os.path.join(d, "lock.json")
+            with open(lock_file, "w", encoding="utf-8") as f:
+                json.dump({
+                    "schema_version": 1,
+                    "weights": [{
+                        "name": "dummy_weight.pt",
+                        "required": True,
+                        "size_bytes": len(w_payload),
+                        "sha256": w_sha,
+                        "search_paths": ["weights/dummy_weight.pt"],
+                    }],
+                }, f)
+
+            gt_file = os.path.join(d, "gt.json")
+            with open(gt_file, "w", encoding="utf-8") as f:
+                json.dump({
+                    "sessions": [{
+                        "name": "sess_a",
+                        "session_dir": "sess_a",
+                        "manifest_sha256": mf_sha,
+                        "cad": "sample.stl",
+                        "cad_sha256": cad_sha,
+                    }],
+                }, f)
+
+            # 1. Exact match -> 0
+            rc_w, _ = vw.verify_weights(lock_path=lock_file, allow_missing=False, repo_root=d, quiet=True)
+            rc_g, _ = vw.verify_gt_dataset(gt_path=gt_file, allow_missing=False, repo_root=d, quiet=True)
+            self.assertEqual(rc_w, 0)
+            self.assertEqual(rc_g, 0)
+
+            # 2. Corrupted byte -> 1 (even when allow_missing=True!)
+            with open(w_file, "wb") as f:
+                f.write(w_payload[:-1] + b"X")
+            rc_bad, _ = vw.verify_weights(lock_path=lock_file, allow_missing=True, repo_root=d, quiet=True)
+            self.assertEqual(rc_bad, 1)
+
+            # 3. Missing required weight -> 1 (strict) and 77 (--allow-missing)
+            os.remove(w_file)
+            rc_miss_strict, _ = vw.verify_weights(lock_path=lock_file, allow_missing=False, repo_root=d, quiet=True)
+            rc_miss_skip, _ = vw.verify_weights(lock_path=lock_file, allow_missing=True, repo_root=d, quiet=True)
+            self.assertEqual(rc_miss_strict, 1)
+            self.assertEqual(rc_miss_skip, 77)
+
+    def test_bvh_triangle_residual_and_occlusion_aware_coverage(self):
+        import open3d as o3d
+        import recon_quality_gate as rqg
+
+        # 1. Exact point-to-triangle residual on a coarse 8-vertex cube (68 mm edge)
+        # Vertex-KDTree would report ~48 mm at face center; BVH triangle distance must be ~0.0 mm!
+        cube = o3d.geometry.TriangleMesh.create_box(width=0.068, height=0.068, depth=0.068)
+        cube.translate([-0.034, -0.034, -0.034])
+        K = np.array([[300.0, 0.0, 160.0], [0.0, 300.0, 120.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        # Camera on -Z looking along +Z toward cube's z=-0.034 front face
+        T_cm = np.eye(4, dtype=np.float64)
+        T_cm[2, 3] = 0.30
+        H, W = 240, 320
+        us, vs = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
+        z_front = 0.30 - 0.034
+        x_w = (us - 160.0) * z_front / 300.0
+        y_w = (vs - 120.0) * z_front / 300.0
+        on_face = (np.abs(x_w) <= 0.034) & (np.abs(y_w) <= 0.034)
+        depth_m = np.where(on_face, z_front, 0.0).astype(np.float32)
+        mask_u8 = np.where(on_face, 255, 0).astype(np.uint8)
+        face_center_pts = np.array(
+            [[0.0, 0.0, -0.034], [0.005, -0.004, -0.034], [-0.008, 0.006, -0.034]],
+            dtype=np.float64,
+        )
+        m_cube = rqg.evaluate_mesh_surface_observations(
+            cube,
+            [{"idx": 0, "T_cam_from_mesh": T_cm, "depth_m": depth_m, "mask_u8": mask_u8, "pts_mesh": face_center_pts}],
+            K,
+            n_surface_samples=4000,
+        )
+        self.assertEqual(m_cube["per_view_residual_mm"]["0"], 0.0)
+        # Only 1 of 6 equal faces was observed (~1/6 = 16.7%)
+        self.assertGreater(m_cube["observed_surface_ratio"], 0.12)
+        self.assertLess(m_cube["observed_surface_ratio"], 0.22)
+        self.assertAlmostEqual(
+            m_cube["observed_surface_ratio"] + m_cube["inferred_surface_ratio"], 1.0, places=3
+        )
+
+        # 2. Thin-walled hollow cup (2.5 mm wall): single side view must NOT credit inner wall!
+        prof = np.array([
+            [0.0, 0.0],
+            [0.035, 0.0],
+            [0.035, 0.085],
+            [0.0325, 0.085],
+            [0.0325, 0.0025],
+            [0.0, 0.0025],
+        ], dtype=np.float64)
+        cup = smb._revolve_closed_profile_mesh(prof, n_seg=64)
+        self.assertIsNotNone(cup)
+        cup.translate([0.0, 0.0, -0.0425])
+        # Render exact synthetic depth from exterior horizontal camera at (-0.30, 0, 0) looking along +X
+        T_wc_side = _make_lookat_c2w(np.array([-0.30, 0.0, 0.0], dtype=np.float64))
+        T_cm_side = np.linalg.inv(T_wc_side)
+        sc_cup = o3d.t.geometry.RaycastingScene()
+        sc_cup.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(cup))
+        dx_c = (us - 160.0) / 300.0
+        dy_c = (vs - 120.0) / 300.0
+        dirs_c = np.stack([dx_c, dy_c, np.ones_like(dx_c)], axis=-1)
+        dirs_c /= np.linalg.norm(dirs_c, axis=-1, keepdims=True)
+        dirs_w = (dirs_c.reshape(-1, 3) @ T_wc_side[:3, :3].T).astype(np.float32)
+        orig_w = np.broadcast_to(T_wc_side[:3, 3].astype(np.float32), dirs_w.shape)
+        t_side = sc_cup.cast_rays(o3d.core.Tensor(np.hstack([orig_w, dirs_w])))["t_hit"].numpy().reshape(H, W)
+        hit_s = np.isfinite(t_side)
+        d_side = np.where(hit_s, t_side * dirs_c[..., 2], 0.0).astype(np.float32)
+        m_side = np.where(hit_s, 255, 0).astype(np.uint8)
+        m_cup = rqg.evaluate_mesh_surface_observations(
+            cup,
+            [{"idx": 0, "T_cam_from_mesh": T_cm_side, "depth_m": d_side, "mask_u8": m_side, "pts_mesh": None}],
+            K,
+            n_surface_samples=5000,
+        )
+        # Exterior side camera sees < half of outer wall only (~20-25% of total inner+outer+base area)
+        self.assertLess(m_cup["per_view_residual_mm"]["0"], 1.0)
+        self.assertLess(m_cup["observed_surface_ratio"], 0.35)
+        self.assertGreater(m_cup["inferred_surface_ratio"], 0.65)
+        self.assertLess(m_cup["free_space_violation_ratio"], 0.05)
+
+        # 3. Hallucinated solid lid over open cup mouth: top-down camera seeing inner floor 80 mm deeper
+        # must flag a clear free_space_violation_ratio!
+        solid_cyl = o3d.geometry.TriangleMesh.create_cylinder(radius=0.035, height=0.085, resolution=48)
+        T_wc_top = _make_lookat_c2w(np.array([0.0, 0.01, 0.30], dtype=np.float64))
+        T_cm_top = np.linalg.inv(T_wc_top)
+        dirs_wt = (dirs_c.reshape(-1, 3) @ T_wc_top[:3, :3].T).astype(np.float32)
+        orig_wt = np.broadcast_to(T_wc_top[:3, 3].astype(np.float32), dirs_wt.shape)
+        t_top_real = sc_cup.cast_rays(o3d.core.Tensor(np.hstack([orig_wt, dirs_wt])))["t_hit"].numpy().reshape(H, W)
+        hit_t = np.isfinite(t_top_real)
+        d_top_real = np.where(hit_t, t_top_real * dirs_c[..., 2], 0.0).astype(np.float32)
+        m_top_real = np.where(hit_t, 255, 0).astype(np.uint8)
+        m_lid = rqg.evaluate_mesh_surface_observations(
+            solid_cyl,
+            [{"idx": 0, "T_cam_from_mesh": T_cm_top, "depth_m": d_top_real, "mask_u8": m_top_real, "pts_mesh": None}],
+            K,
+            n_surface_samples=4000,
+        )
+        self.assertGreater(m_lid["free_space_violation_ratio"], 0.10)
 
     def test_incomplete_cuboid_falls_through_to_stage2(self):
         import open3d as o3d

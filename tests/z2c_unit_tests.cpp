@@ -7,6 +7,7 @@
 #include "z2c/engine/SmartKeyframeCollector.h"
 #include "z2c/hal/CanonicalMesh.h"
 #include "z2c/hal/ISensorSource.h"
+#include "z2c/hal/MuJoCoSimSource.h"
 #include "z2c/primitives/KissCompatibilityGraph.h"
 #include "z2c/primitives/ObjectTsdfVolume.h"
 #include "z2c/primitives/Schur6D.h"
@@ -24,6 +25,11 @@
 #include <random>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 using namespace z2c;
 
@@ -1807,6 +1813,24 @@ int main(int argc, char** argv) {
                     return 63;
                 }
 
+                RgbdFrame default_intr = good;
+                default_intr.intrinsics = CameraIntrinsics();
+                RgbdFrame nan_intr = good;
+                nan_intr.intrinsics.fx = std::numeric_limits<double>::quiet_NaN();
+                RgbdFrame neg_intr = good;
+                neg_intr.intrinsics.fx = -100.0;
+                if (default_intr.valid() || nan_intr.valid() || neg_intr.valid()) {
+                    std::cerr << "[FAIL] Suite 15a invalid/default/NaN intrinsics accepted by RgbdFrame::valid()\n";
+                    return 63;
+                }
+
+                ModelFreeTracker trk_intr(98);
+                if (trk_intr.initFromClick(default_intr, cv::Point(160, 120), "bad_intr") ||
+                    trk_intr.processFrame(default_intr).valid) {
+                    std::cerr << "[FAIL] Suite 15a ModelFreeTracker accepted frame with invalid intrinsics\n";
+                    return 63;
+                }
+
                 ModelFreeTracker trk_bad(99);
                 cv::Mat mask_oversized(300, 400, CV_8UC1, cv::Scalar(255));
                 cv::Mat mask_undersized(120, 160, CV_8UC1, cv::Scalar(255));
@@ -1837,6 +1861,57 @@ int main(int argc, char** argv) {
                 if (tsdf_mem.memoryBytes() != expected_bytes) {
                     std::cerr << "[FAIL] Suite 15b ObjectTsdfVolume::memoryBytes()=" << tsdf_mem.memoryBytes()
                               << " expected=" << expected_bytes << "\n";
+                    return 66;
+                }
+            }
+
+            // 15b2. Concurrent MuJoCoSimSource temp-file isolation & destructor cleanup
+            {
+                namespace fs = std::filesystem;
+                std::error_code ec;
+                const fs::path tmp_dir = fs::temp_directory_path();
+#ifdef _WIN32
+                const std::string pid_prefix = "z2c_mujoco_" + std::to_string(static_cast<long long>(_getpid())) + "_";
+#else
+                const std::string pid_prefix = "z2c_mujoco_" + std::to_string(static_cast<long long>(getpid())) + "_";
+#endif
+                auto countTempFiles = [&]() -> int {
+                    int n = 0;
+                    for (const auto& entry : fs::directory_iterator(tmp_dir, ec)) {
+                        const std::string fn = entry.path().filename().string();
+                        if (fn.rfind(pid_prefix, 0) == 0) ++n;
+                    }
+                    return n;
+                };
+                const int before_cnt = countTempFiles();
+                const fs::path mesh_a = tmp_dir / (pid_prefix + "ut_a.ply");
+                const fs::path mesh_b = tmp_dir / (pid_prefix + "ut_b.ply");
+                makeBoxMesh(0.06, 0.06, 0.06).saveBinaryPly(mesh_a.string());
+                makeBoxMesh(0.08, 0.05, 0.04).saveBinaryPly(mesh_b.string());
+                {
+                    MuJoCoSimSource sim_a(320, 240);
+                    MuJoCoSimSource sim_b(320, 240);
+                    if (!sim_a.loadTargetMesh(mesh_a.string()) || !sim_b.loadTargetMesh(mesh_b.string())) {
+                        std::cerr << "[FAIL] Suite 15b2 MuJoCoSimSource::loadTargetMesh failed\n";
+                        fs::remove(mesh_a, ec);
+                        fs::remove(mesh_b, ec);
+                        return 66;
+                    }
+                    const int during_cnt = countTempFiles();
+                    if (during_cnt < before_cnt + 4) { // 2 input PLYs + 2 distinct temp STLs
+                        std::cerr << "[FAIL] Suite 15b2 concurrent MuJoCoSimSource temp STLs collided (cnt="
+                                  << during_cnt << " vs before=" << before_cnt << ")\n";
+                        fs::remove(mesh_a, ec);
+                        fs::remove(mesh_b, ec);
+                        return 66;
+                    }
+                }
+                fs::remove(mesh_a, ec);
+                fs::remove(mesh_b, ec);
+                const int after_cnt = countTempFiles();
+                if (after_cnt != before_cnt) {
+                    std::cerr << "[FAIL] Suite 15b2 MuJoCoSimSource leaked temp files after destruction (before="
+                              << before_cnt << ", after=" << after_cnt << ")\n";
                     return 66;
                 }
             }

@@ -993,26 +993,24 @@ def detect_and_solve_cuboid(
         cam_poses_in_canon, color_np, depth_np, masks, hand_ratios, K, depth_scale,
     )
 
-    from scipy.spatial import cKDTree
-    v_canon = np.asarray(mesh.vertices, dtype=np.float64)
-    per_view_res_mm: Dict[str, float] = {}
-    mesh_obs_cov = 0.0
-    if len(v_canon) > 0:
-        tree_mesh = cKDTree(v_canon)
-        obs_hit = np.zeros(len(v_canon), dtype=bool)
-        for i in sorted(S_map.keys()):
-            pts_i = analyses[i]["P"]
-            if len(pts_i) == 0:
-                continue
-            step_i = max(1, len(pts_i) // 600)
-            pts_sub = pts_i[::step_i]
-            T_w_c = poses_c2w[i]
-            pts_w = pts_sub @ T_w_c[:3, :3].T + T_w_c[:3, 3]
-            dists, _ = tree_mesh.query(pts_w)
-            per_view_res_mm[str(i)] = round(float(np.median(dists) * 1000.0), 2)
-            d_v, _ = cKDTree(pts_w).query(v_canon, distance_upper_bound=0.008)
-            obs_hit |= np.isfinite(d_v)
-        mesh_obs_cov = round(float(np.mean(obs_hit)), 4)
+    from recon_quality_gate import evaluate_mesh_surface_observations
+    obs_views = []
+    for i in sorted(S_map.keys()):
+        if masks[i] is None:
+            continue
+        pts_i = analyses[i]["P"]
+        T_w_c = poses_c2w[i]
+        pts_w = (pts_i @ T_w_c[:3, :3].T + T_w_c[:3, 3]) if len(pts_i) > 0 else None
+        obs_views.append({
+            "idx": int(i),
+            "T_cam_from_mesh": cam_poses_in_canon[i],
+            "depth_m": depth_np[i].astype(np.float32) / float(depth_scale),
+            "mask_u8": (masks[i] > 0).astype(np.uint8),
+            "pts_mesh": pts_w,
+        })
+    surf_metrics = evaluate_mesh_surface_observations(mesh, obs_views, K)
+    per_view_res_mm = surf_metrics["per_view_residual_mm"]
+    mesh_obs_cov = surf_metrics["observed_surface_ratio"]
 
     # Rotate canonical mesh so observed tabletop normal (if available) points along +Z up cleanly
     tbl_refs = [i for i in S_map.keys() if metas[i].get("has_table", False)]
@@ -1040,5 +1038,6 @@ def detect_and_solve_cuboid(
         "faces_observed": sorted(canon_faces.keys()),
         "per_view_residual_mm": per_view_res_mm,
         "mesh_observed_coverage": mesh_obs_cov,
+        "surface_observation_metrics": surf_metrics,
     }
     return mesh, info

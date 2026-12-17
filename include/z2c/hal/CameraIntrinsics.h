@@ -30,7 +30,12 @@ struct CameraIntrinsics {
         : width(w), height(h), fx(fx_), fy(fy_), cx(cx_), cy(cy_), ppx(cx_), ppy(cy_), depth_scale(depth_scale_) {}
 
     bool valid() const noexcept {
-        return width > 0 && height > 0 && fx > 0.0 && fy > 0.0;
+        return width > 0 && height > 0 &&
+               std::isfinite(fx) && std::isfinite(fy) &&
+               fx > 0.0 && fy > 0.0 &&
+               std::isfinite(cx) && std::isfinite(cy) &&
+               std::isfinite(ppx) && std::isfinite(ppy) &&
+               std::isfinite(depth_scale) && depth_scale > 0.0;
     }
 
     double principalX() const noexcept {

@@ -12,7 +12,10 @@ import sys
 import time
 import argparse
 import math
-from recon_quality_gate import evaluate_and_finalize_quality_report
+from recon_quality_gate import (
+    evaluate_and_finalize_quality_report,
+    evaluate_mesh_surface_observations,
+)
 import numpy as np
 import open3d as o3d
 import cv2
@@ -1575,6 +1578,24 @@ def main():
                 existing_tracking_fields = json.load(_rf)
         except Exception:
             existing_tracking_fields = {}
+    K_slam = np.asarray(intrinsic.intrinsic_matrix, dtype=np.float64)
+    slam_views = []
+    for idx_s in fuse_indices:
+        if idx_s >= len(optimized_poses) or masks[idx_s] is None:
+            continue
+        T_wc_s = np.asarray(optimized_poses[idx_s], dtype=np.float64)
+        if T_wc_s.shape != (4, 4) or not np.all(np.isfinite(T_wc_s)):
+            continue
+        d_raw_s = fused_depths.get(idx_s, depth_np[idx_s])
+        slam_views.append({
+            "idx": int(idx_s),
+            "T_cam_from_mesh": np.linalg.inv(T_wc_s),
+            "depth_m": d_raw_s.astype(np.float32) / float(dataset_depth_scale),
+            "mask_u8": (masks[idx_s] > 0).astype(np.uint8),
+            "pts_mesh": None,
+        })
+    slam_surf_metrics = evaluate_mesh_surface_observations(mesh, slam_views, K_slam)
+
     rep_final = evaluate_and_finalize_quality_report(
         mode="slam_tsdf",
         title="SLAM Object Builder",
@@ -1589,11 +1610,12 @@ def main():
         num_verified_edges=max(1, len(fuse_indices) - 1),
         num_graph_components=1,
         num_mesh_components_raw=1,
-        per_view_residual_mm={},
-        mesh_observed_coverage=None,
+        per_view_residual_mm=slam_surf_metrics["per_view_residual_mm"],
+        mesh_observed_coverage=slam_surf_metrics["observed_surface_ratio"],
         extra_fields=existing_tracking_fields,
         t0=t_start_main,
         stage_sec=0.0,
+        surface_observation_metrics=slam_surf_metrics,
     )
     print(f"\n✅ Saved Mesh: {out}")
     print(f"   Vertices: {len(mesh.vertices):,}  Triangles: {len(mesh.triangles):,}  Quality: {rep_final['quality_status']}")

@@ -98,7 +98,22 @@ def score(sess: dict, out_ply: str):
         try:
             with open(rep_path, "r", encoding="utf-8") as rf:
                 rep = json.load(rf)
-            for k in ("quality_status", "quality_reasons", "registration_ratio", "passes_merged", "median_view_residual_mm"):
+            for k in (
+                "quality_status",
+                "quality_reasons",
+                "completion_basis",
+                "registration_ratio",
+                "passes_merged",
+                "median_view_residual_mm",
+                "p90_view_residual_mm",
+                "max_view_residual_mm",
+                "mesh_observed_coverage",
+                "observed_surface_ratio",
+                "multi_view_observed_surface_ratio",
+                "unoccluded_visible_surface_ratio",
+                "inferred_surface_ratio",
+                "free_space_violation_ratio",
+            ):
                 if k in rep:
                     res[k] = rep[k]
         except Exception:
@@ -240,8 +255,10 @@ def check_gates(summary: dict, gt_sessions: List[dict], expected_names: List[str
         req_qs = gate.get("require_quality_status")
         if req_qs and sc.get("quality_status") != req_qs:
             reasons.append(f"quality_status={sc.get('quality_status')}!={req_qs}")
-        if gate.get("require_watertight") and sc.get("watertight") is not True:
-            reasons.append(f"watertight={sc.get('watertight')}")
+        if "require_watertight" in gate and gate["require_watertight"] is not None:
+            exp_wt = bool(gate["require_watertight"])
+            if sc.get("watertight") is not exp_wt:
+                reasons.append(f"watertight={sc.get('watertight')}!={exp_wt}")
         max_ch = gate.get("max_chamfer_mm")
         if max_ch is not None:
             ch = (sc.get("cad") or {}).get("chamfer_mm")
@@ -281,11 +298,36 @@ def main():
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--compare", default=None, help="Baseline tag to gate against")
     ap.add_argument("--assert-gates", action="store_true", help="Assert per-session gate thresholds in GT manifest")
+    ap.add_argument(
+        "--verify-checksums",
+        action="store_true",
+        help="Verify pinned model weight SHA-256 checksums and GT dataset hashes before running",
+    )
     ap.add_argument("--score-only", action="store_true", help="Re-score existing meshes without rebuilding")
     args = ap.parse_args()
 
+    _vw_spec = importlib.util.spec_from_file_location(
+        "verify_weights_and_data", os.path.join(ROOT, "tools", "verify_weights_and_data.py")
+    )
+    vw = importlib.util.module_from_spec(_vw_spec)
+    _vw_spec.loader.exec_module(vw)
+
+    weights_lock_verified = False
+    if args.verify_checksums:
+        rc_w, _ = vw.verify_weights(allow_missing=False, repo_root=ROOT)
+        if rc_w != 0:
+            print("[Benchmark] Model weight SHA-256 verification FAILED.", file=sys.stderr)
+            sys.exit(1)
+        weights_lock_verified = True
+
     with open(args.gt, "r", encoding="utf-8") as f:
         gt = json.load(f)
+    has_gt_hashes = any(s.get("manifest_sha256") or s.get("cad_sha256") for s in gt.get("sessions", []))
+    if has_gt_hashes:
+        rc_gt, _ = vw.verify_gt_dataset(gt_path=args.gt, allow_missing=False, repo_root=ROOT)
+        if rc_gt != 0:
+            print("[Benchmark] GT dataset SHA-256 verification FAILED.", file=sys.stderr)
+            sys.exit(1)
     all_names = [s["name"] for s in gt["sessions"]]
     if args.only is not None:
         unknown = [n for n in args.only if n not in all_names]
@@ -299,7 +341,13 @@ def main():
     out_dir = os.path.join(ROOT, "output", "benchmarks", args.tag)
     os.makedirs(out_dir, exist_ok=True)
 
-    summary = {"tag": args.tag, "pipeline_version": args.pipeline_version, "sessions": {}}
+    summary = {
+        "tag": args.tag,
+        "pipeline_version": args.pipeline_version,
+        "weights_lock_verified": weights_lock_verified,
+        "gt_checksums_verified": bool(has_gt_hashes),
+        "sessions": {},
+    }
     prev = {}
     prev_path = os.path.join(out_dir, "summary.json")
     if os.path.exists(prev_path):

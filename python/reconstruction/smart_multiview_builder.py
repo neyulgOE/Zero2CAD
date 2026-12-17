@@ -33,7 +33,10 @@ if SCRIPT_DIR not in sys.path:
 
 from depth_filter import DepthPreFilter  # noqa: E402
 from cuboid_solver import detect_and_solve_cuboid  # noqa: E402
-from recon_quality_gate import evaluate_and_finalize_quality_report as _evaluate_and_finalize_quality_report  # noqa: E402
+from recon_quality_gate import (  # noqa: E402
+    evaluate_and_finalize_quality_report as _evaluate_and_finalize_quality_report,
+    evaluate_mesh_surface_observations as _evaluate_mesh_surface_observations,
+)
 
 
 def _resolve_weight_file(filename: str) -> str:
@@ -1339,6 +1342,7 @@ def _make_o3d_cloud(bgr: np.ndarray, dep_mm: np.ndarray, K_o3d, depth_scale: flo
         pcd = pcd.voxel_down_sample(voxel)
     if len(pcd.points) >= 30:
         pcd.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=max(0.008, voxel * 3.5), max_nn=30))
+        pcd.orient_normals_towards_camera_location(np.zeros(3, dtype=np.float64))
     return pcd
 
 
@@ -1733,7 +1737,8 @@ def _solve_geometric_pair_6dof(
         bi_ray_rmse = 0.5 * (rm_ab + rm_ba)
         if bi_ray_fit < 0.42 or max_viol > 0.052 or bi_conflict > 0.09:
             return False, -1e9
-        sc_val = bi_ray_fit - 3.5 * bi_conflict - 4.5 * max_viol - 12.0 * bi_ray_rmse
+        c_pen = (2.2 * _mean_nn_color_error(pcd_ca, pcd_cb, T_cand, 0.010)) if colorful else 0.0
+        sc_val = bi_ray_fit - 3.5 * bi_conflict - 4.5 * max_viol - 12.0 * bi_ray_rmse - c_pen
         return True, sc_val
 
     crit_fast = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=12)
@@ -1771,14 +1776,15 @@ def _solve_geometric_pair_6dof(
         bi_conf = 0.5 * (cf_ab + cf_ba)
         mx_vl = max(vl_ab, vl_ba)
         col_err = _mean_nn_color_error(pcd_ma, pcd_mb, T_cand, 0.006) if colorful else 0.0
-        sc_val = bi_ray - 3.5 * bi_conf - 4.5 * mx_vl - 14.0 * bi_rmse_val - (1.5 * col_err if colorful else 0.0)
-        ok_val = (bi_ray >= 0.54) and (mx_vl <= 0.038) and (bi_conf <= 0.065) and (bi_rmse_val <= 0.0065)
+        sc_val = bi_ray - 3.5 * bi_conf - 4.5 * mx_vl - 14.0 * bi_rmse_val - (2.5 * col_err if colorful else 0.0)
+        col_gate = (not colorful) or (col_err <= 0.28)
+        ok_val = (bi_ray >= 0.54) and (mx_vl <= 0.038) and (bi_conf <= 0.065) and (bi_rmse_val <= 0.0065) and col_gate
         return ok_val, sc_val, bi_ray, bi_rmse_val, mx_vl
 
     # Phase 1: Pure unconstrained 6-DoF ICP
     if scored_coarse:
         scored_coarse.sort(key=lambda x: -x[0])
-        for _, T_init in scored_coarse[:5]:
+        for _, T_init in scored_coarse[:8]:
             T_fin = T_init
             try:
                 rf1 = o3d.pipelines.registration.registration_icp(pcd_ma, pcd_mb, 0.010, T_fin, pt2pl, crit_fine)
@@ -1981,12 +1987,33 @@ def _bilateral_crease_smooth(
     return mesh
 
 
+def _align_unit_vec(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Return proper 3x3 Rodrigues rotation aligning unit vector a to unit vector b."""
+    au = np.asarray(a, dtype=np.float64)
+    bu = np.asarray(b, dtype=np.float64)
+    au = au / max(1e-9, float(np.linalg.norm(au)))
+    bu = bu / max(1e-9, float(np.linalg.norm(bu)))
+    v = np.cross(au, bu)
+    s = float(np.linalg.norm(v))
+    c = float(np.dot(au, bu))
+    if s < 1e-7:
+        if c >= 0.0:
+            return np.eye(3, dtype=np.float64)
+        perp = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(au[0]) < 0.8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        ax = np.cross(au, perp)
+        ax /= max(1e-9, float(np.linalg.norm(ax)))
+        return 2.0 * np.outer(ax, ax) - np.eye(3, dtype=np.float64)
+    vx = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
+
+
 def _merge_component_by_flip_and_fpfh(
     pcd_target: o3d.geometry.PointCloud,
     pcd_source: o3d.geometry.PointCloud,
     fallback_T_list: List[np.ndarray],
     plane1_w: Optional[Tuple[np.ndarray, float, float]] = None,
     plane2_s: Optional[Tuple[np.ndarray, float, float]] = None,
+    is_cross_pass: bool = False,
 ) -> Tuple[Optional[np.ndarray], float, float]:
     """Align Pass-2 cloud (source) onto Pass-1 cloud (target) via LightGlue priors + FPFH + 24-way Colored ICP."""
     src_ds = pcd_source.voxel_down_sample(0.003)
@@ -1996,7 +2023,8 @@ def _merge_component_by_flip_and_fpfh(
     src_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.012, max_nn=30))
     dst_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.012, max_nn=30))
 
-    candidates: List[np.ndarray] = list(fallback_T_list)
+    # Track (T_init, from_direct_fallback) so visual priors are never discarded while bogus unflipped OBB seeds are filtered
+    candidates: List[Tuple[np.ndarray, bool]] = [(T_fb, True) for T_fb in fallback_T_list]
 
     # FPFH Global RANSAC candidate
     try:
@@ -2014,7 +2042,7 @@ def _merge_component_by_flip_and_fpfh(
             o3d.pipelines.registration.RANSACConvergenceCriteria(25000, 0.999),
         )
         if fpfh_res.fitness > 0.05:
-            candidates.append(np.asarray(fpfh_res.transformation, dtype=np.float64))
+            candidates.append((np.asarray(fpfh_res.transformation, dtype=np.float64), False))
     except Exception:
         pass
 
@@ -2043,73 +2071,138 @@ def _merge_component_by_flip_and_fpfh(
         obb_dst_R = np.asarray(dst_ds.get_oriented_bounding_box().R, dtype=np.float64)
         for S_24 in _proper_cube_rotations_24():
             R_h = obb_dst_R @ S_24 @ obb_src_R.T
+            if is_cross_pass and plane1_w is not None and plane2_s is not None:
+                if float(np.dot(R_h @ plane2_s[0], plane1_w[0])) > 0.50:
+                    continue
             T_h = np.eye(4, dtype=np.float64)
             T_h[:3, :3] = R_h
             T_h[:3, 3] = c_dst - R_h @ c_src
-            candidates.append(T_h)
+            candidates.append((T_h, False))
     except Exception:
         pass
 
+    src_wall = None
+    dst_wall = None
+    c_sw = None
     if plane1_w is not None and plane2_s is not None:
         n1_w, d1_w, H1 = plane1_w
         n2_s, d2_s, H2 = plane2_s
         H_max = max(H1, H2)
         H_est = 0.5 * (H1 + H2) if abs(H1 - H2) <= 0.010 else H_max
         p2_on_tbl = c_src - (float(np.dot(n2_s, c_src)) + d2_s) * n2_s
+        hs_own = pts_src_arr @ n2_s + d2_s
+        hd_own = pts_dst_arr @ n1_w + d1_w
+        sw_idx = np.where((hs_own >= 0.008) & (hs_own <= H2 - 0.008))[0]
+        dw_idx = np.where((hd_own >= 0.008) & (hd_own <= H1 - 0.008))[0]
+        if len(sw_idx) >= 50 and len(dw_idx) >= 50:
+            src_wall = src_ds.select_by_index(sw_idx)
+            dst_wall = dst_ds.select_by_index(dw_idx)
+            c_sw = np.asarray(src_wall.points).mean(axis=0)
 
     from scipy.spatial import cKDTree
     tree_dst = cKDTree(pts_dst_arr)
     tree_src = cKDTree(pts_src_arr)
     best_T, best_score, best_fit, best_rmse = None, -1e9, 0.0, 999.0
-    crit = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=40)
-    for T_init in candidates:
-        res0 = o3d.pipelines.registration.registration_icp(
-            src_ds, dst_ds, 0.024, T_init,
-            o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
-        if res0.fitness < 0.10:
-            continue
-        res1 = o3d.pipelines.registration.registration_icp(
-            src_ds, dst_ds, 0.010, res0.transformation,
-            o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
-        T_fin = res1.transformation if res1.fitness >= 0.12 else res0.transformation
-        res_tight = o3d.pipelines.registration.registration_icp(
-            src_ds, dst_ds, 0.005, T_fin,
-            o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
-        if res_tight.fitness >= 0.14:
-            T_fin = res_tight.transformation
-        try:
-            res2 = o3d.pipelines.registration.registration_icp(
-                src_ds, dst_ds, 0.005, T_fin,
-                o3d.pipelines.registration.TransformationEstimationForColoredICP(), crit)
-            if res2.fitness >= 0.18:
-                T_fin = res2.transformation
-        except RuntimeError:
-            pass
+    crit = o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=35)
+    for T_init, is_direct_fb in candidates:
+        init_dot_fl = (
+            float(np.dot(T_init[:3, :3] @ n2_s, n1_w))
+            if (plane1_w is not None and plane2_s is not None)
+            else 0.0
+        )
+        use_table_locked_flip = (
+            plane1_w is not None
+            and plane2_s is not None
+            and init_dot_fl < -0.75
+            and abs(H1 - H2) <= 0.012
+            and src_wall is not None
+            and dst_wall is not None
+        )
 
-        T_fin_arr = np.array(T_fin, dtype=np.float64, copy=True)
+        if use_table_locked_flip:
+            T_cur = np.array(T_init, dtype=np.float64, copy=True)
+            for max_d in (0.012, 0.006):
+                r_w = o3d.pipelines.registration.registration_icp(
+                    src_wall, dst_wall, max_d, T_cur,
+                    o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
+                if r_w.fitness < 0.12:
+                    continue
+                T_cur = np.array(r_w.transformation, dtype=np.float64, copy=True)
+                R_corr = _align_unit_vec(T_cur[:3, :3] @ n2_s, -n1_w)
+                p_piv = T_cur[:3, :3] @ c_sw + T_cur[:3, 3]
+                T_cur[:3, :3] = R_corr @ T_cur[:3, :3]
+                T_cur[:3, 3] = p_piv - T_cur[:3, :3] @ c_sw
+                h_tbl2 = float(np.dot(n1_w, T_cur[:3, :3] @ p2_on_tbl + T_cur[:3, 3]) + d1_w)
+                if abs(h_tbl2 - H_est) > 0.0020:
+                    h_clamped = float(np.clip(h_tbl2, H_est - 0.0020, H_est + 0.0020))
+                    T_cur[:3, 3] += (h_clamped - h_tbl2) * n1_w
+            try:
+                rc = o3d.pipelines.registration.registration_icp(
+                    src_wall, dst_wall, 0.005, T_cur,
+                    o3d.pipelines.registration.TransformationEstimationForColoredICP(), crit)
+                ev_b = o3d.pipelines.registration.evaluate_registration(src_wall, dst_wall, 0.005, T_cur)
+                if rc.fitness >= max(0.25, ev_b.fitness - 0.02) and rc.inlier_rmse <= ev_b.inlier_rmse + 1e-4:
+                    T_cand = np.array(rc.transformation, dtype=np.float64, copy=True)
+                    R_corr = _align_unit_vec(T_cand[:3, :3] @ n2_s, -n1_w)
+                    p_piv = T_cand[:3, :3] @ c_sw + T_cand[:3, 3]
+                    T_cand[:3, :3] = R_corr @ T_cand[:3, :3]
+                    T_cand[:3, 3] = p_piv - T_cand[:3, :3] @ c_sw
+                    h_tbl2 = float(np.dot(n1_w, T_cand[:3, :3] @ p2_on_tbl + T_cand[:3, 3]) + d1_w)
+                    if abs(h_tbl2 - H_est) > 0.0020:
+                        h_clamped = float(np.clip(h_tbl2, H_est - 0.0020, H_est + 0.0020))
+                        T_cand[:3, 3] += (h_clamped - h_tbl2) * n1_w
+                    T_cur = T_cand
+            except RuntimeError:
+                pass
+            T_fin_arr = T_cur
+        else:
+            res0 = o3d.pipelines.registration.registration_icp(
+                src_ds, dst_ds, 0.024, T_init,
+                o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
+            if res0.fitness < 0.10:
+                continue
+            res1 = o3d.pipelines.registration.registration_icp(
+                src_ds, dst_ds, 0.010, res0.transformation,
+                o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
+            T_fin = res1.transformation if res1.fitness >= 0.12 else res0.transformation
+            res_tight = o3d.pipelines.registration.registration_icp(
+                src_ds, dst_ds, 0.005, T_fin,
+                o3d.pipelines.registration.TransformationEstimationPointToPlane(), crit)
+            if res_tight.fitness >= 0.14:
+                T_fin = res_tight.transformation
+            try:
+                res2 = o3d.pipelines.registration.registration_icp(
+                    src_ds, dst_ds, 0.005, T_fin,
+                    o3d.pipelines.registration.TransformationEstimationForColoredICP(), crit)
+                if res2.fitness >= 0.18:
+                    T_fin = res2.transformation
+            except RuntimeError:
+                pass
+            T_fin_arr = np.array(T_fin, dtype=np.float64, copy=True)
+
         plane_pen = 0.0
+        bottom_bonus = 0.0
+        obs1_mask = np.ones(len(pts_src_arr), dtype=bool)
+        obs2_mask = np.ones(len(pts_dst_arr), dtype=bool)
         if plane1_w is not None and plane2_s is not None:
             dot_fl = float(np.dot(T_fin_arr[:3, :3] @ n2_s, n1_w))
+            if is_cross_pass and init_dot_fl <= 0.25 and dot_fl > 0.25:
+                # Reject ICP accidentally rolling a flipped/side-laid cross-pass seed into an upright/tilted duplicate
+                continue
+            if is_cross_pass and (not is_direct_fb) and dot_fl > 0.25:
+                continue
+            if is_cross_pass and abs(dot_fl) <= 0.45 and len(pts_dst_arr) >= 200:
+                u2_w = T_fin_arr[:3, :3] @ n2_s
+                proj_dst = pts_dst_arr @ u2_w
+                span_dst_u2 = float(np.percentile(proj_dst, 99.0) - np.percentile(proj_dst, 1.0))
+                if abs(span_dst_u2 - H2) > 0.0095:
+                    continue
             if dot_fl < -0.92 and abs(H1 - H2) <= 0.010:
                 p2_tbl_w = T_fin_arr[:3, :3] @ p2_on_tbl + T_fin_arr[:3, 3]
                 h_tbl2 = float(np.dot(n1_w, p2_tbl_w) + d1_w)
                 if abs(h_tbl2 - H_est) > 0.0025:
                     h_clamped = float(np.clip(h_tbl2, H_est - 0.0025, H_est + 0.0025))
                     T_fin_arr[:3, 3] += (h_clamped - h_tbl2) * n1_w
-                    try:
-                        r_re = o3d.pipelines.registration.registration_icp(
-                            src_ds, dst_ds, 0.005, T_fin_arr,
-                            o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-                            o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=8),
-                        )
-                        if r_re.fitness >= 0.14:
-                            T_cand = np.array(r_re.transformation, dtype=np.float64, copy=True)
-                            p2_tbl_c = T_cand[:3, :3] @ p2_on_tbl + T_cand[:3, 3]
-                            h_c = float(np.dot(n1_w, p2_tbl_c) + d1_w)
-                            if abs(h_c - H_est) <= 0.004:
-                                T_fin_arr = T_cand
-                    except Exception:
-                        pass
                 p2_tbl_w = T_fin_arr[:3, :3] @ p2_on_tbl + T_fin_arr[:3, 3]
                 h_tbl2 = float(np.dot(n1_w, p2_tbl_w) + d1_w)
                 plane_pen = 8.0 * abs(h_tbl2 - H_est)
@@ -2124,23 +2217,35 @@ def _merge_component_by_flip_and_fpfh(
                 or float(np.percentile(h2_vals, 98.5)) > H_max + 0.012
             ):
                 continue
+            if is_cross_pass:
+                obs1_mask = h1_vals >= 0.0085
+                obs2_mask = h2_vals >= 0.0085
+                if int(np.count_nonzero(obs1_mask)) < 40 or int(np.count_nonzero(obs2_mask)) < 40:
+                    continue
+                new_bot_frac = float(np.mean((h1_vals >= -0.003) & (h1_vals < 0.0085)))
+                bottom_bonus = 0.16 * min(1.0, new_bot_frac / 0.10)
         else:
             T_inv = np.linalg.inv(T_fin_arr)
 
-        ev_fwd = o3d.pipelines.registration.evaluate_registration(src_ds, dst_ds, 0.006, T_fin_arr)
-        ev_bwd = o3d.pipelines.registration.evaluate_registration(dst_ds, src_ds, 0.006, T_inv)
-        ev3_fwd = o3d.pipelines.registration.evaluate_registration(src_ds, dst_ds, 0.0035, T_fin_arr)
-        ev3_bwd = o3d.pipelines.registration.evaluate_registration(dst_ds, src_ds, 0.0035, T_inv)
-        bi_fit = 0.5 * (float(ev_fwd.fitness) + float(ev_bwd.fitness))
-        bi_fit35 = 0.5 * (float(ev3_fwd.fitness) + float(ev3_bwd.fitness))
-        bi_rmse = 0.5 * (float(ev_fwd.inlier_rmse) + float(ev_bwd.inlier_rmse))
-        pts_s_tf = (pts_src_arr @ T_fin_arr[:3, :3].T) + T_fin_arr[:3, 3]
-        pts_d_tf = (pts_dst_arr @ T_inv[:3, :3].T) + T_inv[:3, 3]
+        pts_s_tf = (pts_src_arr[obs1_mask] @ T_fin_arr[:3, :3].T) + T_fin_arr[:3, 3]
+        pts_d_tf = (pts_dst_arr[obs2_mask] @ T_inv[:3, :3].T) + T_inv[:3, 3]
         d_s2d, _ = tree_dst.query(pts_s_tf)
         d_d2s, _ = tree_src.query(pts_d_tf)
+        bi_fit = 0.5 * (float(np.mean(d_s2d <= 0.006)) + float(np.mean(d_d2s <= 0.006)))
+        bi_fit35 = 0.5 * (float(np.mean(d_s2d <= 0.0035)) + float(np.mean(d_d2s <= 0.0035)))
+        inl_s = d_s2d[d_s2d <= 0.006]
+        inl_d = d_d2s[d_d2s <= 0.006]
+        if len(inl_s) < 20 or len(inl_d) < 20:
+            continue
+        bi_rmse = 0.5 * (float(np.sqrt(np.mean(inl_s ** 2))) + float(np.sqrt(np.mean(inl_d ** 2))))
         bi_p95 = min(0.04, 0.5 * (float(np.percentile(d_s2d, 95)) + float(np.percentile(d_d2s, 95))))
-        col_err = _mean_nn_color_error(src_ds, dst_ds, T_fin_arr, 0.006)
-        sc = 0.65 * bi_fit + 0.35 * bi_fit35 - 10.0 * bi_rmse - 12.0 * bi_p95 - 2.0 * col_err - plane_pen
+        src_eval_col = src_ds.select_by_index(np.nonzero(obs1_mask)[0]) if not np.all(obs1_mask) else src_ds
+        col_err = _mean_nn_color_error(src_eval_col, dst_ds, T_fin_arr, 0.006)
+        if is_cross_pass and plane1_w is not None and plane2_s is not None:
+            dot_fl_chk = float(np.dot(T_fin_arr[:3, :3] @ n2_s, n1_w))
+            if dot_fl_chk > 0.25 and (bi_rmse > 0.0015 or col_err > 0.07):
+                continue
+        sc = 0.65 * bi_fit + 0.35 * bi_fit35 + bottom_bonus - 18.0 * bi_rmse - 12.0 * bi_p95 - 2.5 * col_err - plane_pen
         if sc > best_score:
             best_score = sc
             best_T = T_fin_arr
@@ -3509,18 +3614,23 @@ def _try_build_textured_or_handled_revolved_mesh(
                     if un_mesh is not None:
                         full_mesh = un_mesh
 
-    from scipy.spatial import cKDTree
-    per_view_res_mm: Dict[str, float] = {}
-    vv_raw = np.asarray(full_mesh.vertices, dtype=np.float64)
-    if len(vv_raw) > 0:
-        tree_raw = cKDTree(vv_raw)
-        for f in aligned:
-            pm = f["pts_m"]
-            if len(pm) == 0:
-                continue
-            step_i = max(1, len(pm) // 600)
-            dists, _ = tree_raw.query(pm[::step_i])
-            per_view_res_mm[str(f["idx"])] = round(float(np.median(dists) * 1000.0), 2)
+    rev_views = []
+    for f in aligned:
+        idx_f = int(f["idx"])
+        if masks[idx_f] is None:
+            continue
+        T_cm = np.eye(4, dtype=np.float64)
+        T_cm[:3, :3] = f["R_cm"]
+        T_cm[:3, 3] = f["t_cm"]
+        rev_views.append({
+            "idx": idx_f,
+            "T_cam_from_mesh": T_cm,
+            "depth_m": depth_np[idx_f].astype(np.float32) / float(depth_scale),
+            "mask_u8": (masks[idx_f] > 0).astype(np.uint8),
+            "pts_mesh": f["pts_m"],
+        })
+    surf_metrics = _evaluate_mesh_surface_observations(full_mesh, rev_views, K)
+    per_view_res_mm = surf_metrics["per_view_residual_mm"]
 
     vv_f = np.asarray(full_mesh.vertices)
     bmin, bmax = vv_f.min(axis=0), vv_f.max(axis=0)
@@ -3544,10 +3654,11 @@ def _try_build_textured_or_handled_revolved_mesh(
         num_graph_components=1,
         num_mesh_components_raw=1,
         per_view_residual_mm=per_view_res_mm,
-        mesh_observed_coverage=None,
-        extra_fields=None,
+        mesh_observed_coverage=surf_metrics["observed_surface_ratio"],
+        extra_fields={"underside_or_multipass_constrained": bool(len(merged_pids) >= 2)},
         t0=t0,
         stage_sec=time.perf_counter() - t_solve,
+        surface_observation_metrics=surf_metrics,
     )
 
 
@@ -3759,6 +3870,8 @@ def _try_build_axisymmetric_lathe_mesh(
                 "pts_t": pts_m,
                 "nrm_t": nrm_m,
                 "cam_t": cam_m,
+                "R_tbl": kf["R_tbl"],
+                "is_flipped": True,
                 "bgr": kf["bgr"],
                 "height_m": kf["height_m"],
                 "r_med": kf["r_med"],
@@ -3971,18 +4084,28 @@ def _try_build_axisymmetric_lathe_mesh(
     ao = np.where(is_inner_v, 0.94, 1.0)[:, None]
     mesh.vertex_colors = o3d.utility.Vector3dVector(np.clip(v_cols * ao, 0.0, 1.0))
 
-    from scipy.spatial import cKDTree
-    per_view_res_mm: Dict[str, float] = {}
-    vv_raw = np.asarray(vv, dtype=np.float64)
-    if len(vv_raw) > 0:
-        tree_raw = cKDTree(vv_raw)
-        for kf in combined_raw_kfs:
-            pt_k = kf["pts_t"]
-            if len(pt_k) == 0:
-                continue
-            step_k = max(1, len(pt_k) // 600)
-            dists, _ = tree_raw.query(pt_k[::step_k])
-            per_view_res_mm[str(kf["idx"])] = round(float(np.median(dists) * 1000.0), 2)
+    R_flip_180x = np.diag([1.0, -1.0, -1.0])
+    lathe_views = []
+    for kf in combined_raw_kfs:
+        idx_k = int(kf["idx"])
+        if masks[idx_k] is None:
+            continue
+        R_tbl_k = np.asarray(kf["R_tbl"], dtype=np.float64)
+        cam_k = np.asarray(kf["cam_t"], dtype=np.float64)
+        R_cm_k = (R_tbl_k.T @ R_flip_180x) if kf.get("is_flipped", False) else R_tbl_k.T
+        t_cm_k = -(R_cm_k @ cam_k)
+        T_cm_k = np.eye(4, dtype=np.float64)
+        T_cm_k[:3, :3] = R_cm_k
+        T_cm_k[:3, 3] = t_cm_k
+        lathe_views.append({
+            "idx": idx_k,
+            "T_cam_from_mesh": T_cm_k,
+            "depth_m": depth_np[idx_k].astype(np.float32) / float(depth_scale),
+            "mask_u8": (masks[idx_k] > 0).astype(np.uint8),
+            "pts_mesh": kf["pts_t"],
+        })
+    surf_metrics = _evaluate_mesh_surface_observations(mesh, lathe_views, K)
+    per_view_res_mm = surf_metrics["per_view_residual_mm"]
 
     bmin, bmax = vv.min(axis=0), vv.max(axis=0)
     mesh.translate(-0.5 * (bmin + bmax))
@@ -4005,10 +4128,11 @@ def _try_build_axisymmetric_lathe_mesh(
         num_graph_components=1,
         num_mesh_components_raw=1,
         per_view_residual_mm=per_view_res_mm,
-        mesh_observed_coverage=None,
-        extra_fields=None,
+        mesh_observed_coverage=surf_metrics["observed_surface_ratio"],
+        extra_fields={"underside_or_multipass_constrained": bool(len(p2_flipped_kfs) > 0 or len(merged_pids) >= 2)},
         t0=t0,
         stage_sec=time.perf_counter() - t_lathe,
+        surface_observation_metrics=surf_metrics,
     )
 
 
@@ -4292,6 +4416,7 @@ def build_smart_multiview_mesh(
             extra_fields={"faces_observed": cinfo["faces_observed"]},
             t0=t0,
             stage_sec=0.0,
+            surface_observation_metrics=cinfo.get("surface_observation_metrics"),
         )
 
     # ── Stage 2: SuperPoint + LightGlue All-Pairs -> Unload ──
@@ -4365,7 +4490,7 @@ def build_smart_multiview_mesh(
                     ev_obj = o3d.pipelines.registration.evaluate_registration(pcds_obj[i], pcds_obj[j], 0.008, T_ref)
                     col_ok = True
                     if colorful_flags[i] or colorful_flags[j]:
-                        col_ok = (_mean_nn_color_error(pcds_obj[i], pcds_obj[j], T_ref, 0.006) <= 0.20)
+                        col_ok = (_mean_nn_color_error(pcds_obj[i], pcds_obj[j], T_ref, 0.006) <= 0.24)
                     if used_scene and col_ok:
                         col_ok = (_mean_nn_color_error(ps, pd, T_ref, 0.008) <= 0.25)
                     proj_ok = True
@@ -4562,7 +4687,13 @@ def build_smart_multiview_mesh(
                 fb_list.append(T_s)
 
         T_base_from_sub, m_fit, m_rmse = _merge_component_by_flip_and_fpfh(
-            base_cloud, sub_cloud, fb_list, plane1_w=plane1_w, plane2_s=plane2_s)
+            base_cloud,
+            sub_cloud,
+            fb_list,
+            plane1_w=plane1_w,
+            plane2_s=plane2_s,
+            is_cross_pass=(not comp_pids.issubset(set(passes_merged))),
+        )
         if T_base_from_sub is not None:
             print(f"   [Stage 3] Merged secondary component ({len(comp)} views): fitness={m_fit:.3f}, rmse={m_rmse*1000:.2f}mm")
             for k in comp:
@@ -4605,27 +4736,42 @@ def build_smart_multiview_mesh(
     t4 = time.perf_counter()
     eff_voxel = float(voxel)
     eff_trunc = max(0.008, 4.5 * float(voxel))
-    if len(base_cloud.points) >= 120:
+    if len(base_cloud.points) >= 120 and base_cloud.has_normals():
         from scipy.spatial import cKDTree
-        bc_ds = base_cloud.voxel_down_sample(0.0025)
-        bc_ds.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=0.010, max_nn=30))
-        bc_pts = np.asarray(bc_ds.points)
-        bc_nrm = np.asarray(bc_ds.normals)
+        raw_pts = np.asarray(base_cloud.points, dtype=np.float64)
+        raw_nrm = np.asarray(base_cloud.normals, dtype=np.float64)
+        bc_stride = max(1, len(raw_pts) // 12000)
+        bc_pts = raw_pts[::bc_stride]
+        bc_nrm = raw_nrm[::bc_stride]
         if len(bc_pts) >= 60:
             sub_step = max(1, len(bc_pts) // 2500)
             q_pts = bc_pts[::sub_step]
             q_nrm = bc_nrm[::sub_step]
-            d_k, i_k = cKDTree(bc_pts).query(q_pts, k=min(8, len(bc_pts)), distance_upper_bound=0.0042)
+            tree_bc = cKDTree(bc_pts)
+            d_k, i_k = tree_bc.query(q_pts, k=min(10, len(bc_pts)), distance_upper_bound=0.0050)
             thin_hits = 0
             for qi in range(len(q_pts)):
                 for di, ni in zip(d_k[qi], i_k[qi]):
-                    if 0.0005 < di <= 0.0042 and ni < len(bc_nrm) and float(np.dot(q_nrm[qi], bc_nrm[ni])) < -0.5:
-                        thin_hits += 1
-                        break
-            if thin_hits >= 100:
+                    if 0.0006 < di <= 0.0050 and ni < len(bc_nrm) and float(np.dot(q_nrm[qi], bc_nrm[ni])) < -0.65:
+                        disp = q_pts[qi] - bc_pts[ni]
+                        if float(np.dot(disp, q_nrm[qi])) >= 0.45 * di:
+                            thin_hits += 1
+                            break
+            is_open_1pass = False
+            if len(passes_merged) < 2 and thin_hits < 45:
+                d_far, i_far = tree_bc.query(q_pts, k=min(16, len(bc_pts)), distance_upper_bound=0.12)
+                opp_far = 0
+                for qi in range(len(q_pts)):
+                    for di, ni in zip(d_far[qi], i_far[qi]):
+                        if di > 0.012 and ni < len(bc_nrm) and float(np.dot(q_nrm[qi], bc_nrm[ni])) < -0.55:
+                            opp_far += 1
+                            break
+                is_open_1pass = opp_far < int(0.25 * len(q_pts))
+            if thin_hits >= 45 or is_open_1pass:
                 eff_voxel = min(float(voxel), 0.0014)
                 eff_trunc = max(0.0032, 2.4 * eff_voxel)
-                print(f"   [Stage 4] Thin-wall geometry detected ({thin_hits} opposing pairs) -> voxel={eff_voxel*1000:.2f}mm, trunc={eff_trunc*1000:.2f}mm")
+                reason_tw = f"{thin_hits} thin-wall pairs" if thin_hits >= 45 else "1-pass open shell"
+                print(f"   [Stage 4] Thin/open geometry ({reason_tw}) -> voxel={eff_voxel*1000:.2f}mm, trunc={eff_trunc*1000:.2f}mm")
 
     vol = o3d.pipelines.integration.ScalableTSDFVolume(
         voxel_length=eff_voxel,
@@ -4753,10 +4899,11 @@ def build_smart_multiview_mesh(
         vol.integrate(rgbd, K_o3d, extrinsic)
 
     mesh = vol.extract_triangle_mesh()
+    mesh.remove_duplicated_vertices()
     mesh.remove_degenerate_triangles()
     mesh.remove_duplicated_triangles()
-    mesh.remove_duplicated_vertices()
     mesh.remove_non_manifold_edges()
+    mesh.remove_unreferenced_vertices()
     if len(mesh.triangles) == 0:
         _evaluate_and_finalize_quality_report(
             mode="tsdf_failed",
@@ -4783,35 +4930,75 @@ def build_smart_multiview_mesh(
     n_large_cc = int(np.count_nonzero(raw_cc_arr >= 20))
     num_mesh_components_raw = n_large_cc if n_large_cc > 0 else (1 if len(raw_cc_arr) > 0 else 0)
     mesh = _keep_main_mesh_component(mesh)
+    was_watertight = bool(mesh.is_watertight())
+    v_pre_smooth = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    tris_pre_smooth = np.asarray(mesh.triangles, dtype=np.int32)
     if _is_mechanical_planar_mesh(mesh):
         mesh = _bilateral_crease_smooth(mesh, normal_iters=4, vertex_iters=6, sigma_deg=25.0)
         tsdf_mode = "tsdf_mechanical"
     else:
-        mesh = mesh.filter_smooth_taubin(number_of_iterations=4)
+        if mesh.is_edge_manifold(allow_boundary_edges=False):
+            mesh = mesh.filter_smooth_taubin(number_of_iterations=4, lambda_filter=0.35, mu=-0.36)
+        else:
+            mesh = mesh.filter_smooth_taubin(number_of_iterations=4)
         tsdf_mode = "tsdf_freeform"
+    if was_watertight and (not mesh.is_watertight()) and len(tris_pre_smooth) == len(mesh.triangles):
+        for _si_round in range(4):
+            si_pairs = np.asarray(mesh.get_self_intersecting_triangles())
+            if len(si_pairs) == 0:
+                break
+            bad_t = np.unique(si_pairs.ravel())
+            bad_v = np.unique(tris_pre_smooth[bad_t].ravel())
+            touch_t = np.any(np.isin(tris_pre_smooth, bad_v), axis=1)
+            ring_v = np.unique(tris_pre_smooth[touch_t].ravel())
+            v_cur = np.asarray(mesh.vertices, dtype=np.float64).copy()
+            v_cur[ring_v] = v_pre_smooth[ring_v]
+            mesh.vertices = o3d.utility.Vector3dVector(v_cur)
+            if mesh.is_watertight():
+                break
+        if not mesh.is_watertight():
+            mesh.vertices = o3d.utility.Vector3dVector(v_pre_smooth)
+    if (
+        (not mesh.is_watertight())
+        and mesh.is_edge_manifold(allow_boundary_edges=False)
+        and mesh.is_vertex_manifold()
+    ):
+        tris_cur = np.asarray(mesh.triangles, dtype=np.int32)
+        for _si_relax in range(4):
+            si_pairs = np.asarray(mesh.get_self_intersecting_triangles())
+            if len(si_pairs) == 0 or len(si_pairs) > 250:
+                break
+            bad_v = np.unique(tris_cur[np.unique(si_pairs.ravel())].ravel())
+            ring_v = np.unique(tris_cur[np.any(np.isin(tris_cur, bad_v), axis=1)].ravel())
+            m_rel = mesh.filter_smooth_simple(number_of_iterations=1)
+            v_cur = np.asarray(mesh.vertices, dtype=np.float64).copy()
+            v_cur[ring_v] = np.asarray(m_rel.vertices, dtype=np.float64)[ring_v]
+            mesh.vertices = o3d.utility.Vector3dVector(v_cur)
+            if mesh.is_watertight():
+                break
     mesh.compute_vertex_normals()
 
-    # Evaluate Mesh-to-Depth reprojection residual & observed vertex coverage in world frame before Z-up alignment
-    from scipy.spatial import cKDTree
-    per_view_res_mm: Dict[str, float] = {}
-    mesh_obs_cov = 0.0
-    v_world = np.asarray(mesh.vertices, dtype=np.float64)
-    if len(v_world) > 0:
-        tree_w = cKDTree(v_world)
-        obs_hit = np.zeros(len(v_world), dtype=bool)
-        for idx in reg_ids:
-            if pcds_obj[idx] is None or len(pcds_obj[idx].points) == 0:
-                continue
+    # Evaluate exact BVH point-to-triangle depth residual & occlusion-aware surface coverage in world frame before Z-up alignment
+    tsdf_views = []
+    for idx in reg_ids:
+        if masks[idx] is None:
+            continue
+        T_wc = T_w_from_cam[idx]
+        T_cw = np.linalg.inv(T_wc)
+        pts_w = None
+        if pcds_obj[idx] is not None and len(pcds_obj[idx].points) > 0:
             pts_l = np.asarray(pcds_obj[idx].points, dtype=np.float64)
-            step_i = max(1, len(pts_l) // 800)
-            pts_sub = pts_l[::step_i]
-            T_wc = T_w_from_cam[idx]
-            pts_w = pts_sub @ T_wc[:3, :3].T + T_wc[:3, 3]
-            dists, _ = tree_w.query(pts_w)
-            per_view_res_mm[str(idx)] = round(float(np.median(dists) * 1000.0), 2)
-            d_v, _ = cKDTree(pts_w).query(v_world, distance_upper_bound=0.006)
-            obs_hit |= np.isfinite(d_v)
-        mesh_obs_cov = round(float(np.mean(obs_hit)), 4)
+            pts_w = pts_l @ T_wc[:3, :3].T + T_wc[:3, 3]
+        tsdf_views.append({
+            "idx": int(idx),
+            "T_cam_from_mesh": T_cw,
+            "depth_m": depth_np[idx].astype(np.float32) / float(depth_scale),
+            "mask_u8": (masks[idx] > 0).astype(np.uint8),
+            "pts_mesh": pts_w,
+        })
+    surf_metrics = _evaluate_mesh_surface_observations(mesh, tsdf_views, K)
+    per_view_res_mm = surf_metrics["per_view_residual_mm"]
+    mesh_obs_cov = surf_metrics["observed_surface_ratio"]
 
     # Align Z-up using first registered Pass-1 table normal (if present), then center at exact 3D OBB center
     pass1_table_refs = [idx for idx in reg_ids if metas[idx]["pass_id"] == 1 and metas[idx]["has_table"]]
@@ -4897,6 +5084,7 @@ def build_smart_multiview_mesh(
         extra_fields=None,
         t0=t0,
         stage_sec=time.perf_counter() - t4,
+        surface_observation_metrics=surf_metrics,
     )
 
 
